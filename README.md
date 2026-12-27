@@ -21,7 +21,7 @@ docs/                   Architecture and performance policies
 scripts/                Release-note extraction
 .github/workflows/      Android CI and tagged-release workflows
 PROJECT_REPORT.md       Research findings, feasibility, and constraints
-CONTRIBUTING.md         Contribution, branch, commit, and clean-room rules
+CONTRIBUTING.md         Independent-maintenance notice and clean-room rules
 CHANGELOG.md            Release history and unreleased changes
 ```
 
@@ -102,11 +102,11 @@ Public GitHub Releases provide debug-signed APKs during the `0.x` phase. Release
 
 ## ROMs, BIOS, and firmware
 
-Duet does not include Nintendo BIOS, firmware, or commercial game files. Users must supply any system files and games they are legally entitled to use. Do not attach or link such files in issues, pull requests, discussions, or release artifacts.
+Duet does not include Nintendo BIOS, firmware, or commercial game files. Users must supply any system files and games they are legally entitled to use. Do not attach or link such files in issues, discussions, or release artifacts.
 
-## Contributing
+## Maintenance
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Research references and verified findings are kept in [PROJECT_REPORT.md](PROJECT_REPORT.md).
+Duet is independently maintained and does not accept outside contributions or pull requests; see [CONTRIBUTING.md](CONTRIBUTING.md). Research references and verified findings are kept in [PROJECT_REPORT.md](PROJECT_REPORT.md).
 
 ## License
 
