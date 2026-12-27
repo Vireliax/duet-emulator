@@ -2,7 +2,7 @@
 
 Duet is an original, open-source Nintendo DS emulator, designed first for Android and built around a platform-independent C++17 core. Windows support is a future goal; it is not part of the current build scope.
 
-> **Status: foundation only.** Duet cannot run games yet. The repository currently contains project documentation, a minimal Android shell, and a native placeholder library that verifies the NDK/CMake pipeline.
+> **Status: early CPU foundation.** Duet cannot run games yet. The repository contains project documentation, a minimal Android shell, and a platform-independent C++17 CPU foundation for the ARM946E-S (ARM9) and ARM7TDMI (ARM7). There is no memory bus, exception model, or emulated machine yet.
 
 ## Direction
 
@@ -16,7 +16,7 @@ Duet is an original, open-source Nintendo DS emulator, designed first for Androi
 
 ```text
 app/                    Minimal Android shell (Kotlin)
-native/                 Android NDK/CMake entry point and placeholder library
+native/                 Platform-neutral C++17 CPU core, Android JNI library, and host tests
 docs/                   Architecture and performance policies
 scripts/                Release-note extraction
 .github/workflows/      Android CI and tagged-release workflows
@@ -26,6 +26,29 @@ CHANGELOG.md            Release history and unreleased changes
 ```
 
 The planned emulator modules and dependency rules are described in [docs/architecture.md](docs/architecture.md).
+
+## CPU foundation (Milestone 1)
+
+The first emulator module is a correctness-first interpreter foundation shared by both DS processors, selected with `CpuModel::Arm7Tdmi` or `CpuModel::Arm946eS`:
+
+- **Architectural state:** shared R0–R7 and non-FIQ R8–R12, FIQ R8–R14, banked R13/R14 and SPSRs for FIQ, IRQ, Supervisor, Abort, and Undefined modes, User/System sharing, and deterministic reset into Supervisor mode with IRQ/FIQ masked. CPSR bits are masked per model (ARM9 keeps the Q flag).
+- **ARM state:** all 16 data-processing opcodes with immediate operands, immediate shifts, and register-specified shifts (`LSL`, `LSR`, `ASR`, `ROR`, `RRX`); `B`, `BL`, and `BX`; all 15 condition codes. ARM946E-S additionally implements `BLX` (immediate and register) and `CLZ`.
+- **Thumb state:** formats 1–5 (except `MUL`), 12, 13, 16, 18, and 19, including ARM/Thumb interworking through `BX`. The `BL`/`BLX` pair and format-5 `BLX` are gated to ARM946E-S.
+- **Step result:** unsupported encodings return `StepResult::Unimplemented` without changing registers, flags, or the PC.
+
+Not implemented yet: loads and stores, push/pop, LDM/STM, multiplies, saturation/DSP instructions, MRS/MSR, SWI and exceptions, CP15/TCM/caches, cycle timing, MMIO, and data memory. Those arrive in later milestones.
+
+## Running the CPU tests
+
+The CPU core has no Android or OS dependencies. With CMake 3.22.1+ and a C++17 compiler:
+
+```bash
+cmake -S native -B native/build/host -DDUET_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build native/build/host --parallel
+ctest --test-dir native/build/host --output-on-failure
+```
+
+CI runs these commands in the `cpu-tests` job on Linux before building the Android debug APK.
 
 ## Building the Android app
 

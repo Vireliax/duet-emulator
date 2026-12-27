@@ -56,6 +56,28 @@ The order is deliberate:
 5. Optional GPU-accelerated 3D behind the same conformance tests.
 6. A separate x86-64 JIT only if/when Windows x64 becomes a target.
 
-## Current foundation placeholder
+## Current implementation state (Milestone 1)
 
-`native/CMakeLists.txt` builds `libduet_core.so` with a version query only. It exists to prove the NDK, CMake, JNI, and APK path. It is not an emulator core and should be replaced incrementally by the real module structure.
+The first core module is in place: a platform-neutral CPU foundation shared by both processors. It implements the state and a focused instruction subset, not a complete CPU.
+
+| Path | Responsibility |
+|---|---|
+| `native/include/duet/cpu/cpu.h` | Public CPU interface: `CpuModel`, `ProcessorMode`, `StepResult`, CPSR flag constants, the fetch-only `Bus`, and `Cpu`. |
+| `native/src/cpu/cpu.cpp` | Reset, CPSR/SPSR masking, physical register banking, mode mapping, register/PC read and write rules, and `Cpu::step` fetch dispatch. |
+| `native/src/cpu/arm.cpp` | ARM-state decode and execute (data processing, branches, `BX`, and ARM946E-S `BLX`/`CLZ`). |
+| `native/src/cpu/thumb.cpp` | Thumb-state decode and execute for formats 1–5 (except `MUL`), 12, 13, 16, 18, and 19. |
+| `native/src/cpu/alu.cpp` | Interpreter helpers: shifts and `RRX`, add-with-carry and overflow, condition evaluation, and `CLZ`. |
+| `native/tests/` | Host-side unit tests for state, banking, flags, ARM/Thumb instructions, interworking, and unsupported encodings. |
+
+Build layout in `native/CMakeLists.txt`:
+
+- `duet_cpu` (static library) contains only the CPU sources and public headers. It does not include Android, JNI, or OS headers, and can be built on any host with a C++17 compiler.
+- `duet_core` (shared library) is defined only for Android builds. It keeps `jni.cpp` and `version.cpp`, links `duet_cpu` and `log`, and remains the only JNI entry point. The app does not execute guest code yet.
+- `duet_cpu_tests` is built only when `-DDUET_BUILD_TESTS=ON` and not for Android. CI runs it in the `cpu-tests` job.
+
+Deliberate boundaries for this milestone:
+
+- Execution is fetch-only. The `Bus` provides `read16`/`read32` for instruction fetch; there are no data accesses, MMIO, or memory regions yet.
+- `Cpu` selects ARM7TDMI or ARM946E-S behavior through `CpuModel`. Format differences are gated explicitly (for example, Q-bit storage, `BLX`, and `CLZ` exist only on ARM946E-S).
+- Unsupported encodings return `StepResult::Unimplemented` before mutating state or advancing the PC. Condition-failed ARM instructions are treated as NOPs and do advance.
+- Exceptions and SWI, CP15/TCM/caches, cycle timing, and the machine/scheduler layer are out of scope and will be added behind this interface rather than inside the instruction decoders.
