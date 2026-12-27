@@ -107,6 +107,45 @@ constexpr std::uint32_t armClz(std::uint32_t cond, std::uint32_t rd, std::uint32
     return (cond << 28) | 0x016F0F10u | ((rd & 0xFu) << 12) | (rm & 0xFu);
 }
 
+constexpr std::uint32_t armMul(std::uint32_t cond, bool accumulate, bool setFlags,
+                               std::uint32_t rd, std::uint32_t rn, std::uint32_t rs,
+                               std::uint32_t rm) {
+    return (cond << 28) | (accumulate ? (1u << 21) : 0u) | (setFlags ? (1u << 20) : 0u) |
+           ((rd & 0xFu) << 16) | ((rn & 0xFu) << 12) | ((rs & 0xFu) << 8) |
+           (1u << 7) | (1u << 4) | (rm & 0xFu);
+}
+
+constexpr std::uint32_t armMulLong(std::uint32_t cond, bool isSigned, bool accumulate,
+                                   bool setFlags, std::uint32_t rdHi, std::uint32_t rdLo,
+                                   std::uint32_t rs, std::uint32_t rm) {
+    return (cond << 28) | (1u << 23) | (isSigned ? (1u << 22) : 0u) |
+           (accumulate ? (1u << 21) : 0u) | (setFlags ? (1u << 20) : 0u) |
+           ((rdHi & 0xFu) << 16) | ((rdLo & 0xFu) << 12) | ((rs & 0xFu) << 8) |
+           (1u << 7) | (1u << 4) | (rm & 0xFu);
+}
+
+constexpr std::uint32_t armMrs(std::uint32_t cond, bool useSpsr, std::uint32_t rd) {
+    return (cond << 28) | 0x010F0000u | (useSpsr ? (1u << 22) : 0u) | ((rd & 0xFu) << 12);
+}
+
+// fieldMask: bit 0 = control (c), bit 1 = extension (x), bit 2 = status (s),
+// bit 3 = flags (f).
+constexpr std::uint32_t armMsrReg(std::uint32_t cond, bool useSpsr, std::uint32_t fieldMask,
+                                  std::uint32_t rm) {
+    return (cond << 28) | 0x0120F000u | (useSpsr ? (1u << 22) : 0u) |
+           ((fieldMask & 0xFu) << 16) | (rm & 0xFu);
+}
+
+constexpr std::uint32_t armMsrImm(std::uint32_t cond, bool useSpsr, std::uint32_t fieldMask,
+                                  std::uint32_t rotate, std::uint32_t imm8) {
+    return (cond << 28) | 0x0320F000u | (useSpsr ? (1u << 22) : 0u) |
+           ((fieldMask & 0xFu) << 16) | ((rotate & 0xFu) << 8) | (imm8 & 0xFFu);
+}
+
+constexpr std::uint32_t armSwi(std::uint32_t cond, std::uint32_t imm24) {
+    return (cond << 28) | 0x0F000000u | (imm24 & 0xFFFFFFu);
+}
+
 constexpr std::uint32_t armBlxImm(bool h, std::uint32_t imm24) {
     return 0xFA000000u | (h ? (1u << 24) : 0u) | (imm24 & 0xFFFFFFu);
 }
@@ -153,6 +192,10 @@ constexpr std::uint16_t thumbLoadAddress(bool useSp, std::uint32_t rd, std::uint
 constexpr std::uint16_t thumbSpAdjust(bool subtract, std::uint32_t word7) {
     return static_cast<std::uint16_t>(0xB000u | (subtract ? (1u << 7) : 0u) |
                                       (word7 & 0x7Fu));
+}
+
+constexpr std::uint16_t thumbSwi(std::uint32_t imm8) {
+    return static_cast<std::uint16_t>(0xDF00u | (imm8 & 0xFFu));
 }
 
 constexpr std::uint16_t thumbCondBranch(std::uint32_t cond, std::uint32_t offset8) {
@@ -1085,18 +1128,12 @@ void testArmUnsupportedEncodings() {
         const char* name;
     };
     static const Case cases[] = {
-        {0xE891000Fu, "LDM"},
-        {0xE881000Fu, "STM"},
-        {0xE0000291u, "MUL"},
-        {0xE0810392u, "multiply long space"},
-        {0xE10F0000u, "MRS"},
-        {0xE129F000u, "MSR register"},
-        {0xE329F0FFu, "MSR immediate"},
-        {0xEF000000u, "SWI"},
         {0xEE110F10u, "MRC CP15"},
         {0xE1000090u, "SWP"},
+        {0xE1000080u, "SMLAxy (DSP multiply)"},
         {0xE18100D0u, "signed store / LDRD space"},
         {0xE6000010u, "media space"},
+        {0xE12FFF20u, "BKPT"},
     };
 
     for (const Case& testCase : cases) {
@@ -1113,6 +1150,851 @@ void testArmUnsupportedEncodings() {
         DUET_CHECK(cpu.reg(0u) == 0x12345678u);
         DUET_CHECK(cpu.reg(14u) == 0xAAAA5555u);
         DUET_CHECK(cpu.cpsr() == flags);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ARM multiplies (MUL, MLA, UMULL, UMLAL, SMULL, SMLAL).
+// ---------------------------------------------------------------------------
+
+void testArmMultiply() {
+    // MUL (S = 0): result written, no flags or other registers change.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        Cpu cpu(model);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 7u);
+        cpu.setReg(2u, 6u);
+        cpu.setReg(3u, 0xAAAAAAAAu);
+        cpu.setReg(4u, 0x55555555u);
+        setFlags(cpu, true, true, true, true);
+        const std::uint32_t flags = cpu.cpsr();
+        bus.write32(kArmPc, armMul(0xEu, false, false, 3u, 0u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 42u);
+        DUET_CHECK(cpu.reg(1u) == 7u);
+        DUET_CHECK(cpu.reg(2u) == 6u);
+        DUET_CHECK(cpu.reg(4u) == 0x55555555u);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.cpsr() == flags);
+    }
+
+    // MUL with S = 1: N and Z update, C and V keep their previous values.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0xFFFFFFFFu);
+        cpu.setReg(2u, 2u);
+        setFlags(cpu, false, true, true, true);
+        bus.write32(kArmPc, armMul(0xEu, false, true, 3u, 0u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0xFFFFFFFEu);
+        expectFlags(cpu, true, false, true, true);
+    }
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0x00010000u);
+        cpu.setReg(2u, 0x00010000u);
+        setFlags(cpu, true, true, false, true);
+        bus.write32(kArmPc, armMul(0xEu, false, true, 3u, 0u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0u);
+        expectFlags(cpu, false, true, false, true);
+    }
+
+    // MLA: Rd = Rm * Rs + Rn, including Rd aliasing Rn.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        Cpu cpu(model);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 10u);
+        cpu.setReg(2u, 20u);
+        cpu.setReg(3u, 5u);
+        cpu.setReg(4u, 0xDEADBEEFu);
+        setFlags(cpu, true, true, false, true);
+        bus.write32(kArmPc, armMul(0xEu, true, true, 4u, 3u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(4u) == 205u);
+        DUET_CHECK(cpu.reg(3u) == 5u);
+        DUET_CHECK(cpu.reg(1u) == 10u);
+        DUET_CHECK(cpu.reg(2u) == 20u);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        expectFlags(cpu, false, false, false, true);
+
+        // Rd == Rn: the accumulator is read before the destination write.
+        setFlags(cpu, true, true, true, false);
+        cpu.setReg(4u, 100u);
+        bus.write32(cpu.pc(), armMul(0xEu, true, false, 4u, 4u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(4u) == 300u);
+        DUET_CHECK(cpu.pc() == kArmPc + 8u);
+        expectFlags(cpu, true, true, true, false);
+    }
+
+    // MLA with S = 1 producing a negative result.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 1u);
+        cpu.setReg(2u, 1u);
+        cpu.setReg(3u, 0xFFFFFFFEu);
+        setFlags(cpu, false, true, false, false);
+        bus.write32(kArmPc, armMul(0xEu, true, true, 4u, 3u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(4u) == 0xFFFFFFFFu);
+        expectFlags(cpu, true, false, false, false);
+    }
+
+    // Rd == Rs is permitted on both models; only ARM7TDMI restricts Rd == Rm.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 5u);
+        cpu.setReg(7u, 7u);
+        bus.write32(kArmPc, armMul(0xEu, false, false, 7u, 0u, 7u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(7u) == 35u);
+    }
+
+    // Rd == Rm: allowed on ARM946E-S (operands are read before the write),
+    // refused as UNPREDICTABLE on ARM7TDMI for MUL and MLA.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(2u, 3u);
+        cpu.setReg(3u, 7u);
+        bus.write32(kArmPc, armMul(0xEu, false, false, 2u, 0u, 3u, 2u));  // MUL r2, r2, r3
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(2u) == 21u);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+
+        cpu.setReg(2u, 5u);
+        cpu.setReg(3u, 7u);
+        // MLA r2, r2, r3, r2: 5 * 7 + 5 = 40 (Rm = Rd = Rn = r2).
+        bus.write32(cpu.pc(), armMul(0xEu, true, false, 2u, 2u, 3u, 2u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(2u) == 40u);
+        DUET_CHECK(cpu.pc() == kArmPc + 8u);
+    }
+    for (const bool accumulate : {false, true}) {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(2u, 3u);
+        cpu.setReg(3u, 7u);
+        cpu.setReg(4u, 2u);
+        const std::uint32_t flags = cpu.cpsr();
+        bus.write32(kArmPc, armMul(0xEu, accumulate, true, 2u, accumulate ? 4u : 0u, 3u, 2u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.reg(2u) == 3u);
+        DUET_CHECK(cpu.reg(3u) == 7u);
+        DUET_CHECK(cpu.reg(4u) == 2u);
+        DUET_CHECK(cpu.cpsr() == flags);
+    }
+
+    // UMULL: unsigned 32 x 32 -> 64. N is bit 63 of the pair; Z tests the
+    // whole 64-bit result; C and V keep their previous values.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        Cpu cpu(model);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0xFFFFFFFFu);
+        cpu.setReg(2u, 0xFFFFFFFFu);
+        cpu.setReg(3u, 0xAAAAAAAAu);
+        cpu.setReg(4u, 0x55555555u);
+        setFlags(cpu, false, true, true, true);
+        bus.write32(kArmPc, armMulLong(0xEu, false, false, true, 4u, 3u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0x00000001u);
+        DUET_CHECK(cpu.reg(4u) == 0xFFFFFFFEu);
+        DUET_CHECK(cpu.reg(1u) == 0xFFFFFFFFu);
+        DUET_CHECK(cpu.reg(2u) == 0xFFFFFFFFu);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        expectFlags(cpu, true, false, true, true);
+    }
+    {
+        // Zero product sets Z and clears N.
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0u);
+        cpu.setReg(2u, 0xFFFFFFFFu);
+        cpu.setReg(3u, 0xAAAAAAAAu);
+        cpu.setReg(4u, 0x55555555u);
+        setFlags(cpu, true, false, false, true);
+        bus.write32(kArmPc, armMulLong(0xEu, false, false, true, 4u, 3u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0u);
+        DUET_CHECK(cpu.reg(4u) == 0u);
+        expectFlags(cpu, false, true, false, true);
+    }
+    {
+        // S = 0 leaves every flag alone.
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0xFFFFFFFFu);
+        cpu.setReg(2u, 0xFFFFFFFFu);
+        setFlags(cpu, false, false, false, false);
+        const std::uint32_t flags = cpu.cpsr();
+        bus.write32(kArmPc, armMulLong(0xEu, false, false, false, 4u, 3u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 1u);
+        DUET_CHECK(cpu.reg(4u) == 0xFFFFFFFEu);
+        DUET_CHECK(cpu.cpsr() == flags);
+    }
+
+    // UMLAL: the old RdHi:RdLo pair is added to the product.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0x80000000u);
+        cpu.setReg(2u, 2u);  // Product 0x0000000100000000.
+        cpu.setReg(3u, 0xFFFFFFFFu);
+        cpu.setReg(4u, 0x00000000u);
+        setFlags(cpu, false, true, true, false);
+        bus.write32(kArmPc, armMulLong(0xEu, false, true, true, 4u, 3u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0xFFFFFFFFu);
+        DUET_CHECK(cpu.reg(4u) == 0x00000001u);
+        expectFlags(cpu, false, false, true, false);
+
+        setFlags(cpu, false, true, false, true);
+        cpu.setReg(1u, 0xFFFFFFFFu);
+        cpu.setReg(2u, 0xFFFFFFFFu);
+        cpu.setReg(3u, 0x00000002u);
+        cpu.setReg(4u, 0x00000001u);
+        // 0xFFFFFFFE00000001 + 0x0000000100000002 = 0xFFFFFFFF00000003.
+        bus.write32(cpu.pc(), armMulLong(0xEu, false, true, true, 4u, 3u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0x00000003u);
+        DUET_CHECK(cpu.reg(4u) == 0xFFFFFFFFu);
+        expectFlags(cpu, true, false, false, true);
+    }
+
+    // UMLAL with RdLo == Rs is permitted on ARM7TDMI and ARM946E-S.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 3u);  // Rm
+        cpu.setReg(2u, 3u);  // Rs == RdLo
+        // RdLo = r2 = Rs = 3, RdHi = r4 = 0, Rs = r2 = 3, Rm = r1 = 3:
+        // product 9 plus addend 0x00000000_00000003 = 12.
+        cpu.setReg(4u, 0u);
+        bus.write32(kArmPc, armMulLong(0xEu, false, true, false, 4u, 2u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(2u) == 12u);
+        DUET_CHECK(cpu.reg(4u) == 0u);
+    }
+
+    // SMULL: signed operands with a two's-complement 64-bit result.
+    {
+        struct LongCase {
+            std::uint32_t rm;
+            std::uint32_t rs;
+            std::uint32_t lo;
+            std::uint32_t hi;
+            bool n;
+            bool z;
+        };
+        static const LongCase cases[] = {
+            {0xFFFFFFFFu, 0x00000002u, 0xFFFFFFFEu, 0xFFFFFFFFu, true, false},   // -1 * 2
+            {0xFFFFFFFEu, 0x00000003u, 0xFFFFFFFAu, 0xFFFFFFFFu, true, false},   // -2 * 3
+            {0xFFFFFFFFu, 0xFFFFFFFFu, 0x00000001u, 0x00000000u, false, false},  // -1 * -1
+            {0x80000000u, 0x80000000u, 0x00000000u, 0x40000000u, false, false},  // min * min
+            {0x80000000u, 0x00000002u, 0x00000000u, 0xFFFFFFFFu, true, false},   // min * 2
+            {0x7FFFFFFFu, 0x00000002u, 0xFFFFFFFEu, 0x00000000u, false, false},  // max * 2
+        };
+
+        for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+            for (const LongCase& testCase : cases) {
+                Cpu cpu(model);
+                TestBus bus;
+                setArmState(cpu, kArmPc);
+                cpu.setReg(1u, testCase.rm);
+                cpu.setReg(2u, testCase.rs);
+                cpu.setReg(3u, 0xAAAAAAAAu);
+                cpu.setReg(4u, 0x55555555u);
+                setFlags(cpu, false, true, true, false);
+                bus.write32(kArmPc, armMulLong(0xEu, true, false, true, 4u, 3u, 2u, 1u));
+                DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+                DUET_CHECK(cpu.reg(3u) == testCase.lo);
+                DUET_CHECK(cpu.reg(4u) == testCase.hi);
+                DUET_CHECK(cpu.reg(1u) == testCase.rm);
+                DUET_CHECK(cpu.reg(2u) == testCase.rs);
+                DUET_CHECK(cpu.pc() == kArmPc + 4u);
+                expectFlags(cpu, testCase.n, testCase.z, true, false);
+            }
+        }
+    }
+
+    // SMLAL: signed product plus the old 64-bit accumulator.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0xFFFFFFFFu);  // Rm = -1
+        cpu.setReg(2u, 3u);           // Rs = 3 -> product -3
+        cpu.setReg(3u, 0xFFFFFFF6u);  // Addend -10
+        cpu.setReg(4u, 0xFFFFFFFFu);
+        setFlags(cpu, false, true, false, true);
+        bus.write32(kArmPc, armMulLong(0xEu, true, true, true, 4u, 3u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0xFFFFFFF3u);  // -13
+        DUET_CHECK(cpu.reg(4u) == 0xFFFFFFFFu);
+        expectFlags(cpu, true, false, false, true);
+
+        // A result that is zero after the accumulation sets Z.
+        setFlags(cpu, true, false, true, true);
+        cpu.setReg(1u, 0xFFFFFFFFu);  // -1
+        cpu.setReg(2u, 3u);           // -3
+        cpu.setReg(3u, 3u);
+        cpu.setReg(4u, 0u);
+        bus.write32(cpu.pc(), armMulLong(0xEu, true, true, true, 4u, 3u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0u);
+        DUET_CHECK(cpu.reg(4u) == 0u);
+        expectFlags(cpu, false, true, true, true);
+    }
+
+    // Long multiplies with RdLo or RdHi equal to Rm: allowed on ARM946E-S
+    // (operands are read first), refused on ARM7TDMI.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(2u, 0x10000u);
+        cpu.setReg(3u, 0x10000u);
+        // UMULL r2, r3, r3, r2 -> RdLo = Rm = r2, RdHi = r3.
+        bus.write32(kArmPc, armMulLong(0xEu, false, false, false, 3u, 2u, 3u, 2u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(2u) == 0u);
+        DUET_CHECK(cpu.reg(3u) == 1u);
+    }
+    for (const bool unsignedForm : {true, false}) {
+        for (const bool hiIsRm : {false, true}) {
+            Cpu cpu(CpuModel::Arm7Tdmi);
+            TestBus bus;
+            setArmState(cpu, kArmPc);
+            cpu.setReg(1u, 2u);  // Rm
+            cpu.setReg(2u, 3u);  // Rs
+            cpu.setReg(3u, 4u);
+            cpu.setReg(4u, 5u);
+            const std::uint32_t rdHi = hiIsRm ? 1u : 4u;
+            const std::uint32_t rdLo = hiIsRm ? 3u : 1u;
+            const std::uint32_t flags = cpu.cpsr();
+            bus.write32(kArmPc, armMulLong(0xEu, !unsignedForm, false, true, rdHi, rdLo, 2u, 1u));
+            DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+            DUET_CHECK(cpu.pc() == kArmPc);
+            DUET_CHECK(cpu.reg(3u) == 4u);
+            DUET_CHECK(cpu.reg(4u) == 5u);
+            DUET_CHECK(cpu.cpsr() == flags);
+        }
+    }
+
+    // UNPREDICTABLE and unallocated multiply forms are refused with no
+    // state change on both models.
+    {
+        struct Refused {
+            std::uint32_t encoding;
+            const char* name;
+        };
+        const Refused cases[] = {
+            // RdHi == RdLo.
+            {armMulLong(0xEu, false, false, true, 3u, 3u, 2u, 1u), "UMULL RdHi == RdLo"},
+            {armMulLong(0xEu, true, true, true, 4u, 4u, 2u, 1u), "SMLAL RdHi == RdLo"},
+            // R15 as any operand or destination.
+            {armMul(0xEu, false, true, 15u, 0u, 2u, 1u), "MUL Rd = PC"},
+            {armMul(0xEu, false, true, 3u, 0u, 2u, 15u), "MUL Rm = PC"},
+            {armMul(0xEu, false, true, 3u, 0u, 15u, 1u), "MUL Rs = PC"},
+            {armMul(0xEu, true, true, 3u, 15u, 2u, 1u), "MLA Rn = PC"},
+            {armMul(0xEu, true, true, 15u, 4u, 2u, 1u), "MLA Rd = PC"},
+            {armMulLong(0xEu, false, false, true, 15u, 3u, 2u, 1u), "UMULL RdHi = PC"},
+            {armMulLong(0xEu, false, false, true, 4u, 15u, 2u, 1u), "UMULL RdLo = PC"},
+            {armMulLong(0xEu, false, false, true, 4u, 3u, 15u, 1u), "UMULL Rs = PC"},
+            {armMulLong(0xEu, false, false, true, 4u, 3u, 2u, 15u), "UMULL Rm = PC"},
+            {armMulLong(0xEu, true, true, true, 15u, 3u, 2u, 1u), "SMLAL RdHi = PC"},
+            // MUL with non-zero SBZ bits 15:12 (the MLA Rn field).
+            {armMul(0xEu, false, true, 3u, 1u, 2u, 1u), "MUL with SBZ field set"},
+            // Bit 22 set with bit 23 clear is not a MUL/MLA encoding.
+            {armMul(0xEu, false, false, 3u, 0u, 2u, 1u) | (1u << 22), "MUL space with bit 22 set"},
+            {armMul(0xEu, true, false, 3u, 4u, 2u, 1u) | (1u << 22), "MLA space with bit 22 set"},
+        };
+
+        for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+            for (const Refused& testCase : cases) {
+                Cpu cpu(model);
+                TestBus bus;
+                setArmState(cpu, kArmPc);
+                for (std::uint8_t i = 0u; i < 15u; ++i) {
+                    cpu.setReg(i, 0x1000u + i);
+                }
+                setFlags(cpu, true, false, true, false);
+                const std::uint32_t flags = cpu.cpsr();
+                bus.write32(kArmPc, testCase.encoding);
+                DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+                (void)testCase.name;
+                DUET_CHECK(cpu.pc() == kArmPc);
+                DUET_CHECK(cpu.cpsr() == flags);
+                for (std::uint8_t i = 0u; i < 15u; ++i) {
+                    DUET_CHECK(cpu.reg(i) == 0x1000u + i);
+                }
+            }
+        }
+    }
+
+    // A failed condition makes MUL and MLA NOPs: only the PC advances.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 7u);
+        cpu.setReg(2u, 6u);
+        cpu.setReg(3u, 0xAAAAAAAAu);
+        cpu.setReg(4u, 0xBBBBBBBBu);
+        setFlags(cpu, false, false, false, false);  // Z clear: EQ fails
+        const std::uint32_t flags = cpu.cpsr();
+        bus.write32(kArmPc, armMul(0x0u, false, true, 3u, 0u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.reg(3u) == 0xAAAAAAAAu);
+        DUET_CHECK(cpu.cpsr() == flags);
+
+        bus.write32(cpu.pc(), armMul(0x0u, true, true, 4u, 3u, 2u, 1u));
+        bus.write32(cpu.pc() + 4u, armMulLong(0x0u, false, false, true, 4u, 3u, 2u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 8u);
+        DUET_CHECK(cpu.reg(3u) == 0xAAAAAAAAu);
+        DUET_CHECK(cpu.reg(4u) == 0xBBBBBBBBu);
+        DUET_CHECK(cpu.cpsr() == flags);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ARM MRS and MSR.
+// ---------------------------------------------------------------------------
+
+void testArmPsrTransfer() {
+    // MRS Rd, CPSR reads the live CPSR, including Q on ARM946E-S only.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        Cpu cpu(model);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setCpsr(0xF80000D3u);  // N,Z,C,V,Q, I,F, Supervisor
+        cpu.setReg(3u, 0xAAAAAAAAu);
+        bus.write32(kArmPc, armMrs(0xEu, false, 3u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == cpu.cpsr());
+        if (model == CpuModel::Arm946eS) {
+            DUET_CHECK(cpu.reg(3u) == 0xF80000D3u);
+            DUET_CHECK((cpu.reg(3u) & kCpsrQ) != 0u);
+        } else {
+            DUET_CHECK(cpu.reg(3u) == 0xF00000D3u);
+            DUET_CHECK((cpu.reg(3u) & kCpsrQ) == 0u);
+        }
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+    }
+
+    // MRS Rd, CPSR works in User mode.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::User);
+        setArmState(cpu, kArmPc);
+        cpu.setCpsr(0x60000010u);
+        cpu.setReg(3u, 0xAAAAAAAAu);
+        bus.write32(kArmPc, armMrs(0xEu, false, 3u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0x60000010u);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+    }
+
+    // MRS Rd, SPSR returns the active mode's SPSR in every privileged mode.
+    for (const ProcessorMode mode : {ProcessorMode::Fiq, ProcessorMode::Irq,
+                                     ProcessorMode::Supervisor, ProcessorMode::Abort,
+                                     ProcessorMode::Undefined}) {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setMode(cpu, mode);
+        setArmState(cpu, kArmPc);
+        const std::uint32_t saved = 0xA0000013u;
+        cpu.setSpsr(saved);
+        cpu.setReg(3u, 0u);
+        bus.write32(kArmPc, armMrs(0xEu, true, 3u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == saved);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+    }
+
+    // MRS Rd, SPSR is refused in User and System modes (no SPSR).
+    for (const ProcessorMode mode : {ProcessorMode::User, ProcessorMode::System}) {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setMode(cpu, mode);
+        setArmState(cpu, kArmPc);
+        cpu.setReg(3u, 0xAAAAAAAAu);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armMrs(0xEu, true, 3u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.reg(3u) == 0xAAAAAAAAu);
+        DUET_CHECK(cpu.cpsr() == before);
+    }
+
+    // MRS with Rd == R15 is refused.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armMrs(0xEu, false, 15u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.cpsr() == before);
+    }
+
+    // Condition-failed MRS and MSR are NOPs.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        setFlags(cpu, false, false, false, false);  // Z clear: EQ fails
+        cpu.setReg(3u, 0xAAAAAAAAu);
+        cpu.setReg(1u, 0xFFFFFFFFu);
+        const std::uint32_t flags = cpu.cpsr();
+        bus.write32(kArmPc, armMrs(0x0u, false, 3u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.reg(3u) == 0xAAAAAAAAu);
+        DUET_CHECK(cpu.cpsr() == flags);
+
+        bus.write32(cpu.pc(), armMsrReg(0x0u, false, 0x9u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 8u);
+        DUET_CHECK(cpu.cpsr() == flags);
+    }
+
+    // MSR CPSR_f writes only the condition flags; other bits are untouched.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0xA0000000u);
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x8u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.cpsr() == 0xA00000D3u);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+    }
+
+    // MSR immediate rotates the 8-bit constant right by an even amount:
+    // ROR(0x0A, 4) = 0xA0000000. (Bits 26:24 are unallocated, so an operand
+    // such as 0xA5000000 is refused even when only flags are selected; that
+    // is covered below.)
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        setFlags(cpu, false, false, false, false);
+        bus.write32(kArmPc, armMsrImm(0xEu, false, 0x8u, 2u, 0x0Au));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectFlags(cpu, true, false, true, false);
+        DUET_CHECK(cpu.cpsr() == 0xA00000D3u);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+    }
+
+    // Unallocated flag-byte bits in the operand (bits 26:24 and, on
+    // ARM7TDMI, bit 27) are refused even though only the flags byte is
+    // selected.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        Cpu cpu(model);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0xA5000000u);  // N, C plus unallocated bits 26 and 24.
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x8u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.pc() == kArmPc);
+    }
+
+    // MSR CPSR_c switches mode. Bits outside the writable mask keep their
+    // old values even though they are set in the operand: on ARMv4T/v5TE
+    // the control byte only allows the mode field, so I and F are not
+    // changed by MSR.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        setFlags(cpu, false, false, false, false);
+        cpu.setReg(1u, 0xF0000012u);  // IRQ with all flags set
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Irq);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.cpsr() == (kCpsrI | kCpsrF | modeBits(0x12u)));
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+    }
+
+    // Invalid resulting mode fields are refused before any change. The high
+    // mode bit comes from the old CPSR, so low bits 0b0000 select User mode
+    // from Supervisor mode and low bits 0b0100 would name mode 0x14.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0x00000014u);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.pc() == kArmPc);
+
+        cpu.setReg(1u, 0x00000000u);
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::User);
+        DUET_CHECK(cpu.cpsr() == 0x000000D0u);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+    }
+
+    // System mode is privileged for MSR: CPSR_c can leave System mode.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::System);
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0x00000013u);  // Supervisor
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.cpsr() == (kCpsrI | kCpsrF | modeBits(0x13u)));
+    }
+
+    // Privileged MSR refuses an operand with the T bit set, even when only
+    // the flags field is selected.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0xF0000020u);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x8u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.pc() == kArmPc);
+
+        bus.write32(kArmPc, armMsrImm(0xEu, false, 0x1u, 0u, 0x33u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.pc() == kArmPc);
+    }
+
+    // User mode: only the condition flags are writable. A combined f+c
+    // write updates the flags and ignores T and the mode field, without
+    // refusing the instruction.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::User);
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0xF000003Fu);  // Flags, T, and a mode field.
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x9u, 1u));  // CPSR_fc, R1
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::User);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.cpsr() == 0xF00000D0u);  // I, F, and User mode kept.
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+
+        const std::uint32_t before = cpu.cpsr();
+        cpu.setReg(1u, 0x00000013u);
+        bus.write32(cpu.pc(), armMsrReg(0xEu, false, 0x1u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::User);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.pc() == kArmPc + 8u);
+    }
+
+    // Q is writable through the flags byte on ARM946E-S and refused as an
+    // unallocated bit on ARM7TDMI.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0x68000000u);  // Q | Z | C
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x8u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.cpsr() == 0x680000D3u);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+
+        bus.write32(cpu.pc(), armMrs(0xEu, false, 3u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0x680000D3u);
+
+        // Writing the flags byte again with Q clear clears Q:
+        // ROR(0x0F, 4) = 0xF0000000.
+        bus.write32(cpu.pc(), armMsrImm(0xEu, false, 0x8u, 2u, 0x0Fu));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.cpsr() == 0xF00000D3u);
+    }
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0x68000000u);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x8u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.pc() == kArmPc);
+    }
+
+    // The unallocated-bit check covers the whole operand, not only the
+    // selected fields: bit 8 is refused even when only the control byte is
+    // selected. The extension and status bytes are otherwise accepted as
+    // no-ops when the operand has no unallocated bits set.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        Cpu cpu(model);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0x00000113u);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.cpsr() == before);
+
+        const std::uint32_t before2 = cpu.cpsr();
+        bus.write32(kArmPc, armMsrImm(0xEu, false, 0x0u, 12u, 0x01u));  // ROR(1, 24) = 0x00000100
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.cpsr() == before2);
+
+        // x and s selected with a clean operand: accepted, nothing changes.
+        cpu.setReg(1u, 0u);
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x6u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.cpsr() == before2);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+    }
+
+    // An empty field mask is a no-op when the operand is otherwise valid.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0xF000001Fu);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x0u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+    }
+
+    // MSR register with Rm == R15 is refused.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x8u, 15u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.cpsr() == before);
+    }
+
+    // MSR SPSR: from a reset SPSR (0) any write to the mode field would
+    // yield an invalid mode and is refused.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::Irq);
+        setArmState(cpu, kArmPc);
+        DUET_CHECK(cpu.spsr() == 0u);
+        cpu.setReg(1u, 0x00000013u);
+        bus.write32(kArmPc, armMsrReg(0xEu, true, 0x1u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.spsr() == 0u);
+        DUET_CHECK(cpu.pc() == kArmPc);
+
+        // With a valid SPSR mode bit 4 set, the mode field can be written.
+        cpu.setSpsr(0x00000010u);  // User
+        cpu.setReg(1u, 0xF0000013u);
+        bus.write32(kArmPc, armMsrReg(0xEu, true, 0x9u, 1u));  // SPSR_fc
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.spsr() == 0xF0000013u);
+        DUET_CHECK(cpu.cpsr() == (kCpsrI | kCpsrF | modeBits(0x12u)));
+        DUET_CHECK(cpu.mode() == ProcessorMode::Irq);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+
+        // MRS reads the value just written.
+        bus.write32(cpu.pc(), armMrs(0xEu, true, 3u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0xF0000013u);
+
+        // A mode field that would leave an invalid mode is refused.
+        const std::uint32_t spsrBefore = cpu.spsr();
+        cpu.setReg(1u, 0x00000014u);
+        bus.write32(cpu.pc(), armMsrReg(0xEu, true, 0x1u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.spsr() == spsrBefore);
+        DUET_CHECK(cpu.pc() == kArmPc + 8u);
+
+        // SPSR writes may set T (unlike CPSR writes in privileged modes),
+        // and a combined fsxc write updates flags and T together.
+        cpu.setSpsr(0x00000010u);
+        cpu.setReg(1u, 0xF000003Fu);
+        bus.write32(cpu.pc(), armMsrReg(0xEu, true, 0xFu, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.spsr() == 0xF000003Fu);
+        DUET_CHECK((cpu.spsr() & kCpsrT) != 0u);
+        DUET_CHECK(!cpu.isThumb());  // The CPSR is unchanged.
+        DUET_CHECK(cpu.pc() == kArmPc + 12u);
+    }
+
+    // SPSR immediate form and ARM7TDMI flags-only write.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::Fiq);
+        setArmState(cpu, kArmPc);
+        cpu.setSpsr(0x0000001Fu);
+        // SPSR_f, #ROR(0x0A, 4) = #0xA0000000.
+        bus.write32(kArmPc, armMsrImm(0xEu, true, 0x8u, 2u, 0x0Au));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.spsr() == 0xA000001Fu);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+
+        // Unallocated bit 27 is refused in SPSR writes on ARM7TDMI.
+        const std::uint32_t before = cpu.spsr();
+        bus.write32(cpu.pc(), armMsrImm(0xEu, true, 0x8u, 4u, 0x08u));  // 0x08000000
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.spsr() == before);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+    }
+
+    // SPSR access is refused in User and System modes for MSR as well.
+    for (const ProcessorMode mode : {ProcessorMode::User, ProcessorMode::System}) {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setMode(cpu, mode);
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0xF0000013u);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armMsrReg(0xEu, true, 0x9u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.cpsr() == before);
     }
 }
 
@@ -1351,21 +2233,21 @@ void testThumbFormat4Alu() {
         runThumbAluCase(testCase);
     }
 
-    // MUL (opcode 13) is deferred: no register, flag, or PC change.
+    // MUL (opcode 13): Rd = Rd * Rs, sets N and Z only; C and V keep
+    // their previous values on both models.
     for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
         Cpu cpu(model);
         TestBus bus;
         setThumbState(cpu, kThumbPc);
-        cpu.setReg(1u, 0x1111u);
-        cpu.setReg(2u, 0x2222u);
-        setFlags(cpu, true, true, true, true);
-        const std::uint32_t flags = cpu.cpsr();
+        cpu.setReg(1u, 7u);
+        cpu.setReg(2u, 0xFFFFFFFDu);
+        setFlags(cpu, false, false, true, true);
         bus.write16(kThumbPc, thumbAlu(13u, 1u, 2u));
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.pc() == kThumbPc);
-        DUET_CHECK(cpu.reg(1u) == 0x1111u);
-        DUET_CHECK(cpu.reg(2u) == 0x2222u);
-        DUET_CHECK(cpu.cpsr() == flags);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+        DUET_CHECK(cpu.reg(1u) == 0xFFFFFFEBu);
+        DUET_CHECK(cpu.reg(2u) == 0xFFFFFFFDu);
+        expectFlags(cpu, true, false, true, true);
     }
 }
 
@@ -1741,19 +2623,17 @@ void testThumbConditionalBranches() {
     }
 
     {
-        // Condition 1110 is permanently undefined and 1111 is SWI in the
-        // ARMv4T encoding space: both are left unimplemented.
-        for (std::uint32_t cond = 14u; cond <= 15u; ++cond) {
-            Cpu cpu(CpuModel::Arm7Tdmi);
-            TestBus bus;
-            setThumbState(cpu, kThumbPc);
-            const std::uint32_t flags = cpu.cpsr();
-            bus.write16(kThumbPc, thumbCondBranch(cond, 0x10u));
-            DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-            DUET_CHECK(cpu.pc() == kThumbPc);
-            DUET_CHECK(cpu.cpsr() == flags);
-            DUET_CHECK(cpu.isThumb());
-        }
+        // Condition 1110 is permanently undefined. Condition 1111 is the
+        // SWI format and is covered by the exception tests.
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setThumbState(cpu, kThumbPc);
+        const std::uint32_t flags = cpu.cpsr();
+        bus.write16(kThumbPc, thumbCondBranch(14u, 0x10u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kThumbPc);
+        DUET_CHECK(cpu.cpsr() == flags);
+        DUET_CHECK(cpu.isThumb());
     }
 }
 
@@ -1918,17 +2798,16 @@ void testThumbBranchesAndLongCalls() {
 }
 
 void testThumbUnsupportedEncodings() {
-    // Push/pop, LDM/STM, SWI, and undefined encodings must report
-    // Unimplemented without touching state. Loads/stores (formats 6-11) have
-    // their own tests.
+    // Undefined encodings and empty register lists must report Unimplemented
+    // without touching state.
     static const std::uint16_t cases[] = {
-        0xB400u,  // Format 14: PUSH
-        0xBC00u,  // Format 14: POP
         0xB600u,  // Undefined encoding in the format 14 space
-        0xC000u,  // Format 15: STMIA
-        0xC800u,  // Format 15: LDMIA
+        0xBE00u,  // Undefined encoding in the format 14 space (POP side)
         0xDE00u,  // Permanently undefined (format 16, condition 1110)
-        0xDF00u,  // SWI
+        0xB400u,  // PUSH with an empty register list
+        0xBC00u,  // POP with an empty register list
+        0xC000u,  // STMIA with an empty register list
+        0xC800u,  // LDMIA with an empty register list
     };
 
     for (const std::uint16_t encoding : cases) {
@@ -1944,6 +2823,250 @@ void testThumbUnsupportedEncodings() {
         DUET_CHECK(cpu.reg(0u) == 0x12345678u);
         DUET_CHECK(cpu.reg(14u) == 0xAAAA5555u);
         DUET_CHECK(cpu.cpsr() == flags);
+        DUET_CHECK(cpu.isThumb());
+    }
+}
+
+void testThumbMultiply() {
+    // Rd = Rd * Rs with N and Z updated and C and V preserved, on both
+    // models.
+    {
+        struct MulCase {
+            std::uint32_t rd;
+            std::uint32_t rs;
+            std::uint32_t expected;
+            bool n;
+            bool z;
+        };
+        static const MulCase cases[] = {
+            {0xFFFFFFFFu, 2u, 0xFFFFFFFEu, true, false},
+            {0x00010000u, 0x00010000u, 0x00000000u, false, true},
+            {0u, 0x12345678u, 0x00000000u, false, true},
+            {0x00000000u, 0x00000000u, 0x00000000u, false, true},
+            {7u, 6u, 42u, false, false},
+            {0x00000002u, 0x80000000u, 0x00000000u, false, true},
+        };
+        for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+            for (const MulCase& testCase : cases) {
+                Cpu cpu(model);
+                TestBus bus;
+                setThumbState(cpu, kThumbPc);
+                cpu.setReg(1u, testCase.rd);
+                cpu.setReg(2u, testCase.rs);
+                cpu.setReg(3u, 0xAAAAAAAAu);
+                setFlags(cpu, !testCase.n, !testCase.z, true, false);
+                bus.write16(kThumbPc, thumbAlu(13u, 1u, 2u));
+                DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+                DUET_CHECK(cpu.reg(1u) == testCase.expected);
+                DUET_CHECK(cpu.reg(2u) == testCase.rs);
+                DUET_CHECK(cpu.reg(3u) == 0xAAAAAAAAu);
+                DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+                DUET_CHECK(cpu.isThumb());
+                expectFlags(cpu, testCase.n, testCase.z, true, false);
+            }
+        }
+    }
+
+    // Rd == Rs is UNPREDICTABLE and refused on both models with no change.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        Cpu cpu(model);
+        TestBus bus;
+        setThumbState(cpu, kThumbPc);
+        cpu.setReg(4u, 9u);
+        setFlags(cpu, true, false, true, true);
+        const std::uint32_t flags = cpu.cpsr();
+        bus.write16(kThumbPc, thumbAlu(13u, 4u, 4u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kThumbPc);
+        DUET_CHECK(cpu.reg(4u) == 9u);
+        DUET_CHECK(cpu.cpsr() == flags);
+        DUET_CHECK(cpu.isThumb());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SWI and exception entry.
+// ---------------------------------------------------------------------------
+
+void testSwiException() {
+    // ARM SWI from User mode: Supervisor ARM state, I set, F kept, SVC LR
+    // and SPSR capture the return state, PC = model SWI vector. The 24-bit
+    // comment field is ignored.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        const std::uint32_t vector =
+            model == CpuModel::Arm946eS ? 0xFFFF0008u : 0x00000008u;
+        Cpu cpu(model);
+        TestBus bus;
+        cpu.setSpsr(0x0000001Fu);  // Preload SVC SPSR: SWI must overwrite it.
+        cpu.setCpsr(allFlags | kCpsrF | modeBits(0x10u));  // User, F set, ARM
+        cpu.setPc(kArmPc);
+        cpu.setReg(14u, 0x11111111u);  // User LR
+        cpu.setReg(3u, 0xAAAAAAAAu);
+        const std::uint32_t before = cpu.cpsr();
+
+        bus.write32(kArmPc, armSwi(0xEu, 0xABCDEFu));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == vector);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.cpsr() == (allFlags | kCpsrI | kCpsrF | modeBits(0x13u)));
+        DUET_CHECK(cpu.reg(14u) == kArmPc + 4u);
+        DUET_CHECK(cpu.spsr() == before);
+        DUET_CHECK(cpu.reg(3u) == 0xAAAAAAAAu);
+
+        // The vector handler returns with MOVS PC, LR, restoring the old
+        // CPSR and resuming at the instruction after the SWI.
+        bus.write32(vector, armDpReg(13u, true, 15u, 0u, 14u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::User);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.spsr() == 0u);             // No SPSR in User mode.
+        DUET_CHECK(cpu.reg(14u) == 0x11111111u);  // User LR preserved.
+
+        bus.write32(kArmPc + 4u, armDpImm(13u, false, 5u, 0u, 0u, 0x77u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(5u) == 0x77u);
+        DUET_CHECK(cpu.pc() == kArmPc + 8u);
+    }
+
+    // Thumb SWI: LR_svc = pc + 2 (even), SPSR_svc captures the T bit, the
+    // processor enters Supervisor ARM state, and the vector is model-specific.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        const std::uint32_t vector =
+            model == CpuModel::Arm946eS ? 0xFFFF0008u : 0x00000008u;
+        Cpu cpu(model);
+        TestBus bus;
+        cpu.setCpsr(kCpsrN | kCpsrT | kCpsrI | modeBits(0x10u));  // User, Thumb, F clear
+        cpu.setPc(kThumbPc);
+        cpu.setReg(14u, 0x22222222u);
+        const std::uint32_t before = cpu.cpsr();
+
+        bus.write16(kThumbPc, thumbSwi(0x42u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == vector);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.cpsr() == (kCpsrN | kCpsrI | modeBits(0x13u)));
+        DUET_CHECK(cpu.reg(14u) == kThumbPc + 2u);
+        DUET_CHECK((cpu.reg(14u) & 1u) == 0u);
+        DUET_CHECK(cpu.spsr() == before);
+
+        // Exception return restores Thumb state and the User-mode CPSR.
+        bus.write32(vector, armDpReg(13u, true, 15u, 0u, 14u));  // MOVS PC, LR
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::User);
+        DUET_CHECK(cpu.isThumb());
+        DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+        DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.reg(14u) == 0x22222222u);
+
+        bus.write16(kThumbPc + 2u, thumbImmOp(0u, 4u, 0x5Au));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(4u) == 0x5Au);
+        DUET_CHECK(cpu.pc() == kThumbPc + 4u);
+    }
+
+    // SWI from FIQ mode: the FIQ bank (including FIQ LR and R8) and the FIQ
+    // SPSR are untouched, while Supervisor LR and SPSR capture the return
+    // state and the CPSR records the FIQ origin.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(kCpsrF | modeBits(0x11u));  // FIQ, F set
+        cpu.setPc(kArmPc);
+        cpu.setReg(14u, 0x33333333u);  // FIQ LR
+        cpu.setReg(8u, 0x88888888u);   // Banked FIQ R8
+        cpu.setSpsr(0x0000001Fu);      // FIQ SPSR
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armSwi(0xEu, 0u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.pc() == 0xFFFF0008u);
+        DUET_CHECK(cpu.reg(14u) == kArmPc + 4u);
+        DUET_CHECK(cpu.reg(8u) == 0u);  // Supervisor R8, not the FIQ bank.
+        DUET_CHECK(cpu.cpsr() == (kCpsrF | kCpsrI | modeBits(0x13u)));
+        DUET_CHECK(cpu.spsr() == before);
+
+        // Back in FIQ mode the bank and its SPSR are intact.
+        cpu.setCpsr((cpu.cpsr() & ~kCpsrModeMask) | modeBits(0x11u));
+        DUET_CHECK(cpu.mode() == ProcessorMode::Fiq);
+        DUET_CHECK(cpu.reg(14u) == 0x33333333u);
+        DUET_CHECK(cpu.reg(8u) == 0x88888888u);
+        DUET_CHECK(cpu.spsr() == 0x0000001Fu);
+    }
+
+    // SWI from Supervisor mode overwrites LR_svc and SPSR_svc.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(14u, 0x44444444u);
+        cpu.setSpsr(0x0000001Fu);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armSwi(0xEu, 0x123456u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0x00000008u);
+        DUET_CHECK(cpu.reg(14u) == kArmPc + 4u);
+        DUET_CHECK(cpu.spsr() == before);
+        DUET_CHECK(cpu.cpsr() == (kCpsrI | kCpsrF | modeBits(0x13u)));
+
+        // A second SWI taken at the vector moves LR_svc and SPSR_svc again.
+        bus.write32(0x00000008u, armSwi(0xEu, 0xFFFFFFu));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0x00000008u);
+        DUET_CHECK(cpu.reg(14u) == 0x0000000Cu);
+        DUET_CHECK(cpu.spsr() == before);
+    }
+
+    // A failed condition makes the ARM SWI a NOP: no exception is taken.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        setFlags(cpu, false, false, false, false);  // Z clear: EQ fails
+        cpu.setReg(14u, 0x44444444u);
+        cpu.setSpsr(0x0000001Fu);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armSwi(0x0u, 0xABCDEFu));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.reg(14u) == 0x44444444u);
+        DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.spsr() == 0x0000001Fu);
+    }
+
+    // Condition 1111 in the SWI space (other than BLX immediate) is refused
+    // without taking an exception.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(14u, 0x44444444u);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write32(kArmPc, armSwi(0xFu, 0x123456u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.reg(14u) == 0x44444444u);
+        DUET_CHECK(cpu.cpsr() == before);
+    }
+
+    // The Thumb permanently-undefined 0xDE** encoding is not an exception.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setThumbState(cpu, kThumbPc);
+        cpu.setReg(14u, 0x44444444u);
+        const std::uint32_t before = cpu.cpsr();
+        bus.write16(kThumbPc, 0xDE00u);
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kThumbPc);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.reg(14u) == 0x44444444u);
+        DUET_CHECK(cpu.cpsr() == before);
         DUET_CHECK(cpu.isThumb());
     }
 }
@@ -2059,6 +3182,8 @@ int main() {
     testArmBlxImmediate();
     testArmDataProcessingPcAndSpsr();
     testArmUnsupportedEncodings();
+    testArmMultiply();
+    testArmPsrTransfer();
 
     testThumbFormat1Shifts();
     testThumbFormat2AddSub();
@@ -2070,6 +3195,8 @@ int main() {
     testThumbConditionalBranches();
     testThumbBranchesAndLongCalls();
     testThumbUnsupportedEncodings();
+    testThumbMultiply();
+    testSwiException();
     testInterworkingProgram();
 
     std::printf("duet_cpu_tests: %d checks, %d failure(s)\n", duet::test::checks,

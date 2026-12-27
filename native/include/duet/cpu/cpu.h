@@ -28,8 +28,11 @@ enum class StepResult {
     // architectural state changes.
     Unimplemented,
     // The bus rejected an instruction fetch or data access (for example an
-    // unmapped address or a misaligned bus primitive). No architectural
-    // state changes, so a fault is atomic from the CPU's point of view.
+    // unmapped address or a misaligned bus primitive). No architectural CPU
+    // state changes, so a fault is atomic from the CPU's point of view. One
+    // exception crosses this boundary: a fault during a multi-word store
+    // (LDM/STM, Thumb PUSH/POP, Thumb LDMIA/STMIA) stops at the failing word,
+    // so words stored earlier by that same instruction remain in memory.
     DataFault,
 };
 
@@ -81,9 +84,12 @@ public:
     void reset() noexcept;
 
     // Fetches and executes one ARM or Thumb instruction at the current PC.
-    // Unimplemented encodings and bus faults leave all architectural state,
-    // including the PC, unchanged. Unaligned word/byte ARM data transfers use
-    // the pre-ARMv6 rotation/alignment behavior described in docs/architecture.md;
+    // Unimplemented encodings and bus faults leave all CPU state, including
+    // the PC, unchanged. A multi-word store (STM, Thumb PUSH, Thumb STMIA)
+    // that faults partway through leaves the words it already stored in
+    // memory, does not attempt later words, and leaves CPU state unchanged.
+    // Unaligned word/byte ARM data transfers use the pre-ARMv6
+    // rotation/alignment behavior described in docs/architecture.md;
     // unaligned halfword and Thumb word/halfword transfers, and LDR PC from
     // an unaligned source address, are rejected as UNPREDICTABLE.
     StepResult step(Bus& bus);
@@ -117,7 +123,12 @@ private:
     StepResult executeArmDataProcessing(std::uint32_t instruction);
     StepResult executeArmSingleDataTransfer(Bus& bus, std::uint32_t instruction);
     StepResult executeArmHalfwordTransfer(Bus& bus, std::uint32_t instruction);
+    StepResult executeArmMultiply(std::uint32_t instruction);
+    StepResult executeArmBlockTransfer(Bus& bus, std::uint32_t instruction);
+    StepResult executeArmPsrTransfer(std::uint32_t instruction);
     StepResult executeThumb(Bus& bus, std::uint16_t instruction);
+    StepResult executeThumbPushPop(Bus& bus, std::uint32_t instruction);
+    StepResult executeThumbMultiple(Bus& bus, std::uint32_t instruction);
 
     std::uint32_t readReg(std::uint8_t index) const noexcept;
     void writeReg(std::uint8_t index, std::uint32_t value) noexcept;
@@ -126,12 +137,24 @@ private:
     std::uint32_t& bankedReg(std::uint8_t index) noexcept;
     const std::uint32_t& bankedReg(std::uint8_t index) const noexcept;
 
+    // User-mode register bank, used by LDM(2), STM(2), and Thumb code that
+    // accesses registers while the current mode is privileged.
+    std::uint32_t readUserReg(std::uint8_t index) const noexcept;
+    void writeUserReg(std::uint8_t index, std::uint32_t value) noexcept;
+
+    // Enters Supervisor mode through the SWI vector: LR_svc and SPSR_svc
+    // capture the return address and old CPSR, T is cleared, I is set, F is
+    // preserved, and the PC is loaded with the model's SWI vector.
+    void enterSwiException(std::uint32_t returnAddress) noexcept;
+
     int modeSlot(ProcessorMode mode) const noexcept;
     std::uint32_t cpsrMask() const noexcept;
+    static bool isValidModeField(std::uint32_t bits) noexcept;
     void restoreCpsrFromSpsr() noexcept;
 
     void setLogicFlags(std::uint32_t result, bool carry) noexcept;
     void setArithmeticFlags(std::uint32_t result, bool carry, bool overflow) noexcept;
+    void setNzFlags(bool negative, bool zero) noexcept;
 
     CpuModel model_;
     ProcessorMode mode_ = ProcessorMode::Supervisor;

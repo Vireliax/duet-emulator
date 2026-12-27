@@ -38,6 +38,10 @@ StepResult Cpu::executeArm(Bus& bus, std::uint32_t instruction) {
         return executeArmSingleDataTransfer(bus, instruction);
     }
 
+    if (group == 4u) {  // Block data transfer (LDM/STM)
+        return executeArmBlockTransfer(bus, instruction);
+    }
+
     if (group == 5u) {  // B, BL
         const std::uint32_t imm24 = instruction & 0x00FFFFFFu;
         const std::uint32_t target =
@@ -49,79 +53,102 @@ StepResult Cpu::executeArm(Bus& bus, std::uint32_t instruction) {
         return StepResult::Ok;
     }
 
-    if (group < 2u) {  // Data processing, control extension, and multiplies.
+    if (group == 7u) {  // Coprocessor and SWI space.
+        if (((instruction >> 24) & 1u) != 0u) {
+            // SWI: the 24-bit comment field is ignored by the processor.
+            enterSwiException(pc_ + 4u);
+            return StepResult::Ok;
+        }
+        return StepResult::Unimplemented;  // Coprocessor instructions
+    }
+
+    if (group < 2u) {  // Data processing, multiply, PSR transfer, control extension.
         if (group == 0u) {
-            // Bits 27:23 == 00010 with S == 0 are shared by the control
-            // extension space and extra load/store instructions whose
-            // P=1, U=0, I=0, W=0, L=0. Extra load/store, multiply, and swap
-            // encodings all have bits 7 and 4 set; control extension
-            // instructions never do.
-            if ((instruction & 0x00000090u) == 0x00000090u) {
-                return executeArmHalfwordTransfer(bus, instruction);
+            // MRS and MSR (register) overlap the opcode 8-11 register
+            // encodings with S == 0 that are otherwise unallocated. They are
+            // matched before the generic data-processing decode.
+            if ((instruction & 0x0FBF0FFFu) == 0x010F0000u ||  // MRS
+                (instruction & 0x0FB0FFF0u) == 0x0120F000u) {  // MSR register
+                return executeArmPsrTransfer(instruction);
             }
 
-            // Control extension space: opcode bits 27:23 == 00010 with S == 0.
-            if ((instruction & 0x0F900000u) == 0x01000000u) {
-                const std::uint8_t rm = static_cast<std::uint8_t>(instruction & 0x0Fu);
-
-                if ((instruction & 0x0FFFFFF0u) == 0x012FFF10u) {  // BX Rm
-                    const std::uint32_t target = readReg(rm);
-                    if ((target & 1u) != 0u) {
-                        cpsr_ |= kCpsrT;
-                    } else {
-                        cpsr_ &= ~kCpsrT;
-                    }
-                    branchTo(target & ~1u);
-                    return StepResult::Ok;
+            // Bits 7 and 4 set mark the multiply, swap, and extra load/store
+            // space. Bits 6:5 == 00 selects the multiply and swap space; the
+            // halfword and signed transfers always have a non-zero op field.
+            // Immediate data-processing operands are excluded by group == 0.
+            if ((instruction & 0x00000090u) == 0x00000090u) {
+                const std::uint32_t extraOp = (instruction >> 5) & 3u;
+                if (extraOp != 0u) {
+                    return executeArmHalfwordTransfer(bus, instruction);
                 }
-
-                if ((instruction & 0x0FFFFFF0u) == 0x012FFF30u) {  // BLX Rm
-                    if (model_ != CpuModel::Arm946eS) {
-                        return StepResult::Unimplemented;
-                    }
-                    const std::uint32_t target = readReg(rm);
-                    bankedReg(14u) = pc_ + 4u;
-                    if ((target & 1u) != 0u) {
-                        cpsr_ |= kCpsrT;
-                    } else {
-                        cpsr_ &= ~kCpsrT;
-                    }
-                    branchTo(target & ~1u);
-                    return StepResult::Ok;
+                // MUL, MLA, and the long multiplies have bits 27:24 == 0000.
+                // Bit 24 set is the swap space (unimplemented) or an
+                // unallocated entry into the multiply-extension area.
+                if ((instruction & 0x0F000000u) == 0x00000000u) {
+                    return executeArmMultiply(instruction);
                 }
-
-                if ((instruction & 0x0FFF0FF0u) == 0x016F0F10u) {  // CLZ Rd, Rm
-                    if (model_ != CpuModel::Arm946eS) {
-                        return StepResult::Unimplemented;
-                    }
-                    const std::uint8_t rd =
-                        static_cast<std::uint8_t>((instruction >> 12) & 0x0Fu);
-                    if (rd == 15u || rm == 15u) {
-                        return StepResult::Unimplemented;
-                    }
-                    bankedReg(rd) = detail::countLeadingZeros(readReg(rm));
-                    pc_ += 4u;
-                    return StepResult::Ok;
-                }
-
-                // MRS, MSR (register), BKPT, DSP instructions, and other
-                // unallocated control-space encodings.
                 return StepResult::Unimplemented;
             }
+        }
 
-            // Multiply, multiply-accumulate, swap, and extra load/store space.
-            // Halfword and signed transfers are selected inside the helper;
-            // multiplies, swaps, and long multiplies stay unimplemented.
-            if ((instruction & 0x00000090u) == 0x00000090u) {
-                return executeArmHalfwordTransfer(bus, instruction);
+        // MSR (immediate) is the only PSR transfer in the group 1 space and
+        // overlaps the unallocated TEQ/CMN immediate forms with S == 0.
+        if (group == 1u && (instruction & 0x0FB0F000u) == 0x0320F000u) {
+            return executeArmPsrTransfer(instruction);
+        }
+
+        if (group == 0u && (instruction & 0x0F900000u) == 0x01000000u) {
+            // Control extension space: opcode bits 27:23 == 00010 with S == 0.
+            const std::uint8_t rm = static_cast<std::uint8_t>(instruction & 0x0Fu);
+
+            if ((instruction & 0x0FFFFFF0u) == 0x012FFF10u) {  // BX Rm
+                const std::uint32_t target = readReg(rm);
+                if ((target & 1u) != 0u) {
+                    cpsr_ |= kCpsrT;
+                } else {
+                    cpsr_ &= ~kCpsrT;
+                }
+                branchTo(target & ~1u);
+                return StepResult::Ok;
             }
+
+            if ((instruction & 0x0FFFFFF0u) == 0x012FFF30u) {  // BLX Rm
+                if (model_ != CpuModel::Arm946eS) {
+                    return StepResult::Unimplemented;
+                }
+                const std::uint32_t target = readReg(rm);
+                bankedReg(14u) = pc_ + 4u;
+                if ((target & 1u) != 0u) {
+                    cpsr_ |= kCpsrT;
+                } else {
+                    cpsr_ &= ~kCpsrT;
+                }
+                branchTo(target & ~1u);
+                return StepResult::Ok;
+            }
+
+            if ((instruction & 0x0FFF0FF0u) == 0x016F0F10u) {  // CLZ Rd, Rm
+                if (model_ != CpuModel::Arm946eS) {
+                    return StepResult::Unimplemented;
+                }
+                const std::uint8_t rd =
+                    static_cast<std::uint8_t>((instruction >> 12) & 0x0Fu);
+                if (rd == 15u || rm == 15u) {
+                    return StepResult::Unimplemented;
+                }
+                bankedReg(rd) = detail::countLeadingZeros(readReg(rm));
+                pc_ += 4u;
+                return StepResult::Ok;
+            }
+
+            // BKPT, DSP instructions, and other unallocated control-space
+            // encodings.
+            return StepResult::Unimplemented;
         }
 
         return executeArmDataProcessing(instruction);
     }
 
-    // Block data transfer, coprocessor, and SWI spaces are not implemented
-    // in this milestone.
     return StepResult::Unimplemented;
 }
 
@@ -348,6 +375,362 @@ StepResult Cpu::executeArmHalfwordTransfer(Bus& bus, std::uint32_t instruction) 
     }
     if (writeBack) {
         bankedReg(rn) = index;
+    }
+    pc_ += 4u;
+    return StepResult::Ok;
+}
+
+StepResult Cpu::executeArmMultiply(std::uint32_t instruction) {
+    const bool longForm = ((instruction >> 23) & 1u) != 0u;
+    const bool bit22 = ((instruction >> 22) & 1u) != 0u;
+    const bool accumulate = ((instruction >> 21) & 1u) != 0u;
+    const bool setFlags = ((instruction >> 20) & 1u) != 0u;
+    const std::uint8_t rdHi = static_cast<std::uint8_t>((instruction >> 16) & 0x0Fu);
+    const std::uint8_t rdLo = static_cast<std::uint8_t>((instruction >> 12) & 0x0Fu);
+    const std::uint8_t rs = static_cast<std::uint8_t>((instruction >> 8) & 0x0Fu);
+    const std::uint8_t rm = static_cast<std::uint8_t>(instruction & 0x0Fu);
+
+    if (!longForm) {
+        // Bits 27:23 == 00000. Bit 22 set belongs to the swap / extra
+        // load-store space; the MUL and MLA forms always have it clear.
+        if (bit22) {
+            return StepResult::Unimplemented;
+        }
+
+        // Rd = bits 19:16, Rn = bits 15:12 (SBZ for MUL), Rs = bits 11:8.
+        if (!accumulate && rdLo != 0u) {
+            return StepResult::Unimplemented;  // MUL bits 15:12 must be zero.
+        }
+        const std::uint8_t rd = rdHi;
+        const std::uint8_t rn = rdLo;
+        if (rd == 15u || rm == 15u || rs == 15u || (accumulate && rn == 15u)) {
+            return StepResult::Unimplemented;
+        }
+        if (model_ == CpuModel::Arm7Tdmi && rd == rm) {
+            // ARM7TDMI operand restriction: Rd must differ from Rm.
+            return StepResult::Unimplemented;
+        }
+
+        // Read every operand before writing Rd so that ARM946E-S
+        // multiplications with overlapping registers use the old values.
+        const std::uint32_t rmValue = readReg(rm);
+        const std::uint32_t rsValue = readReg(rs);
+        const std::uint32_t rnValue = accumulate ? readReg(rn) : 0u;
+        const std::uint32_t result = rmValue * rsValue + rnValue;
+        if (setFlags) {
+            setNzFlags((result & 0x80000000u) != 0u, result == 0u);
+        }
+        bankedReg(rd) = result;
+        pc_ += 4u;
+        return StepResult::Ok;
+    }
+
+    // Long multiply: U = bit 22 selects signed vs unsigned, A = bit 21,
+    // S = bit 20, RdHi = 19:16, RdLo = 15:12, Rs = 11:8, Rm = 3:0.
+    if (rdHi == 15u || rdLo == 15u || rs == 15u || rm == 15u) {
+        return StepResult::Unimplemented;
+    }
+    if (rdHi == rdLo) {
+        return StepResult::Unimplemented;
+    }
+    if (model_ == CpuModel::Arm7Tdmi && (rdHi == rm || rdLo == rm)) {
+        // ARM7TDMI operand restriction: RdHi and RdLo must differ from Rm.
+        return StepResult::Unimplemented;
+    }
+
+    const std::uint32_t rmValue = readReg(rm);
+    const std::uint32_t rsValue = readReg(rs);
+    std::uint64_t product = 0u;
+    if (bit22) {  // SMULL / SMLAL
+        const auto lhs = static_cast<std::int64_t>(static_cast<std::int32_t>(rmValue));
+        const auto rhs = static_cast<std::int64_t>(static_cast<std::int32_t>(rsValue));
+        product = static_cast<std::uint64_t>(lhs * rhs);
+    } else {  // UMULL / UMLAL
+        product = static_cast<std::uint64_t>(rmValue) * static_cast<std::uint64_t>(rsValue);
+    }
+    if (accumulate) {
+        const std::uint64_t addend = (static_cast<std::uint64_t>(readReg(rdHi)) << 32) |
+                                      static_cast<std::uint64_t>(readReg(rdLo));
+        product += addend;
+    }
+    if (setFlags) {
+        // N is bit 63 of the 64-bit result; Z tests all 64 bits.
+        setNzFlags((product & 0x8000000000000000ull) != 0u, product == 0u);
+    }
+    bankedReg(rdLo) = static_cast<std::uint32_t>(product & 0xFFFFFFFFu);
+    bankedReg(rdHi) = static_cast<std::uint32_t>(product >> 32);
+    pc_ += 4u;
+    return StepResult::Ok;
+}
+
+StepResult Cpu::executeArmBlockTransfer(Bus& bus, std::uint32_t instruction) {
+    const bool preIndex = ((instruction >> 24) & 1u) != 0u;     // P
+    const bool add = ((instruction >> 23) & 1u) != 0u;          // U
+    const bool psrTransfer = ((instruction >> 22) & 1u) != 0u;  // S
+    const bool writeBack = ((instruction >> 21) & 1u) != 0u;    // W
+    const bool isLoad = ((instruction >> 20) & 1u) != 0u;       // L
+    const std::uint8_t rn = static_cast<std::uint8_t>((instruction >> 16) & 0x0Fu);
+    const std::uint32_t list = instruction & 0xFFFFu;
+
+    if (list == 0u || rn == 15u) {
+        return StepResult::Unimplemented;
+    }
+
+    const bool privileged = mode_ != ProcessorMode::User && mode_ != ProcessorMode::System;
+    const bool loadsPc = isLoad && (list & 0x8000u) != 0u;
+    const bool baseInList = (list & (1u << rn)) != 0u;
+
+    // S == 1 selects the user-bank forms (LDM(2), STM(2)) or the
+    // exception-return form (LDM(3), which also loads the PC).
+    const bool psrLoad = psrTransfer && isLoad && loadsPc;
+    const bool userBankForm = psrTransfer && !psrLoad;
+
+    if (psrTransfer) {
+        if (!privileged) {
+            return StepResult::Unimplemented;  // UNPREDICTABLE in User/System.
+        }
+        if (userBankForm && writeBack) {
+            return StepResult::Unimplemented;  // LDM(2) and STM(2) require W == 0.
+        }
+    }
+
+    if (isLoad) {
+        if (writeBack && baseInList) {
+            return StepResult::Unimplemented;
+        }
+    } else if (writeBack && baseInList) {
+        // STM(1) may write back a base that is in the list only when it is
+        // the lowest-numbered register in the list; the original base is
+        // stored in that case.
+        const std::uint32_t lowerRegisters = (1u << rn) - 1u;
+        if ((list & lowerRegisters) != 0u) {
+            return StepResult::Unimplemented;
+        }
+    }
+
+    std::uint32_t count = 0u;
+    for (std::uint32_t bits = list; bits != 0u; bits >>= 1) {
+        count += bits & 1u;
+    }
+
+    const std::uint32_t base = readReg(rn);
+    const std::uint32_t alignedBase = base & ~3u;
+    const std::uint32_t bytes = count * 4u;
+    // Addresses use the aligned base, while write-back preserves the low
+    // bits of the raw base (base +/- 4N).
+    const std::uint32_t start = add ? (alignedBase + (preIndex ? 4u : 0u))
+                                    : (alignedBase - bytes + (preIndex ? 0u : 4u));
+    const std::uint32_t writeBackValue = add ? (base + bytes) : (base - bytes);
+
+    if (isLoad) {
+        // Stage every word before committing anything to the CPU, so any
+        // read fault leaves registers, CPSR, and PC untouched.
+        std::array<std::uint32_t, 16> loaded{};
+        std::uint32_t address = start;
+        for (std::uint8_t index = 0u; index < 16u; ++index) {
+            if ((list & (1u << index)) != 0u) {
+                if (!bus.read32(model_, address, loaded[index])) {
+                    return StepResult::DataFault;
+                }
+                address += 4u;
+            }
+        }
+
+        // Validate the loaded PC before any state changes.
+        if (loadsPc) {
+            if (psrLoad) {
+                const std::uint32_t savedCpsr = spsr();
+                if ((savedCpsr & kCpsrT) == 0u && (loaded[15] & 2u) != 0u) {
+                    // An ARM-state return needs a word-aligned target.
+                    return StepResult::Unimplemented;
+                }
+            } else if (model_ == CpuModel::Arm946eS && (loaded[15] & 3u) == 2u) {
+                // ARMv5T: bits[1:0] == 0b10 is not a valid interworking target.
+                return StepResult::Unimplemented;
+            }
+        }
+
+        if (writeBack) {
+            bankedReg(rn) = writeBackValue;
+        }
+        for (std::uint8_t index = 0u; index < 15u; ++index) {
+            if ((list & (1u << index)) != 0u) {
+                if (userBankForm) {
+                    writeUserReg(index, loaded[index]);
+                } else {
+                    bankedReg(index) = loaded[index];
+                }
+            }
+        }
+
+        if (!loadsPc) {
+            pc_ += 4u;
+            return StepResult::Ok;
+        }
+
+        if (psrLoad) {
+            // LDM(3): the restored SPSR.T selects ARM or Thumb state, then
+            // the loaded value is aligned for that state by branchTo().
+            restoreCpsrFromSpsr();
+            branchTo(loaded[15]);
+            return StepResult::Ok;
+        }
+
+        if (model_ == CpuModel::Arm946eS) {
+            // ARMv5T: bit 0 selects the instruction set and bits[1:0] == 0b10
+            // was rejected above.
+            if ((loaded[15] & 1u) != 0u) {
+                cpsr_ |= kCpsrT;
+                pc_ = loaded[15] & ~1u;
+            } else {
+                cpsr_ &= ~kCpsrT;
+                pc_ = loaded[15] & ~3u;
+            }
+            return StepResult::Ok;
+        }
+
+        // ARM7TDMI: the loaded address is word-aligned and the instruction
+        // set state is unchanged.
+        pc_ = loaded[15] & ~3u;
+        return StepResult::Ok;
+    }
+
+    // Store multiple. Values are captured before the first write so that a
+    // write-back base that is also in the list stores the original value.
+    std::array<std::uint32_t, 16> stored{};
+    for (std::uint8_t index = 0u; index < 16u; ++index) {
+        if ((list & (1u << index)) != 0u) {
+            if (index == 15u) {
+                stored[index] = pc_ + 12u;
+            } else {
+                stored[index] = userBankForm ? readUserReg(index) : readReg(index);
+            }
+        }
+    }
+
+    std::uint32_t address = start;
+    for (std::uint8_t index = 0u; index < 16u; ++index) {
+        if ((list & (1u << index)) != 0u) {
+            if (!bus.write32(model_, address, stored[index])) {
+                // Words stored before the fault remain in memory. Later
+                // words are not attempted and CPU state (write-back and PC
+                // included) is left unchanged.
+                return StepResult::DataFault;
+            }
+            address += 4u;
+        }
+    }
+
+    if (writeBack) {
+        bankedReg(rn) = writeBackValue;
+    }
+    pc_ += 4u;
+    return StepResult::Ok;
+}
+
+StepResult Cpu::executeArmPsrTransfer(std::uint32_t instruction) {
+    const bool useSpsr = ((instruction >> 22) & 1u) != 0u;
+    const bool hasSpsr = mode_ != ProcessorMode::User && mode_ != ProcessorMode::System;
+
+    if ((instruction & 0x0FBF0FFFu) == 0x010F0000u) {  // MRS
+        const std::uint8_t rd = static_cast<std::uint8_t>((instruction >> 12) & 0x0Fu);
+        if (rd == 15u) {
+            return StepResult::Unimplemented;
+        }
+        if (useSpsr) {
+            if (!hasSpsr) {
+                return StepResult::Unimplemented;
+            }
+            bankedReg(rd) = spsr();
+        } else {
+            bankedReg(rd) = cpsr_;
+        }
+        pc_ += 4u;
+        return StepResult::Ok;
+    }
+
+    // MSR. The immediate form rotates an 8-bit constant right by an even
+    // amount; the register form reads Rm before any field is updated.
+    std::uint32_t operand = 0u;
+    if (((instruction >> 25) & 1u) != 0u) {
+        const std::uint32_t rotate = ((instruction >> 8) & 0xFu) * 2u;
+        operand = detail::rotateRight(instruction & 0xFFu, rotate);
+    } else {
+        const std::uint8_t rm = static_cast<std::uint8_t>(instruction & 0x0Fu);
+        if (rm == 15u) {
+            return StepResult::Unimplemented;
+        }
+        operand = readReg(rm);
+    }
+
+    const std::uint32_t fieldMask = (instruction >> 16) & 0xFu;
+    std::uint32_t byteMask = 0u;
+    if ((fieldMask & 1u) != 0u) {
+        byteMask |= 0x000000FFu;  // control
+    }
+    if ((fieldMask & 2u) != 0u) {
+        byteMask |= 0x0000FF00u;  // extension (unallocated bits only)
+    }
+    if ((fieldMask & 4u) != 0u) {
+        byteMask |= 0x00FF0000u;  // status (unallocated bits only)
+    }
+    if ((fieldMask & 8u) != 0u) {
+        byteMask |= 0xFF000000u;  // flags
+    }
+
+    // Bit mask constants from the ARM ARM MSR pseudocode. ARM946E-S (v5TE)
+    // additionally implements the Q flag, so bit 27 is writable and is not
+    // treated as unallocated.
+    const bool arm9 = model_ == CpuModel::Arm946eS;
+    const std::uint32_t unallocMask = arm9 ? 0x07FFFF00u : 0x0FFFFF00u;
+    const std::uint32_t userMask = arm9 ? 0xF8000000u : 0xF0000000u;
+    constexpr std::uint32_t kPrivMask = 0x0000000Fu;
+    constexpr std::uint32_t kStateMask = 0x00000020u;
+
+    // The unallocated-bit check applies to the whole operand, regardless of
+    // which fields the instruction selects, and happens before any change.
+    if ((operand & unallocMask) != 0u) {
+        return StepResult::Unimplemented;
+    }
+
+    if (useSpsr) {
+        if (!hasSpsr) {
+            return StepResult::Unimplemented;
+        }
+        const std::uint32_t mask = byteMask & (userMask | kPrivMask | kStateMask);
+        const std::uint32_t oldSpsr = spsr();
+        if ((mask & kPrivMask) != 0u) {
+            // Writing the mode field (bit 4 is not writable here) must leave
+            // a valid mode; otherwise the result is UNPREDICTABLE.
+            const std::uint32_t newMode = (oldSpsr & 0x10u) | (operand & 0x0Fu);
+            if (!isValidModeField(newMode)) {
+                return StepResult::Unimplemented;
+            }
+        }
+        setSpsr((oldSpsr & ~mask) | (operand & mask));
+        pc_ += 4u;
+        return StepResult::Ok;
+    }
+
+    if (mode_ != ProcessorMode::User) {
+        // Privileged CPSR write (System mode is privileged for this check).
+        // Writing the T bit through MSR is UNPREDICTABLE.
+        if ((operand & kStateMask) != 0u) {
+            return StepResult::Unimplemented;
+        }
+        const std::uint32_t mask = byteMask & (userMask | kPrivMask);
+        if ((mask & kPrivMask) != 0u) {
+            const std::uint32_t newMode = (cpsr_ & 0x10u) | (operand & 0x0Fu);
+            if (!isValidModeField(newMode)) {
+                return StepResult::Unimplemented;
+            }
+        }
+        setCpsr((cpsr_ & ~mask) | (operand & mask));
+    } else {
+        // User mode: only the condition code flags (and Q on ARM946E-S) are
+        // writable; control and execution state bits are ignored.
+        const std::uint32_t mask = byteMask & userMask;
+        setCpsr((cpsr_ & ~mask) | (operand & mask));
     }
     pc_ += 4u;
     return StepResult::Ok;
