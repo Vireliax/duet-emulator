@@ -4,7 +4,7 @@
 
 namespace duet::cpu {
 
-StepResult Cpu::executeThumb(std::uint16_t instruction) {
+StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
     const std::uint32_t instr = instruction;
 
     // Format 1: move shifted register (LSL, LSR, ASR by immediate).
@@ -275,6 +275,200 @@ StepResult Cpu::executeThumb(std::uint16_t instruction) {
         return StepResult::Ok;
     }
 
+    // Format 6: PC-relative load. The base is (PC + 4) with bit 1 forced to
+    // zero; bits 1:0 of the instruction address are already zero in Thumb.
+    if ((instr & 0xF800u) == 0x4800u) {
+        const std::uint8_t rd = static_cast<std::uint8_t>((instr >> 8) & 7u);
+        const std::uint32_t word8 = instr & 0xFFu;
+        const std::uint32_t address = (readReg(15u) & ~3u) + (word8 << 2);
+
+        std::uint32_t value = 0u;
+        if (!bus.read32(model_, address, value)) {
+            return StepResult::DataFault;
+        }
+        bankedReg(rd) = value;
+        pc_ += 2u;
+        return StepResult::Ok;
+    }
+
+    // Formats 7 and 8: register-offset load/store. The whole 0101 space
+    // (0x5000-0x5FFF) belongs to these two formats: bit 11 is L/H, bit 10 is
+    // B/S, and bit 9 selects format 7 (0) or format 8 (1).
+    if ((instr & 0xF000u) == 0x5000u) {
+        const std::uint8_t rd = static_cast<std::uint8_t>(instr & 7u);
+        const std::uint8_t rb = static_cast<std::uint8_t>((instr >> 3) & 7u);
+        const std::uint8_t ro = static_cast<std::uint8_t>((instr >> 6) & 7u);
+        const std::uint32_t address = readReg(rb) + readReg(ro);
+
+        if (((instr >> 9) & 1u) == 0u) {
+            // Format 7: STR, STRB, LDR, LDRB (L = bit 11, B = bit 10).
+            const bool isLoad = ((instr >> 11) & 1u) != 0u;
+            const bool isByte = ((instr >> 10) & 1u) != 0u;
+
+            if (isByte) {
+                if (isLoad) {
+                    std::uint8_t value = 0u;
+                    if (!bus.read8(model_, address, value)) {
+                        return StepResult::DataFault;
+                    }
+                    bankedReg(rd) = value;
+                } else if (!bus.write8(
+                               model_, address,
+                               static_cast<std::uint8_t>(readReg(rd) & 0xFFu))) {
+                    return StepResult::DataFault;
+                }
+            } else {
+                // Unaligned Thumb word accesses are UNPREDICTABLE before ARMv6.
+                if ((address & 3u) != 0u) {
+                    return StepResult::Unimplemented;
+                }
+                if (isLoad) {
+                    std::uint32_t value = 0u;
+                    if (!bus.read32(model_, address, value)) {
+                        return StepResult::DataFault;
+                    }
+                    bankedReg(rd) = value;
+                } else if (!bus.write32(model_, address, readReg(rd))) {
+                    return StepResult::DataFault;
+                }
+            }
+
+            pc_ += 2u;
+            return StepResult::Ok;
+        }
+
+        // Format 8: STRH, LDRH, LDRSB, LDRSH (H = bit 11, S = bit 10).
+        const bool half = ((instr >> 11) & 1u) != 0u;
+        const bool sign = ((instr >> 10) & 1u) != 0u;
+        if (!half && !sign) {  // STRH
+            if ((address & 1u) != 0u) {
+                return StepResult::Unimplemented;
+            }
+            if (!bus.write16(model_, address,
+                             static_cast<std::uint16_t>(readReg(rd) & 0xFFFFu))) {
+                return StepResult::DataFault;
+            }
+        } else if (half && !sign) {  // LDRH
+            if ((address & 1u) != 0u) {
+                return StepResult::Unimplemented;
+            }
+            std::uint16_t value = 0u;
+            if (!bus.read16(model_, address, value)) {
+                return StepResult::DataFault;
+            }
+            bankedReg(rd) = value;
+        } else if (!half && sign) {  // LDRSB
+            std::uint8_t value = 0u;
+            if (!bus.read8(model_, address, value)) {
+                return StepResult::DataFault;
+            }
+            bankedReg(rd) = detail::signExtend(value, 8u);
+        } else {  // LDRSH
+            if ((address & 1u) != 0u) {
+                return StepResult::Unimplemented;
+            }
+            std::uint16_t value = 0u;
+            if (!bus.read16(model_, address, value)) {
+                return StepResult::DataFault;
+            }
+            bankedReg(rd) = detail::signExtend(value, 16u);
+        }
+
+        pc_ += 2u;
+        return StepResult::Ok;
+    }
+
+    // Format 9: immediate-offset word or byte load/store.
+    if ((instr & 0xE000u) == 0x6000u) {
+        const bool isByte = ((instr >> 12) & 1u) != 0u;
+        const bool isLoad = ((instr >> 11) & 1u) != 0u;
+        const std::uint32_t imm5 = (instr >> 6) & 0x1Fu;
+        const std::uint8_t rb = static_cast<std::uint8_t>((instr >> 3) & 7u);
+        const std::uint8_t rd = static_cast<std::uint8_t>(instr & 7u);
+        const std::uint32_t address =
+            readReg(rb) + (isByte ? imm5 : (imm5 << 2));
+
+        if (isByte) {
+            if (isLoad) {
+                std::uint8_t value = 0u;
+                if (!bus.read8(model_, address, value)) {
+                    return StepResult::DataFault;
+                }
+                bankedReg(rd) = value;
+            } else if (!bus.write8(
+                           model_, address,
+                           static_cast<std::uint8_t>(readReg(rd) & 0xFFu))) {
+                return StepResult::DataFault;
+            }
+        } else {
+            if ((address & 3u) != 0u) {
+                return StepResult::Unimplemented;
+            }
+            if (isLoad) {
+                std::uint32_t value = 0u;
+                if (!bus.read32(model_, address, value)) {
+                    return StepResult::DataFault;
+                }
+                bankedReg(rd) = value;
+            } else if (!bus.write32(model_, address, readReg(rd))) {
+                return StepResult::DataFault;
+            }
+        }
+
+        pc_ += 2u;
+        return StepResult::Ok;
+    }
+
+    // Format 10: immediate-offset halfword load/store.
+    if ((instr & 0xF000u) == 0x8000u) {
+        const bool isLoad = ((instr >> 11) & 1u) != 0u;
+        const std::uint32_t imm5 = (instr >> 6) & 0x1Fu;
+        const std::uint8_t rb = static_cast<std::uint8_t>((instr >> 3) & 7u);
+        const std::uint8_t rd = static_cast<std::uint8_t>(instr & 7u);
+        const std::uint32_t address = readReg(rb) + (imm5 << 1);
+
+        if ((address & 1u) != 0u) {
+            return StepResult::Unimplemented;
+        }
+        if (isLoad) {
+            std::uint16_t value = 0u;
+            if (!bus.read16(model_, address, value)) {
+                return StepResult::DataFault;
+            }
+            bankedReg(rd) = value;
+        } else if (!bus.write16(model_, address,
+                                static_cast<std::uint16_t>(readReg(rd) & 0xFFFFu))) {
+            return StepResult::DataFault;
+        }
+
+        pc_ += 2u;
+        return StepResult::Ok;
+    }
+
+    // Format 11: SP-relative word load/store. The base is the SP of the
+    // current mode and is never modified.
+    if ((instr & 0xF000u) == 0x9000u) {
+        const bool isLoad = ((instr >> 11) & 1u) != 0u;
+        const std::uint8_t rd = static_cast<std::uint8_t>((instr >> 8) & 7u);
+        const std::uint32_t address = readReg(13u) + ((instr & 0xFFu) << 2);
+
+        if ((address & 3u) != 0u) {
+            return StepResult::Unimplemented;
+        }
+        if (isLoad) {
+            std::uint32_t value = 0u;
+            if (!bus.read32(model_, address, value)) {
+                return StepResult::DataFault;
+            }
+            bankedReg(rd) = value;
+        } else if (!bus.write32(model_, address, readReg(rd))) {
+            return StepResult::DataFault;
+        }
+
+        pc_ += 2u;
+        return StepResult::Ok;
+    }
+
     // Format 12: load address (PC- or SP-relative).
     if ((instr & 0xF000u) == 0xA000u) {
         const bool useSp = ((instr >> 11) & 1u) != 0u;
@@ -356,8 +550,8 @@ StepResult Cpu::executeThumb(std::uint16_t instruction) {
         return StepResult::Ok;
     }
 
-    // Loads/stores, push/pop, LDM/STM, SWI, MUL, and other formats are
-    // deliberately left for later milestones.
+    // Push/pop, LDM/STM, SWI, MUL, and other formats are deliberately left
+    // for later milestones.
     return StepResult::Unimplemented;
 }
 

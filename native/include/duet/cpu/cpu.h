@@ -23,7 +23,14 @@ enum class ProcessorMode : std::uint32_t {
 
 enum class StepResult {
     Ok,
+    // The encoding is not implemented, or it is an architecturally
+    // UNPREDICTABLE form that this interpreter refuses to execute. No
+    // architectural state changes.
     Unimplemented,
+    // The bus rejected an instruction fetch or data access (for example an
+    // unmapped address or a misaligned bus primitive). No architectural
+    // state changes, so a fault is atomic from the CPU's point of view.
+    DataFault,
 };
 
 inline constexpr std::uint32_t kCpsrN = 1u << 31;
@@ -36,14 +43,30 @@ inline constexpr std::uint32_t kCpsrF = 1u << 6;
 inline constexpr std::uint32_t kCpsrT = 1u << 5;
 inline constexpr std::uint32_t kCpsrModeMask = 0x1Fu;
 
-// Instruction fetch bus for the CPU foundation. Data accesses will be added
-// in a later milestone.
+// Shared bus seen by both processors. Every access names the processor that
+// initiates it because the DS memory map is CPU-dependent: the same address
+// can decode to shared WRAM on ARM9 and to private WRAM on ARM7, for example.
+//
+// fetch16/fetch32 read instruction halfwords/words. read8/read16/read32 and
+// write8/write16/write32 are data accesses. A method returns false when the
+// access is unmapped or otherwise rejected; callers must not assume that a
+// read returned zero on failure. Bus primitives require natural alignment
+// (halfword accesses need bit 0 clear, word accesses need bits 1:0 clear).
+// Each successful call transfers the full width or changes nothing.
 class Bus {
 public:
     virtual ~Bus() = default;
 
-    virtual std::uint16_t read16(std::uint32_t address) const = 0;
-    virtual std::uint32_t read32(std::uint32_t address) const = 0;
+    virtual bool fetch16(CpuModel cpu, std::uint32_t address, std::uint16_t& value) const = 0;
+    virtual bool fetch32(CpuModel cpu, std::uint32_t address, std::uint32_t& value) const = 0;
+
+    virtual bool read8(CpuModel cpu, std::uint32_t address, std::uint8_t& value) const = 0;
+    virtual bool read16(CpuModel cpu, std::uint32_t address, std::uint16_t& value) const = 0;
+    virtual bool read32(CpuModel cpu, std::uint32_t address, std::uint32_t& value) const = 0;
+
+    virtual bool write8(CpuModel cpu, std::uint32_t address, std::uint8_t value) = 0;
+    virtual bool write16(CpuModel cpu, std::uint32_t address, std::uint16_t value) = 0;
+    virtual bool write32(CpuModel cpu, std::uint32_t address, std::uint32_t value) = 0;
 };
 
 class Cpu {
@@ -58,8 +81,12 @@ public:
     void reset() noexcept;
 
     // Fetches and executes one ARM or Thumb instruction at the current PC.
-    // Unimplemented encodings leave the PC unchanged.
-    StepResult step(const Bus& bus);
+    // Unimplemented encodings and bus faults leave all architectural state,
+    // including the PC, unchanged. Unaligned word/byte ARM data transfers use
+    // the pre-ARMv6 rotation/alignment behavior described in docs/architecture.md;
+    // unaligned halfword and Thumb word/halfword transfers are rejected as
+    // UNPREDICTABLE.
+    StepResult step(Bus& bus);
 
     // Architectural register access, including R15 operand-read semantics
     // (+8 in ARM state, +4 with bit 0 clear in Thumb state).
@@ -86,9 +113,11 @@ public:
 private:
     static constexpr std::size_t kNumModeSlots = 6;
 
-    StepResult executeArm(std::uint32_t instruction);
+    StepResult executeArm(Bus& bus, std::uint32_t instruction);
     StepResult executeArmDataProcessing(std::uint32_t instruction);
-    StepResult executeThumb(std::uint16_t instruction);
+    StepResult executeArmSingleDataTransfer(Bus& bus, std::uint32_t instruction);
+    StepResult executeArmHalfwordTransfer(Bus& bus, std::uint32_t instruction);
+    StepResult executeThumb(Bus& bus, std::uint16_t instruction);
 
     std::uint32_t readReg(std::uint8_t index) const noexcept;
     void writeReg(std::uint8_t index, std::uint32_t value) noexcept;

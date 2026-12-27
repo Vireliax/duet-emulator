@@ -739,31 +739,35 @@ void testArmConditionCodes() {
         }
     }
 
-    // A failed condition is a NOP even for instructions that are otherwise
-    // unsupported in this milestone.
+    // A failed condition is a NOP, including for a load that would otherwise
+    // run and even if its address would fault. Once EQ is true, the same
+    // encoding performs the load.
     Cpu cpu(CpuModel::Arm946eS);
     TestBus bus;
     setArmState(cpu, kArmPc);
     cpu.setReg(0u, 5u);
+    cpu.setReg(1u, 0x02000100u);
     cpu.setCpsr((cpu.cpsr() & ~allFlags) | fC);
     bus.write32(0x1000u, armDpImm(4u, true, 0u, 0u, 0u, 1u, 0x0u));  // ADDEQ R0,R0,#1
-    bus.write32(0x1004u, 0x05910000u);  // LDREQ R0,[R1]
+    bus.write32(0x1004u, 0x05910000u);                                // LDREQ R0,[R1]
+    bus.write32(0x02000100u, 0xCAFEBABEu);
     DUET_CHECK(cpu.step(bus) == StepResult::Ok);
     DUET_CHECK(cpu.pc() == 0x1004u);
     DUET_CHECK(cpu.reg(0u) == 5u);
     expectFlags(cpu, false, false, true, false);
 
+    // EQ is still false: the load is a NOP and must not touch R0.
     DUET_CHECK(cpu.step(bus) == StepResult::Ok);
     DUET_CHECK(cpu.pc() == 0x1008u);
     DUET_CHECK(cpu.reg(0u) == 5u);
 
-    // With EQ now true, the same LDR encoding must report Unimplemented and
-    // leave the PC unchanged.
+    // Point back at the same LDREQ with Z set. It now loads from R1.
     cpu.setPc(0x1004u);
     cpu.setCpsr(cpu.cpsr() | fZ);
-    DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-    DUET_CHECK(cpu.pc() == 0x1004u);
-    DUET_CHECK(cpu.reg(0u) == 5u);
+    DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+    DUET_CHECK(cpu.pc() == 0x1008u);
+    DUET_CHECK(cpu.reg(0u) == 0xCAFEBABEu);
+    DUET_CHECK(cpu.reg(1u) == 0x02000100u);
 }
 
 void testArmBranches() {
@@ -1081,18 +1085,17 @@ void testArmUnsupportedEncodings() {
         const char* name;
     };
     static const Case cases[] = {
-        {0xE5910000u, "LDR"},
-        {0xE5810000u, "STR"},
         {0xE891000Fu, "LDM"},
         {0xE881000Fu, "STM"},
         {0xE0000291u, "MUL"},
+        {0xE0810392u, "multiply long space"},
         {0xE10F0000u, "MRS"},
         {0xE129F000u, "MSR register"},
         {0xE329F0FFu, "MSR immediate"},
         {0xEF000000u, "SWI"},
         {0xEE110F10u, "MRC CP15"},
         {0xE1000090u, "SWP"},
-        {0xE1D100B0u, "LDRH"},
+        {0xE18100D0u, "signed store / LDRD space"},
         {0xE6000010u, "media space"},
     };
 
@@ -1915,25 +1918,16 @@ void testThumbBranchesAndLongCalls() {
 }
 
 void testThumbUnsupportedEncodings() {
-    // Loads/stores, push/pop, LDM/STM, SP-relative load/store, sign-extended
-    // loads, and other deferred formats must report Unimplemented without
-    // touching state. Encoding values are taken from the ARM7TDMI Thumb
-    // format table.
+    // Push/pop, LDM/STM, SWI, and undefined encodings must report
+    // Unimplemented without touching state. Loads/stores (formats 6-11) have
+    // their own tests.
     static const std::uint16_t cases[] = {
-        0x6800u,  // Format 6: LDR Rd, [Rb, #imm]
-        0x6000u,  // Format 6: STR
-        0x7000u,  // Format 7: STRB
-        0x7800u,  // Format 7: LDRB
-        0x8000u,  // Format 8: LDRH
-        0x8800u,  // Format 10: LDRH Rd, [Rb, #imm]
-        0x5000u,  // Format 9: STRH
-        0x5200u,  // Format 9: LDRH register
-        0x9000u,  // Format 11: STR SP-relative
-        0x9800u,  // Format 11: LDR SP-relative
         0xB400u,  // Format 14: PUSH
         0xBC00u,  // Format 14: POP
+        0xB600u,  // Undefined encoding in the format 14 space
         0xC000u,  // Format 15: STMIA
         0xC800u,  // Format 15: LDMIA
+        0xDE00u,  // Permanently undefined (format 16, condition 1110)
         0xDF00u,  // SWI
     };
 
