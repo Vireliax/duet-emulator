@@ -1576,6 +1576,14 @@ void testArmMultiply() {
         DUET_CHECK(cpu.reg(3u) == 0xAAAAAAAAu);
         DUET_CHECK(cpu.reg(4u) == 0xBBBBBBBBu);
         DUET_CHECK(cpu.cpsr() == flags);
+
+        // The failed-condition UMULL is skipped as well: neither RdLo (R3)
+        // nor RdHi (R4) changes and the PC advances by one word.
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 12u);
+        DUET_CHECK(cpu.reg(3u) == 0xAAAAAAAAu);
+        DUET_CHECK(cpu.reg(4u) == 0xBBBBBBBBu);
+        DUET_CHECK(cpu.cpsr() == flags);
     }
 }
 

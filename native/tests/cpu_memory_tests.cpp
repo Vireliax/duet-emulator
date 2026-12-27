@@ -3687,6 +3687,30 @@ void testArmBlockTransferPc() {
                 expectUnchanged(cpu, before);
             }
         }
+
+        // STM(1) with the PC in the list also stores the instruction address
+        // plus 12, matching STR PC; flags and registers are unchanged.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setFlags(cpu, true, false, true, false);
+            const std::uint32_t cpsr = cpu.cpsr();
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, false, false, false, 1u, 0x8001u));
+            cpu.setReg(1u, base);
+            cpu.setReg(0u, 0x0F0F0F0Fu);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0x0F0F0F0Fu);
+            DUET_CHECK(cpu.reg(1u) == base);
+            DUET_CHECK(cpu.cpsr() == cpsr);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kWrite, base, 0x0F0F0F0Fu);
+            expectAccess(bus, 1u, kWrite, base + 4u, kArmPc + 12u);
+            expectBusClean(bus);
+        }
     }
 }
 
@@ -3741,6 +3765,55 @@ void testArmBlockTransferExceptionReturn() {
             DUET_CHECK(cpu.mode() == ProcessorMode::Irq);
             DUET_CHECK(cpu.reg(13u) == base + 12u);
             DUET_CHECK(cpu.reg(14u) == 0x14141414u);
+        }
+
+        // Exception return to FIQ state: the loaded R8/R9 land in the old
+        // (IRQ/shared) bank before CPSR is restored, so the FIQ bank keeps
+        // its own values and write-back goes to the IRQ stack pointer.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setMode(cpu, ProcessorMode::Fiq);
+            cpu.setReg(8u, 0xF8F8F8F8u);   // FIQ R8
+            cpu.setReg(9u, 0xF9F9F9F9u);   // FIQ R9
+            setMode(cpu, ProcessorMode::Irq);
+            cpu.setReg(8u, 0x08080808u);   // Shared (IRQ) R8
+            cpu.setReg(9u, 0x09090909u);   // Shared (IRQ) R9
+            cpu.setReg(13u, base);         // IRQ SP
+            const std::uint32_t target = 0x02000300u;
+            bus.memory().write32(model, base, w0);
+            bus.memory().write32(model, base + 4u, w1);
+            bus.memory().write32(model, base + 8u, target);
+            // LDMIA SP!, {R8, R9, PC}^
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, true, true, true, 13u, 0x8300u));
+            const std::uint32_t savedCpsr = kCpsrZ | 0x10u | 0x01u;  // Z, FIQ, ARM
+            cpu.setSpsr(savedCpsr);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.mode() == ProcessorMode::Fiq);
+            DUET_CHECK(!cpu.isThumb());
+            DUET_CHECK(cpu.cpsr() == savedCpsr);
+            DUET_CHECK(cpu.pc() == target);
+            // FIQ's own registers are untouched by the loads.
+            DUET_CHECK(cpu.reg(8u) == 0xF8F8F8F8u);
+            DUET_CHECK(cpu.reg(9u) == 0xF9F9F9F9u);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kRead, base, w0);
+            expectAccess(bus, 1u, kRead, base + 4u, w1);
+            expectAccess(bus, 2u, kRead, base + 8u, target);
+            expectBusClean(bus);
+
+            // The loads went into the shared R8-R12 bank, and write-back
+            // went to IRQ SP in the old mode.
+            setMode(cpu, ProcessorMode::System);
+            DUET_CHECK(cpu.reg(8u) == w0);
+            DUET_CHECK(cpu.reg(9u) == w1);
+            setMode(cpu, ProcessorMode::Irq);
+            DUET_CHECK(cpu.reg(13u) == base + 12u);
+            DUET_CHECK(cpu.reg(8u) == w0);
+            DUET_CHECK(cpu.reg(9u) == w1);
         }
 
         // Exception return matrix: the restored SPSR.T selects ARM or Thumb
@@ -4129,6 +4202,39 @@ void testThumbPushPop() {
                              0xD0000000u | (r << 8) | r);
             }
             expectAccess(bus, 8u, kWrite, top - 4u, 0xEEE0EEE0u);
+            expectBusClean(bus);
+        }
+
+        // PUSH {LR} (0xB500) and POP {PC} (0xBD00): the low-register mask
+        // is empty, so the single extra register is the whole list.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            const std::uint32_t top = kData + 0x680u;
+            const std::uint32_t returnAddress = kData + 0x700u;
+            setFlags(cpu, false, true, false, true);
+            const std::uint32_t cpsr = cpu.cpsr();
+            bus.memory().write16(model, kThumbPc, 0xB500u);       // PUSH {LR}
+            bus.memory().write16(model, kThumbPc + 2u, 0xBD00u);  // POP {PC}
+            cpu.setReg(13u, top);
+            cpu.setReg(14u, returnAddress | 1u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(13u) == top - 4u);
+            DUET_CHECK(cpu.reg(14u) == (returnAddress | 1u));
+            DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+            DUET_CHECK(cpu.cpsr() == cpsr);
+            DUET_CHECK(bus.dataAccessCount() == 1u);
+            expectAccess(bus, 0u, kWrite, top - 4u, returnAddress | 1u);
+            expectBusClean(bus);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(13u) == top);
+            DUET_CHECK(cpu.pc() == returnAddress);
+            DUET_CHECK(cpu.isThumb());  // Bit 0 set selects Thumb on both models.
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 1u, kRead, top - 4u, returnAddress | 1u);
             expectBusClean(bus);
         }
 
