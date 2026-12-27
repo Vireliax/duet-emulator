@@ -205,6 +205,23 @@ void testWramControlRegister() {
     DUET_CHECK(!bus.write32(kArm9, 0x04000244u, 0x00000000u));
     DUET_CHECK(bus.wramControl() == 0x03u);
 
+    // Byte accesses to neighbouring addresses are not decoded as the
+    // register, and ARM7 cannot reach it with any width.
+    byte = 0x5Au;
+    DUET_CHECK(!bus.read8(kArm9, 0x04000246u, byte));
+    DUET_CHECK(!bus.read8(kArm9, 0x04000248u, byte));
+    DUET_CHECK(byte == 0x5Au);
+    DUET_CHECK(!bus.write8(kArm9, 0x04000246u, 0x00u));
+    DUET_CHECK(!bus.write8(kArm9, 0x04000248u, 0x00u));
+    DUET_CHECK(!bus.read16(kArm7, 0x04000246u, half));
+    DUET_CHECK(!bus.read16(kArm7, 0x04000248u, half));
+    DUET_CHECK(!bus.read32(kArm7, 0x04000244u, word));
+    DUET_CHECK(!bus.write16(kArm7, 0x04000246u, 0x0000u));
+    DUET_CHECK(!bus.write32(kArm7, 0x04000244u, 0x00000000u));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(word == 0u);
+    DUET_CHECK(bus.wramControl() == 0x03u);
+
     // Host-side configuration is equivalent to an ARM9 write.
     bus.setWramControl(0xA0u);
     DUET_CHECK(bus.wramControl() == 0x00u);

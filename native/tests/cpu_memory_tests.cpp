@@ -976,8 +976,7 @@ void testArmHalfwordTransfers() {
             expectSingleAccess(bus, kRead, 2u, kData + 0x1F4u, 0x5A5Au);
         }
 
-        // Register offset, down direction, post-index: LDRH R0, [R1], -R2
-        // is not encodable (post-index always adds), so use:
+        // Register offset, down direction, pre-index:
         //   LDRH R0, [R1, -R2]  with R1 = data+0x104, R2 = 4 -> data+0x100
         {
             RecordingBus bus(model);
@@ -1204,6 +1203,24 @@ void testArmLoadPc() {
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(!cpu.isThumb());
         DUET_CHECK(cpu.pc() == 0x02001234u);
+    }
+
+    {
+        // bits[1:0] == 0b11: bit 0 selects Thumb and bit 1 is preserved in
+        // the target (PC = value & ~1, not & ~3).
+        RecordingBus bus(kArm9);
+        Cpu cpu(kArm9);
+        setArmState(cpu, kArmPc);
+        bus.memory().write32(kArm9, kData + 0x100u, 0x02001237u);  // bits 1:0 = 11
+        bus.memory().write32(
+            kArm9, kArmPc,
+            armSdtImm(0xEu, true, true, false, false, true, 1u, 15u, 0u));
+        cpu.setReg(1u, kData + 0x100u);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.isThumb());
+        DUET_CHECK(cpu.pc() == 0x02001236u);
+        expectSingleAccess(bus, kRead, 4u, kData + 0x100u, 0x02001237u);
     }
 
     {
@@ -1568,8 +1585,8 @@ void testArmRejectedForms() {
             expectSingleAccess(bus, kRead, 1u, kData + 0x101u, 0x80u);
         }
 
-        // STRB R15 is the only PC-as-source form rejected; an ordinary STRB
-        // with W set and Rd != Rn writes back normally.
+        // An ordinary STRB with W set and Rd != Rn writes back normally;
+        // STRB/STRH with R15 as source are refused (see testArmRejectedForms).
         {
             RecordingBus bus(model);
             Cpu cpu(model);
