@@ -158,6 +158,44 @@ constexpr std::uint16_t thumbSpRel(bool load, std::uint32_t rd, std::uint32_t wo
                                       ((rd & 7u) << 8) | (word8 & 0xFFu));
 }
 
+// ARM block data transfer (LDM/STM): bits 27:25 = 100.
+constexpr std::uint32_t armBlock(std::uint32_t cond, bool pre, bool add,
+                                 bool psrAndUser, bool writeBackBit, bool load,
+                                 std::uint32_t rn, std::uint32_t regList) {
+    return (cond << 28) | (1u << 27) | (pre ? (1u << 24) : 0u) |
+           (add ? (1u << 23) : 0u) | (psrAndUser ? (1u << 22) : 0u) |
+           (writeBackBit ? (1u << 21) : 0u) | (load ? (1u << 20) : 0u) |
+           ((rn & 0xFu) << 16) | (regList & 0xFFFFu);
+}
+
+// Thumb format 14: PUSH (load = false) / POP (load = true). extra adds LR to
+// a push or PC to a pop.
+constexpr std::uint16_t thumbPushPop(bool load, bool extra, std::uint32_t regList) {
+    return static_cast<std::uint16_t>(0xB400u | (load ? (1u << 11) : 0u) |
+                                      (extra ? (1u << 8) : 0u) | (regList & 0xFFu));
+}
+
+// Thumb format 15: LDMIA (load = true) / STMIA on low registers.
+constexpr std::uint16_t thumbMultiple(bool load, std::uint32_t rb, std::uint32_t regList) {
+    return static_cast<std::uint16_t>(0xC000u | (load ? (1u << 11) : 0u) |
+                                      ((rb & 7u) << 8) | (regList & 0xFFu));
+}
+
+// Thumb format 3: MOV Rd, #imm8 on low registers.
+constexpr std::uint16_t thumbMovImm(std::uint32_t rd, std::uint32_t imm8) {
+    return static_cast<std::uint16_t>(0x2000u | ((rd & 7u) << 8) | (imm8 & 0xFFu));
+}
+
+// ARM SWI.
+constexpr std::uint32_t armSwi(std::uint32_t cond, std::uint32_t imm24) {
+    return (cond << 28) | 0x0F000000u | (imm24 & 0x00FFFFFFu);
+}
+
+// Thumb format 17: SWI imm8.
+constexpr std::uint16_t thumbSwi(std::uint32_t imm8) {
+    return static_cast<std::uint16_t>(0xDF00u | (imm8 & 0xFFu));
+}
+
 // ---------------------------------------------------------------------------
 // Assertion helpers.
 // ---------------------------------------------------------------------------
@@ -228,6 +266,33 @@ void expectRejected(const RecordingBus& bus, StepResult result) {
     DUET_CHECK(bus.dataAccessCount() == 0u);
     DUET_CHECK(!bus.misalignedDataCall());
     DUET_CHECK(!bus.cpuMismatch());
+}
+
+// True when the bus saw no misaligned call and no wrong-CPU call.
+void expectBusClean(const RecordingBus& bus) {
+    DUET_CHECK(!bus.misalignedDataCall());
+    DUET_CHECK(!bus.misalignedFetchCall());
+    DUET_CHECK(!bus.cpuMismatch());
+}
+
+// Checks one recorded word access at the given index of the bus log.
+void expectAccess(const RecordingBus& bus, std::size_t index, DataAccess::Kind kind,
+                  std::uint32_t address, std::uint32_t value, bool ok = true) {
+    DUET_CHECK(bus.dataAccessCount() > index);
+    if (bus.dataAccessCount() <= index) {
+        return;
+    }
+    const DataAccess& access = bus.dataAccesses()[index];
+    DUET_CHECK(access.kind == kind);
+    DUET_CHECK(access.width == 4u);
+    DUET_CHECK(access.address == address);
+    DUET_CHECK(access.value == value);
+    DUET_CHECK(access.ok == ok);
+}
+
+// Distinct per-word pattern used to detect unintended writes.
+std::uint32_t wordAt(std::uint32_t address) {
+    return 0xA5A50000u ^ (address << 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -1372,10 +1437,10 @@ void testArmRejectedForms() {
         // Single data transfer: byte transfers into or out of the PC.
         {armSdtImm(0xEu, true, true, true, false, true, 1u, 15u, 0u), "LDRB R15,[R1]"},
         {armSdtImm(0xEu, true, true, true, false, false, 1u, 15u, 0u), "STRB R15,[R1]"},
-        // Halfword/signed space: swap and multiply encodings, signed
-        // stores that do not exist, and ARMv5TE LDRD/STRD encodings.
+        // Halfword/signed space: swap encodings, signed stores that do not
+        // exist, and ARMv5TE LDRD/STRD encodings.
         {0xE1000090u, "SWP space"},
-        {0xE0000291u, "MUL space"},
+        {0xE1020090u, "SWPB space"},
         {0xE18100D0u, "signed store space (L = 0, S = 1, H = 0)"},
         {0xE18100F0u, "LDRD/STRD space (L = 0, S = 1, H = 1)"},
         // Byte and halfword loads into the PC, STRH with PC as source.
@@ -3070,13 +3135,9 @@ void testThumbFaultsAtomic() {
 
 void testThumbNeighboringFormatsUnimplemented() {
     static const std::uint16_t unsupported[] = {
-        0xB400u,  // PUSH {R?}
-        0xBC00u,  // POP {R?}
         0xB600u,  // PUSH/POP space, unused form
-        0xC000u,  // STMIA
-        0xC800u,  // LDMIA
+        0xBE00u,  // PUSH/POP space, unused form (POP side)
         0xDE00u,  // permanently undefined
-        0xDF00u,  // SWI
     };
 
     for (const CpuModel model : {kArm7, kArm9}) {
@@ -3162,6 +3223,1692 @@ void testStoredInstructionExecutesFromRam() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// ARM block data transfer: addressing modes, write-back, register ordering.
+// ---------------------------------------------------------------------------
+
+void testArmBlockTransferMatrix() {
+    // Encoder goldens against documented encodings.
+    DUET_CHECK(armBlock(0xEu, false, true, false, true, false, 13u, 0x4010u) ==
+               0xE8AD4010u);  // STMIA SP!, {R4, LR}
+    DUET_CHECK(armBlock(0xEu, false, true, false, false, true, 13u, 0x8010u) ==
+               0xE89D8010u);  // LDMIA SP, {R4, PC}
+    DUET_CHECK(armBlock(0xEu, false, false, false, true, true, 1u, 0x25u) ==
+               0xE8310025u);  // LDMDB R1!, {R0, R2, R5}
+
+    struct Mode {
+        bool pre;
+        bool add;
+        std::int32_t startOffset;   // first address, relative to aligned base
+        std::int32_t writeBackOffset;
+    };
+    static const Mode modes[] = {
+        {false, true, 0, 12},     // IA: increment after
+        {true, true, 4, 12},      // IB: increment before
+        {false, false, -8, -12},  // DA: decrement after
+        {true, false, -12, -12},  // DB: decrement before
+    };
+
+    for (const CpuModel model : {kArm7, kArm9}) {
+        for (const Mode& mode : modes) {
+            const std::uint32_t base = kData + 0x100u;
+            const std::uint32_t first = base + static_cast<std::uint32_t>(mode.startOffset);
+            const std::uint32_t writtenBack =
+                base + static_cast<std::uint32_t>(mode.writeBackOffset);
+            const std::uint32_t addresses[3] = {first, first + 4u, first + 8u};
+
+            for (const bool writeBackBit : {false, true}) {
+                const std::uint32_t expectedBase = writeBackBit ? writtenBack : base;
+
+                // Load multiple: R0, R2, R5 receive the words at ascending
+                // addresses (lowest register to lowest address), flags and
+                // memory are untouched.
+                {
+                    RecordingBus bus(model);
+                    Cpu cpu(model);
+                    setArmState(cpu, kArmPc);
+                    setFlags(cpu, false, true, false, true);
+                    const std::uint32_t cpsr = cpu.cpsr();
+                    for (std::uint32_t a = base - 0x10u; a <= base + 0x10u; a += 4u) {
+                        bus.memory().write32(model, a, wordAt(a));
+                    }
+                    bus.memory().write32(
+                        model, kArmPc,
+                        armBlock(0xEu, mode.pre, mode.add, false, writeBackBit, true, 1u,
+                                 0x25u));
+                    cpu.setReg(0u, 0xDEADBEEFu);
+                    cpu.setReg(1u, base);
+                    cpu.setReg(2u, 0xDEADBEEFu);
+                    cpu.setReg(5u, 0xDEADBEEFu);
+
+                    DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+                    DUET_CHECK(cpu.reg(0u) == wordAt(addresses[0]));
+                    DUET_CHECK(cpu.reg(2u) == wordAt(addresses[1]));
+                    DUET_CHECK(cpu.reg(5u) == wordAt(addresses[2]));
+                    DUET_CHECK(cpu.reg(1u) == expectedBase);
+                    DUET_CHECK(cpu.pc() == kArmPc + 4u);
+                    DUET_CHECK(cpu.cpsr() == cpsr);
+                    DUET_CHECK(!cpu.isThumb());
+                    DUET_CHECK(bus.dataAccessCount() == 3u);
+                    for (std::size_t i = 0u; i < 3u; ++i) {
+                        expectAccess(bus, i, kRead, addresses[i], wordAt(addresses[i]));
+                    }
+                    expectBusClean(bus);
+                    for (std::uint32_t a = base - 0x10u; a <= base + 0x10u; a += 4u) {
+                        std::uint32_t word = 0u;
+                        DUET_CHECK(bus.memory().read32(model, a, word));
+                        DUET_CHECK(word == wordAt(a));
+                    }
+                }
+
+                // Store multiple: registers are written in ascending register
+                // order (lowest register to lowest address), neighbours keep
+                // their sentinel, register and flag contents are untouched.
+                {
+                    RecordingBus bus(model);
+                    Cpu cpu(model);
+                    setArmState(cpu, kArmPc);
+                    setFlags(cpu, true, false, true, false);
+                    const std::uint32_t cpsr = cpu.cpsr();
+                    for (std::uint32_t a = base - 0x10u; a <= base + 0x10u; a += 4u) {
+                        bus.memory().write32(model, a, 0x5A5A5A5Au);
+                    }
+                    bus.memory().write32(
+                        model, kArmPc,
+                        armBlock(0xEu, mode.pre, mode.add, false, writeBackBit, false, 1u,
+                                 0x25u));
+                    cpu.setReg(0u, 0x11110000u);
+                    cpu.setReg(1u, base);
+                    cpu.setReg(2u, 0x22220000u);
+                    cpu.setReg(5u, 0x55550000u);
+
+                    DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+                    DUET_CHECK(cpu.reg(0u) == 0x11110000u);
+                    DUET_CHECK(cpu.reg(1u) == expectedBase);
+                    DUET_CHECK(cpu.reg(2u) == 0x22220000u);
+                    DUET_CHECK(cpu.reg(5u) == 0x55550000u);
+                    DUET_CHECK(cpu.pc() == kArmPc + 4u);
+                    DUET_CHECK(cpu.cpsr() == cpsr);
+                    DUET_CHECK(bus.dataAccessCount() == 3u);
+                    expectAccess(bus, 0u, kWrite, addresses[0], 0x11110000u);
+                    expectAccess(bus, 1u, kWrite, addresses[1], 0x22220000u);
+                    expectAccess(bus, 2u, kWrite, addresses[2], 0x55550000u);
+                    expectBusClean(bus);
+                    for (std::uint32_t a = base - 0x10u; a <= base + 0x10u; a += 4u) {
+                        std::uint32_t expected = 0x5A5A5A5Au;
+                        if (a == addresses[0]) {
+                            expected = 0x11110000u;
+                        } else if (a == addresses[1]) {
+                            expected = 0x22220000u;
+                        } else if (a == addresses[2]) {
+                            expected = 0x55550000u;
+                        }
+                        std::uint32_t word = 0u;
+                        DUET_CHECK(bus.memory().read32(model, a, word));
+                        DUET_CHECK(word == expected);
+                    }
+                }
+            }
+        }
+    }
+
+    // An unaligned base is aligned down for the transfer addresses, while
+    // write-back keeps the low bits of the raw base (raw base +/- 4N).
+    for (const CpuModel model : {kArm7, kArm9}) {
+        // LDMIA R1!, {R0, R2, R5} with R1 = kData + 0x102.
+        {
+            const std::uint32_t rawBase = kData + 0x102u;
+            const std::uint32_t aligned = kData + 0x100u;
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            for (std::uint32_t i = 0u; i < 3u; ++i) {
+                bus.memory().write32(model, aligned + 4u * i, wordAt(aligned + 4u * i));
+            }
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, false, true, true, 1u, 0x25u));
+            cpu.setReg(1u, rawBase);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == wordAt(aligned));
+            DUET_CHECK(cpu.reg(2u) == wordAt(aligned + 4u));
+            DUET_CHECK(cpu.reg(5u) == wordAt(aligned + 8u));
+            DUET_CHECK(cpu.reg(1u) == rawBase + 12u);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kRead, aligned, wordAt(aligned));
+            expectAccess(bus, 1u, kRead, aligned + 4u, wordAt(aligned + 4u));
+            expectAccess(bus, 2u, kRead, aligned + 8u, wordAt(aligned + 8u));
+            expectBusClean(bus);
+        }
+
+        // STMDB R1!, {R0, R2, R5} with R1 = kData + 0x102: addresses start at
+        // aligned - 12 and write-back is rawBase - 12.
+        {
+            const std::uint32_t rawBase = kData + 0x102u;
+            const std::uint32_t first = kData + 0x100u - 12u;
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, true, false, false, true, false, 1u, 0x25u));
+            cpu.setReg(0u, 0xAAAA0000u);
+            cpu.setReg(1u, rawBase);
+            cpu.setReg(2u, 0xBBBB0002u);
+            cpu.setReg(5u, 0xCCCC0005u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(1u) == rawBase - 12u);
+            DUET_CHECK(cpu.reg(1u) == kData + 0xF6u);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kWrite, first, 0xAAAA0000u);
+            expectAccess(bus, 1u, kWrite, first + 4u, 0xBBBB0002u);
+            expectAccess(bus, 2u, kWrite, first + 8u, 0xCCCC0005u);
+            expectBusClean(bus);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ARM block data transfer: base-in-list rules, empty lists, silent NOPs.
+// ---------------------------------------------------------------------------
+
+void testArmBlockTransferFormsAndRejections() {
+    for (const CpuModel model : {kArm7, kArm9}) {
+        const std::uint32_t base = kData + 0x200u;
+
+        // Empty register list: refused before any data access.
+        for (const std::uint32_t instruction : {
+                 armBlock(0xEu, false, true, false, false, true, 1u, 0u),   // LDMIA r1, {}
+                 armBlock(0xEu, false, true, false, true, false, 1u, 0u),   // STMIA r1!, {}
+                 armBlock(0xEu, true, false, false, false, true, 1u, 0u),   // LDMDB r1, {}
+             }) {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kArmPc, instruction);
+            cpu.setReg(1u, base);
+            const CpuSnapshot before = snapshot(cpu);
+
+            const StepResult result = cpu.step(bus);
+            DUET_CHECK(result == StepResult::Unimplemented);
+            expectRejected(bus, result);
+            expectUnchanged(cpu, before);
+        }
+
+        // Rn == 15 is refused for loads and stores, with or without
+        // write-back, and never touches the bus.
+        for (const bool load : {false, true}) {
+            for (const bool writeBackBit : {false, true}) {
+                RecordingBus bus(model);
+                Cpu cpu(model);
+                setArmState(cpu, kArmPc);
+                bus.memory().write32(
+                    model, kArmPc,
+                    armBlock(0xEu, false, true, false, writeBackBit, load, 15u, 0x0003u));
+                const CpuSnapshot before = snapshot(cpu);
+
+                const StepResult result = cpu.step(bus);
+                DUET_CHECK(result == StepResult::Unimplemented);
+                expectRejected(bus, result);
+                expectUnchanged(cpu, before);
+            }
+        }
+
+        // STM with write-back and the base in the list is allowed when the
+        // base is the lowest-numbered register: the original base is stored
+        // first, then write-back applies.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            // STMIA R1!, {R1, R3, R5}
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, false, true, false, 1u, 0x002Au));
+            cpu.setReg(1u, base);
+            cpu.setReg(3u, 0x33333333u);
+            cpu.setReg(5u, 0x55555555u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(1u) == base + 12u);
+            DUET_CHECK(cpu.reg(3u) == 0x33333333u);
+            DUET_CHECK(cpu.reg(5u) == 0x55555555u);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kWrite, base, base);  // Original base, not base + 12.
+            expectAccess(bus, 1u, kWrite, base + 4u, 0x33333333u);
+            expectAccess(bus, 2u, kWrite, base + 8u, 0x55555555u);
+            expectBusClean(bus);
+        }
+
+        // STM with write-back, the base in the list, and a lower-numbered
+        // register also in the list is refused with no data access.
+        for (const std::uint32_t list : {0x0003u, 0x0027u, 0x8003u}) {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, false, true, false, 1u, list));
+            cpu.setReg(0u, 0xAAAA0000u);
+            cpu.setReg(1u, base);
+            cpu.setReg(3u, 0xBBBB0003u);
+            cpu.setReg(5u, 0xCCCC0005u);
+            const CpuSnapshot before = snapshot(cpu);
+
+            const StepResult result = cpu.step(bus);
+            DUET_CHECK(result == StepResult::Unimplemented);
+            expectRejected(bus, result);
+            expectUnchanged(cpu, before);
+        }
+
+        // STM without write-back may list the base anywhere: the original
+        // base value is stored at the base's slot and the base keeps its
+        // value.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            // STMIA R1, {R0, R1, R3}
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, false, false, false, 1u, 0x000Bu));
+            cpu.setReg(0u, 0xAAAA0000u);
+            cpu.setReg(1u, base);
+            cpu.setReg(3u, 0xBBBB0003u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0xAAAA0000u);
+            DUET_CHECK(cpu.reg(1u) == base);
+            DUET_CHECK(cpu.reg(3u) == 0xBBBB0003u);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kWrite, base, 0xAAAA0000u);
+            expectAccess(bus, 1u, kWrite, base + 4u, base);
+            expectAccess(bus, 2u, kWrite, base + 8u, 0xBBBB0003u);
+            expectBusClean(bus);
+        }
+
+        // LDM with write-back and the base in the list is refused, even when
+        // the base is the lowest-numbered register.
+        for (const std::uint32_t list : {0x0002u, 0x002Au, 0x8002u}) {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, false, true, true, 1u, list));
+            cpu.setReg(1u, base);
+            const CpuSnapshot before = snapshot(cpu);
+
+            const StepResult result = cpu.step(bus);
+            DUET_CHECK(result == StepResult::Unimplemented);
+            expectRejected(bus, result);
+            expectUnchanged(cpu, before);
+        }
+
+        // LDM without write-back may list the base: the loaded value wins.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, base, 0x10101010u);
+            bus.memory().write32(model, base + 4u, 0x11111111u);
+            bus.memory().write32(model, base + 8u, 0x12121212u);
+            // LDMIA R1, {R0, R1, R2}
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, false, false, true, 1u, 0x0007u));
+            cpu.setReg(1u, base);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0x10101010u);
+            DUET_CHECK(cpu.reg(1u) == 0x11111111u);
+            DUET_CHECK(cpu.reg(2u) == 0x12121212u);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kRead, base, 0x10101010u);
+            expectAccess(bus, 1u, kRead, base + 4u, 0x11111111u);
+            expectAccess(bus, 2u, kRead, base + 8u, 0x12121212u);
+            expectBusClean(bus);
+        }
+
+        // LDMIA R1!, {R0, R2, R5} with a failing condition (EQ with Z clear)
+        // is a silent NOP: no data access, registers intact, PC advances.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setFlags(cpu, false, false, false, false);
+            const std::uint32_t cpsr = cpu.cpsr();
+            bus.memory().write32(
+                model, kArmPc, armBlock(0x0u, false, true, false, true, true, 1u, 0x25u));
+            cpu.setReg(0u, 0xAAAA0000u);
+            cpu.setReg(1u, base);
+            cpu.setReg(2u, 0xBBBB0002u);
+            cpu.setReg(5u, 0xCCCC0005u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0xAAAA0000u);
+            DUET_CHECK(cpu.reg(1u) == base);
+            DUET_CHECK(cpu.reg(2u) == 0xBBBB0002u);
+            DUET_CHECK(cpu.reg(5u) == 0xCCCC0005u);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(cpu.cpsr() == cpsr);
+            DUET_CHECK(bus.dataAccessCount() == 0u);
+            expectBusClean(bus);
+        }
+
+        // STM with a failing condition is likewise a silent NOP.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setFlags(cpu, false, false, false, false);
+            // STMIAEQ R1!, {R0, R2, R5}
+            bus.memory().write32(
+                model, kArmPc, armBlock(0x0u, false, true, false, true, false, 1u, 0x25u));
+            cpu.setReg(1u, base);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(1u) == base);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(bus.dataAccessCount() == 0u);
+            expectBusClean(bus);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ARM LDM with the PC in the list (S == 0): model-specific interworking.
+// ---------------------------------------------------------------------------
+
+void testArmBlockTransferPc() {
+    struct PcCase {
+        std::uint32_t loadedPc;
+        bool ok;
+        bool thumb;        // expected T state after the load
+        std::uint32_t pc;  // expected PC after the load
+    };
+    static const PcCase arm7Cases[] = {
+        {0x02000100u, true, false, 0x02000100u},
+        {0x02000101u, true, false, 0x02000100u},
+        {0x02000102u, true, false, 0x02000100u},
+        {0x02000103u, true, false, 0x02000100u},
+        {0x020003FFu, true, false, 0x020003FCu},
+    };
+    static const PcCase arm9Cases[] = {
+        {0x02000100u, true, false, 0x02000100u},
+        {0x02000101u, true, true, 0x02000100u},
+        {0x02000102u, false, false, kArmPc},  // bits[1:0] == 0b10: refused
+        {0x02000103u, true, true, 0x02000102u},
+        {0x020003FEu, false, false, kArmPc},
+        {0x020003FFu, true, true, 0x020003FEu},
+    };
+
+    for (const CpuModel model : {kArm7, kArm9}) {
+        const std::uint32_t base = kData + 0x300u;
+        const PcCase* cases = model == kArm7 ? arm7Cases : arm9Cases;
+        const std::size_t caseCount = model == kArm7 ? 5u : 6u;
+
+        for (std::size_t c = 0u; c < caseCount; ++c) {
+            const PcCase& testCase = cases[c];
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setFlags(cpu, true, false, true, true);
+            const std::uint32_t beforeCpsr = cpu.cpsr();
+            bus.memory().write32(model, base, 0x12340000u);
+            bus.memory().write32(model, base + 4u, testCase.loadedPc);
+            // LDMIA R1!, {R0, PC}
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, false, true, true, 1u, 0x8001u));
+            cpu.setReg(1u, base);
+            cpu.setReg(0u, 0xDEADBEEFu);
+            const CpuSnapshot before = snapshot(cpu);
+
+            const StepResult result = cpu.step(bus);
+
+            // Both words are read before the target is validated.
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kRead, base, 0x12340000u);
+            expectAccess(bus, 1u, kRead, base + 4u, testCase.loadedPc);
+            expectBusClean(bus);
+
+            if (testCase.ok) {
+                DUET_CHECK(result == StepResult::Ok);
+                DUET_CHECK(cpu.reg(0u) == 0x12340000u);
+                DUET_CHECK(cpu.reg(1u) == base + 8u);
+                DUET_CHECK(cpu.pc() == testCase.pc);
+                DUET_CHECK(cpu.isThumb() == testCase.thumb);
+                // LDM(1) touches T only on ARM946E-S; the flags are kept.
+                const std::uint32_t expectedCpsr =
+                    testCase.thumb ? (beforeCpsr | kCpsrT) : (beforeCpsr & ~kCpsrT);
+                DUET_CHECK(cpu.cpsr() == expectedCpsr);
+            } else {
+                // ARM946E-S: bits[1:0] == 0b10 is refused after the reads,
+                // with no register, write-back, CPSR, or PC change.
+                DUET_CHECK(result == StepResult::Unimplemented);
+                expectUnchanged(cpu, before);
+            }
+        }
+
+        // STM(1) with the PC in the list also stores the instruction address
+        // plus 12, matching STR PC; flags and registers are unchanged.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setFlags(cpu, true, false, true, false);
+            const std::uint32_t cpsr = cpu.cpsr();
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, false, false, false, 1u, 0x8001u));
+            cpu.setReg(1u, base);
+            cpu.setReg(0u, 0x0F0F0F0Fu);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0x0F0F0F0Fu);
+            DUET_CHECK(cpu.reg(1u) == base);
+            DUET_CHECK(cpu.cpsr() == cpsr);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kWrite, base, 0x0F0F0F0Fu);
+            expectAccess(bus, 1u, kWrite, base + 4u, kArmPc + 12u);
+            expectBusClean(bus);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ARM LDM(3): loading the PC with S == 1 restores CPSR from SPSR.
+// ---------------------------------------------------------------------------
+
+void testArmBlockTransferExceptionReturn() {
+    const std::uint32_t base = kData + 0x400u;
+    const std::uint32_t w0 = 0xCAFEF00Du;
+    const std::uint32_t w1 = 0x0BADC0DEu;
+
+    for (const CpuModel model : {kArm7, kArm9}) {
+        // Exception return to User ARM state. Write-back goes to the old
+        // (IRQ) bank before the CPSR is restored, so the IRQ stack pointer
+        // moves while the User bank keeps its registers.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setMode(cpu, ProcessorMode::Irq);
+            cpu.setReg(13u, base);         // IRQ SP
+            cpu.setReg(14u, 0x14141414u);  // IRQ LR
+            const std::uint32_t target = 0x02000200u;
+            bus.memory().write32(model, base, w0);
+            bus.memory().write32(model, base + 4u, w1);
+            bus.memory().write32(model, base + 8u, target);
+            // LDMIA SP!, {R0, R1, PC}^
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, true, true, true, 13u, 0x8003u));
+            const std::uint32_t savedCpsr = kCpsrZ | kCpsrC | 0x10u;  // Z, C, User, ARM
+            cpu.setSpsr(savedCpsr);
+            DUET_CHECK(cpu.spsr() == savedCpsr);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.mode() == ProcessorMode::User);
+            DUET_CHECK(!cpu.isThumb());
+            DUET_CHECK(cpu.cpsr() == savedCpsr);
+            DUET_CHECK(cpu.pc() == target);
+            DUET_CHECK(cpu.reg(0u) == w0);
+            DUET_CHECK(cpu.reg(1u) == w1);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kRead, base, w0);
+            expectAccess(bus, 1u, kRead, base + 4u, w1);
+            expectAccess(bus, 2u, kRead, base + 8u, target);
+            expectBusClean(bus);
+
+            // User SP and LR were never written.
+            DUET_CHECK(cpu.reg(13u) == 0u);
+            DUET_CHECK(cpu.reg(14u) == 0u);
+            cpu.setCpsr((cpu.cpsr() & ~kCpsrModeMask) | 0x12u);
+            DUET_CHECK(cpu.mode() == ProcessorMode::Irq);
+            DUET_CHECK(cpu.reg(13u) == base + 12u);
+            DUET_CHECK(cpu.reg(14u) == 0x14141414u);
+        }
+
+        // Exception return to FIQ state: the loaded R8/R9 land in the old
+        // (IRQ/shared) bank before CPSR is restored, so the FIQ bank keeps
+        // its own values and write-back goes to the IRQ stack pointer.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setMode(cpu, ProcessorMode::Fiq);
+            cpu.setReg(8u, 0xF8F8F8F8u);   // FIQ R8
+            cpu.setReg(9u, 0xF9F9F9F9u);   // FIQ R9
+            setMode(cpu, ProcessorMode::Irq);
+            cpu.setReg(8u, 0x08080808u);   // Shared (IRQ) R8
+            cpu.setReg(9u, 0x09090909u);   // Shared (IRQ) R9
+            cpu.setReg(13u, base);         // IRQ SP
+            const std::uint32_t target = 0x02000300u;
+            bus.memory().write32(model, base, w0);
+            bus.memory().write32(model, base + 4u, w1);
+            bus.memory().write32(model, base + 8u, target);
+            // LDMIA SP!, {R8, R9, PC}^
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, true, true, true, 13u, 0x8300u));
+            const std::uint32_t savedCpsr = kCpsrZ | 0x10u | 0x01u;  // Z, FIQ, ARM
+            cpu.setSpsr(savedCpsr);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.mode() == ProcessorMode::Fiq);
+            DUET_CHECK(!cpu.isThumb());
+            DUET_CHECK(cpu.cpsr() == savedCpsr);
+            DUET_CHECK(cpu.pc() == target);
+            // FIQ's own registers are untouched by the loads.
+            DUET_CHECK(cpu.reg(8u) == 0xF8F8F8F8u);
+            DUET_CHECK(cpu.reg(9u) == 0xF9F9F9F9u);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kRead, base, w0);
+            expectAccess(bus, 1u, kRead, base + 4u, w1);
+            expectAccess(bus, 2u, kRead, base + 8u, target);
+            expectBusClean(bus);
+
+            // The loads went into the shared R8-R12 bank, and write-back
+            // went to IRQ SP in the old mode.
+            setMode(cpu, ProcessorMode::System);
+            DUET_CHECK(cpu.reg(8u) == w0);
+            DUET_CHECK(cpu.reg(9u) == w1);
+            setMode(cpu, ProcessorMode::Irq);
+            DUET_CHECK(cpu.reg(13u) == base + 12u);
+            DUET_CHECK(cpu.reg(8u) == w0);
+            DUET_CHECK(cpu.reg(9u) == w1);
+        }
+
+        // Exception return matrix: the restored SPSR.T selects ARM or Thumb
+        // state; only an ARM-state return rejects a target with bit 1 set,
+        // and that rejection happens before any state change.
+        struct ReturnCase {
+            std::uint32_t savedCpsr;
+            std::uint32_t loadedPc;
+            bool ok;
+        };
+        static const ReturnCase returnCases[] = {
+            {0x60000010u, 0x02000200u, true},   // User ARM, aligned target
+            {0x60000010u, 0x02000201u, true},   // User ARM, bit 0 ignored
+            {0x60000010u, 0x02000202u, false},  // ARM target with bit 1 set
+            {0x60000010u, 0x02000203u, false},
+            {0x8000003Fu, 0x02001101u, true},   // System Thumb, bit 0 ignored
+            {0x8000003Fu, 0x02001100u, true},
+            {0x8000003Fu, 0x02001102u, true},   // bit 1 legal in Thumb state
+            {0x8000003Fu, 0x02001103u, true},
+        };
+        for (const ReturnCase& testCase : returnCases) {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setMode(cpu, ProcessorMode::Irq);
+            cpu.setReg(13u, base);
+            cpu.setReg(0u, 0xDEADBEEFu);
+            cpu.setReg(1u, 0xDEADBEEFu);
+            bus.memory().write32(model, base, w0);
+            bus.memory().write32(model, base + 4u, w1);
+            bus.memory().write32(model, base + 8u, testCase.loadedPc);
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, true, true, true, 13u, 0x8003u));
+            cpu.setSpsr(testCase.savedCpsr);
+            const CpuSnapshot before = snapshot(cpu);
+
+            const StepResult result = cpu.step(bus);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kRead, base, w0);
+            expectAccess(bus, 1u, kRead, base + 4u, w1);
+            expectAccess(bus, 2u, kRead, base + 8u, testCase.loadedPc);
+            expectBusClean(bus);
+
+            if (testCase.ok) {
+                const bool thumb = (testCase.savedCpsr & kCpsrT) != 0u;
+                DUET_CHECK(result == StepResult::Ok);
+                DUET_CHECK(cpu.cpsr() == testCase.savedCpsr);
+                DUET_CHECK(cpu.mode() ==
+                           (thumb ? ProcessorMode::System : ProcessorMode::User));
+                DUET_CHECK(cpu.isThumb() == thumb);
+                DUET_CHECK(cpu.pc() ==
+                           (thumb ? (testCase.loadedPc & ~1u) : (testCase.loadedPc & ~3u)));
+                DUET_CHECK(cpu.reg(0u) == w0);
+                DUET_CHECK(cpu.reg(1u) == w1);
+                DUET_CHECK(cpu.spsr() == 0u);  // No SPSR in User/System.
+            } else {
+                DUET_CHECK(result == StepResult::Unimplemented);
+                expectUnchanged(cpu, before);
+            }
+        }
+
+        // LDM(3) with write-back and the base in the list is refused with no
+        // data access.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setMode(cpu, ProcessorMode::Irq);
+            cpu.setReg(13u, base);
+            cpu.setSpsr(0x00000010u);
+            // LDMIA SP!, {SP, PC}^
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, true, true, true, 13u, 0xA000u));
+            const CpuSnapshot before = snapshot(cpu);
+
+            const StepResult result = cpu.step(bus);
+            DUET_CHECK(result == StepResult::Unimplemented);
+            expectRejected(bus, result);
+            expectUnchanged(cpu, before);
+        }
+
+        // LDM(3) without write-back and the base in the list is allowed: the
+        // loaded value becomes the old-mode base register and the PC is
+        // restored from SPSR.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setMode(cpu, ProcessorMode::Irq);
+            cpu.setReg(13u, base);
+            const std::uint32_t newSp = 0x02000C00u;
+            const std::uint32_t target = 0x02000400u;
+            bus.memory().write32(model, base, newSp);
+            bus.memory().write32(model, base + 4u, target);
+            // LDMIA SP, {SP, PC}^
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, true, false, true, 13u, 0xA000u));
+            const std::uint32_t savedCpsr = 0x00000010u;  // User ARM
+            cpu.setSpsr(savedCpsr);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.mode() == ProcessorMode::User);
+            DUET_CHECK(cpu.pc() == target);
+            DUET_CHECK(cpu.cpsr() == savedCpsr);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kRead, base, newSp);
+            expectAccess(bus, 1u, kRead, base + 4u, target);
+            expectBusClean(bus);
+
+            // The User SP is still zero; the loaded value went to the IRQ SP.
+            DUET_CHECK(cpu.reg(13u) == 0u);
+            cpu.setCpsr((cpu.cpsr() & ~kCpsrModeMask) | 0x12u);
+            DUET_CHECK(cpu.reg(13u) == newSp);
+        }
+
+        // S == 1 forms other than LDM(3) are privileged-only: refused in User
+        // and System modes with no data access.
+        for (const ProcessorMode mode : {ProcessorMode::User, ProcessorMode::System}) {
+            for (const std::uint32_t instruction : {
+                     // LDMIA R1, {R0, R2}^  (LDM(2), no PC, no write-back)
+                     armBlock(0xEu, false, true, true, false, true, 1u, 0x0005u),
+                     // STMIA R1, {R0, R2}^  (STM(2), no write-back)
+                     armBlock(0xEu, false, true, true, false, false, 1u, 0x0005u),
+                     // LDMIA R1, {R0, PC}^  (LDM(3) is privileged too)
+                     armBlock(0xEu, false, true, true, false, true, 1u, 0x8001u),
+                     // STMIA R1, {R0, PC}^  (S == 1 store)
+                     armBlock(0xEu, false, true, true, false, false, 1u, 0x8001u),
+                 }) {
+                RecordingBus bus(model);
+                Cpu cpu(model);
+                setArmState(cpu, kArmPc);
+                setMode(cpu, mode);
+                cpu.setReg(1u, base);
+                cpu.setReg(0u, 0xAAAA0000u);
+                bus.memory().write32(model, kArmPc, instruction);
+                const CpuSnapshot before = snapshot(cpu);
+
+                const StepResult result = cpu.step(bus);
+                DUET_CHECK(result == StepResult::Unimplemented);
+                expectRejected(bus, result);
+                expectUnchanged(cpu, before);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ARM LDM(2)/STM(2): user-bank transfers with S == 1 and no PC.
+// ---------------------------------------------------------------------------
+
+void testArmBlockTransferUserBank() {
+    for (const CpuModel model : {kArm7, kArm9}) {
+        const std::uint32_t base = kData + 0x500u;
+
+        // LDM(2) from FIQ mode loads into the User bank (R8-R14 only; R0-R7
+        // are shared), leaves the FIQ bank and the CPSR untouched, and does
+        // not advance the base's user-bank alias.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setMode(cpu, ProcessorMode::System);  // Shares the User bank.
+            cpu.setReg(8u, 0x88880000u);          // User R8
+            cpu.setReg(13u, 0x13130000u);         // User SP
+            cpu.setReg(14u, 0x14140000u);         // User LR
+            setMode(cpu, ProcessorMode::Fiq);
+            cpu.setReg(0u, 0xF0F00000u);
+            cpu.setReg(8u, 0xF8F80000u);          // FIQ R8
+            cpu.setReg(13u, 0xF13F1300u);         // FIQ SP
+            cpu.setReg(14u, 0xF14F1400u);         // FIQ LR
+            const std::uint32_t cpsr = cpu.cpsr();
+
+            bus.memory().write32(model, base, 0x0A0A0A0Au);
+            bus.memory().write32(model, base + 4u, 0x08080808u);
+            bus.memory().write32(model, base + 8u, 0x0D0D0D0Du);
+            bus.memory().write32(model, base + 12u, 0x0E0E0E0Eu);
+            // LDMIA R1, {R0, R8, R13, R14}^
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, true, false, true, 1u, 0x6101u));
+            cpu.setReg(1u, base);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            // The current (FIQ) view: only the shared R0 changed.
+            DUET_CHECK(cpu.reg(0u) == 0x0A0A0A0Au);
+            DUET_CHECK(cpu.reg(8u) == 0xF8F80000u);
+            DUET_CHECK(cpu.reg(13u) == 0xF13F1300u);
+            DUET_CHECK(cpu.reg(14u) == 0xF14F1400u);
+            DUET_CHECK(cpu.reg(1u) == base);
+            DUET_CHECK(cpu.mode() == ProcessorMode::Fiq);
+            DUET_CHECK(cpu.cpsr() == cpsr);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(bus.dataAccessCount() == 4u);
+            expectAccess(bus, 0u, kRead, base, 0x0A0A0A0Au);
+            expectAccess(bus, 1u, kRead, base + 4u, 0x08080808u);
+            expectAccess(bus, 2u, kRead, base + 8u, 0x0D0D0D0Du);
+            expectAccess(bus, 3u, kRead, base + 12u, 0x0E0E0E0Eu);
+            expectBusClean(bus);
+
+            // The User/System view sees the loaded R8, SP, and LR.
+            setMode(cpu, ProcessorMode::System);
+            DUET_CHECK(cpu.reg(0u) == 0x0A0A0A0Au);
+            DUET_CHECK(cpu.reg(8u) == 0x08080808u);
+            DUET_CHECK(cpu.reg(13u) == 0x0D0D0D0Du);
+            DUET_CHECK(cpu.reg(14u) == 0x0E0E0E0Eu);
+        }
+
+        // STM(2) from FIQ mode stores the User bank, and a listed PC stores
+        // the address of the instruction plus 12. The FIQ bank and flags are
+        // untouched.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setFlags(cpu, true, true, false, true);
+            setMode(cpu, ProcessorMode::System);
+            cpu.setReg(8u, 0x88880000u);   // User R8
+            cpu.setReg(13u, 0x13130000u);  // User SP
+            cpu.setReg(14u, 0x14140000u);  // User LR
+            setMode(cpu, ProcessorMode::Fiq);
+            cpu.setReg(0u, 0xF0F00000u);
+            cpu.setReg(8u, 0xF8F80000u);   // FIQ R8
+            cpu.setReg(13u, 0xF13F1300u);  // FIQ SP
+            cpu.setReg(14u, 0xF14F1400u);  // FIQ LR
+            const std::uint32_t cpsr = cpu.cpsr();
+            // STMIA R1, {R0, R8, R13, R14, PC}^
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, false, true, true, false, false, 1u, 0xE101u));
+            cpu.setReg(1u, base);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0xF0F00000u);
+            DUET_CHECK(cpu.reg(8u) == 0xF8F80000u);
+            DUET_CHECK(cpu.reg(13u) == 0xF13F1300u);
+            DUET_CHECK(cpu.reg(14u) == 0xF14F1400u);
+            DUET_CHECK(cpu.mode() == ProcessorMode::Fiq);
+            DUET_CHECK(cpu.cpsr() == cpsr);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);  // STM(2) never loads the PC.
+            DUET_CHECK(bus.dataAccessCount() == 5u);
+            expectAccess(bus, 0u, kWrite, base, 0xF0F00000u);
+            expectAccess(bus, 1u, kWrite, base + 4u, 0x88880000u);
+            expectAccess(bus, 2u, kWrite, base + 8u, 0x13130000u);
+            expectAccess(bus, 3u, kWrite, base + 12u, 0x14140000u);
+            expectAccess(bus, 4u, kWrite, base + 16u, kArmPc + 12u);
+            expectBusClean(bus);
+        }
+
+        // LDM(2) and STM(2) require W == 0: write-back forms are refused
+        // with no data access.
+        for (const std::uint32_t instruction : {
+                 // LDMIA R1!, {R0, R2}^
+                 armBlock(0xEu, false, true, true, true, true, 1u, 0x0005u),
+                 // STMIA R1!, {R0, R2}^
+                 armBlock(0xEu, false, true, true, true, false, 1u, 0x0005u),
+             }) {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setMode(cpu, ProcessorMode::Irq);
+            cpu.setReg(1u, base);
+            bus.memory().write32(model, kArmPc, instruction);
+            const CpuSnapshot before = snapshot(cpu);
+
+            const StepResult result = cpu.step(bus);
+            DUET_CHECK(result == StepResult::Unimplemented);
+            expectRejected(bus, result);
+            expectUnchanged(cpu, before);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thumb format 14: PUSH and POP.
+// ---------------------------------------------------------------------------
+
+void testThumbPushPop() {
+    // Encoder goldens against documented encodings.
+    DUET_CHECK(thumbPushPop(false, true, 0x10u) == 0xB510u);   // PUSH {R4, LR}
+    DUET_CHECK(thumbPushPop(true, true, 0x10u) == 0xBD10u);    // POP {R4, PC}
+    DUET_CHECK(thumbPushPop(false, false, 0xFFu) == 0xB4FFu);  // PUSH {R0-R7}
+
+    struct PcCase {
+        std::uint32_t loadedPc;
+        bool ok;
+        bool thumb;        // expected T state after the pop
+        std::uint32_t pc;  // expected PC after the pop
+    };
+    static const PcCase arm7Cases[] = {
+        {0x02002000u, true, true, 0x02002000u},
+        {0x02002001u, true, true, 0x02002000u},
+        {0x02002002u, true, true, 0x02002002u},  // Stays Thumb: only bit 0 is cleared.
+        {0x02002003u, true, true, 0x02002002u},
+    };
+    static const PcCase arm9Cases[] = {
+        {0x02002000u, true, false, 0x02002000u},  // Bit 0 clear selects ARM state.
+        {0x02002001u, true, true, 0x02002000u},
+        {0x02002002u, false, true, kThumbPc},     // bits[1:0] == 0b10: refused
+        {0x02002003u, true, true, 0x02002002u},
+        {0x02002005u, true, true, 0x02002004u},
+        {0x02002006u, false, true, kThumbPc},
+    };
+
+    for (const CpuModel model : {kArm7, kArm9}) {
+        const std::uint32_t sp = kData + 0x100u;
+
+        // PUSH {R0, R3}: R0 is stored first (at the lower address), SP
+        // decreases by 8, flags and the Thumb state are untouched.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            setFlags(cpu, true, false, true, false);
+            const std::uint32_t cpsr = cpu.cpsr();
+            bus.memory().write16(model, kThumbPc, thumbPushPop(false, false, 0x09u));
+            cpu.setReg(13u, sp);
+            cpu.setReg(0u, 0x11111111u);
+            cpu.setReg(3u, 0x33333333u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(13u) == sp - 8u);
+            DUET_CHECK(cpu.reg(0u) == 0x11111111u);
+            DUET_CHECK(cpu.reg(3u) == 0x33333333u);
+            DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+            DUET_CHECK(cpu.isThumb());
+            DUET_CHECK(cpu.cpsr() == cpsr);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kWrite, sp - 8u, 0x11111111u);
+            expectAccess(bus, 1u, kWrite, sp - 4u, 0x33333333u);
+            expectBusClean(bus);
+            std::uint32_t word = 0u;
+            DUET_CHECK(bus.memory().read32(model, sp - 8u, word));
+            DUET_CHECK(word == 0x11111111u);
+            DUET_CHECK(bus.memory().read32(model, sp - 4u, word));
+            DUET_CHECK(word == 0x33333333u);
+        }
+
+        // POP {R0, R3}: loads from ascending addresses, SP increases by 8,
+        // flags are untouched.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            setFlags(cpu, false, true, false, true);
+            const std::uint32_t cpsr = cpu.cpsr();
+            bus.memory().write16(model, kThumbPc, thumbPushPop(true, false, 0x09u));
+            bus.memory().write32(model, sp, 0xAAAA0000u);
+            bus.memory().write32(model, sp + 4u, 0xBBBB0003u);
+            cpu.setReg(13u, sp);
+            cpu.setReg(0u, 0xDEADBEEFu);
+            cpu.setReg(3u, 0xDEADBEEFu);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0xAAAA0000u);
+            DUET_CHECK(cpu.reg(3u) == 0xBBBB0003u);
+            DUET_CHECK(cpu.reg(13u) == sp + 8u);
+            DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+            DUET_CHECK(cpu.isThumb());
+            DUET_CHECK(cpu.cpsr() == cpsr);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kRead, sp, 0xAAAA0000u);
+            expectAccess(bus, 1u, kRead, sp + 4u, 0xBBBB0003u);
+            expectBusClean(bus);
+        }
+
+        // PUSH {R0-R7, LR}: the full list stores R0-R7 in ascending register
+        // order followed by LR (current bank) at the highest address.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            const std::uint32_t top = kData + 0x40u;
+            bus.memory().write16(model, kThumbPc, thumbPushPop(false, true, 0xFFu));
+            for (std::uint8_t r = 0u; r < 8u; ++r) {
+                cpu.setReg(r, 0xD0000000u | (static_cast<std::uint32_t>(r) << 8) | r);
+            }
+            cpu.setReg(13u, top);
+            cpu.setReg(14u, 0xEEE0EEE0u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(13u) == top - 36u);
+            DUET_CHECK(cpu.reg(14u) == 0xEEE0EEE0u);
+            DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+            DUET_CHECK(cpu.isThumb());
+            DUET_CHECK(bus.dataAccessCount() == 9u);
+            for (std::uint32_t r = 0u; r < 8u; ++r) {
+                expectAccess(bus, r, kWrite, top - 36u + 4u * r,
+                             0xD0000000u | (r << 8) | r);
+            }
+            expectAccess(bus, 8u, kWrite, top - 4u, 0xEEE0EEE0u);
+            expectBusClean(bus);
+        }
+
+        // PUSH {LR} (0xB500) and POP {PC} (0xBD00): the low-register mask
+        // is empty, so the single extra register is the whole list.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            const std::uint32_t top = kData + 0x680u;
+            const std::uint32_t returnAddress = kData + 0x700u;
+            setFlags(cpu, false, true, false, true);
+            const std::uint32_t cpsr = cpu.cpsr();
+            bus.memory().write16(model, kThumbPc, 0xB500u);       // PUSH {LR}
+            bus.memory().write16(model, kThumbPc + 2u, 0xBD00u);  // POP {PC}
+            cpu.setReg(13u, top);
+            cpu.setReg(14u, returnAddress | 1u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(13u) == top - 4u);
+            DUET_CHECK(cpu.reg(14u) == (returnAddress | 1u));
+            DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+            DUET_CHECK(cpu.cpsr() == cpsr);
+            DUET_CHECK(bus.dataAccessCount() == 1u);
+            expectAccess(bus, 0u, kWrite, top - 4u, returnAddress | 1u);
+            expectBusClean(bus);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(13u) == top);
+            DUET_CHECK(cpu.pc() == returnAddress);
+            DUET_CHECK(cpu.isThumb());  // Bit 0 set selects Thumb on both models.
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 1u, kRead, top - 4u, returnAddress | 1u);
+            expectBusClean(bus);
+        }
+
+        // PUSH {R1, LR} in FIQ mode uses the FIQ bank for SP and LR; the
+        // other banks' SP and LR are untouched.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            cpu.setCpsr((cpu.cpsr() & ~kCpsrModeMask) | 0x11u | kCpsrT);  // FIQ, Thumb
+            setThumbState(cpu, kThumbPc);
+            const std::uint32_t top = kData + 0x80u;
+            bus.memory().write16(model, kThumbPc, thumbPushPop(false, true, 0x02u));
+            cpu.setReg(13u, top);          // FIQ SP
+            cpu.setReg(14u, 0xF14F1400u);  // FIQ LR
+            cpu.setReg(1u, 0x01010101u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(13u) == top - 8u);
+            DUET_CHECK(cpu.reg(14u) == 0xF14F1400u);
+            DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kWrite, top - 8u, 0x01010101u);
+            expectAccess(bus, 1u, kWrite, top - 4u, 0xF14F1400u);
+            expectBusClean(bus);
+
+            // POP {R1} in FIQ mode advances only the FIQ SP, by one word.
+            cpu.setPc(kThumbPc);
+            bus.clearAccesses();
+            bus.memory().write16(model, kThumbPc, thumbPushPop(true, false, 0x02u));
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(1u) == 0x01010101u);
+            DUET_CHECK(cpu.reg(13u) == top - 4u);
+            DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+            DUET_CHECK(bus.dataAccessCount() == 1u);
+            expectAccess(bus, 0u, kRead, top - 8u, 0x01010101u);
+
+            // The IRQ bank's SP and LR were never touched.
+            setMode(cpu, ProcessorMode::Irq);
+            DUET_CHECK(cpu.reg(13u) == 0u);
+            DUET_CHECK(cpu.reg(14u) == 0u);
+        }
+
+        // An unaligned SP is aligned down for the addresses, while the SP
+        // update keeps the low bits of the raw value: SP = raw -/+ 4N.
+        {
+            const std::uint32_t rawSp = kData + 0x102u;
+            const std::uint32_t aligned = kData + 0x100u;
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            bus.memory().write16(model, kThumbPc, thumbPushPop(false, false, 0x09u));
+            cpu.setReg(13u, rawSp);
+            cpu.setReg(0u, 0x66666666u);
+            cpu.setReg(3u, 0x77777777u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(13u) == rawSp - 8u);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kWrite, aligned - 8u, 0x66666666u);
+            expectAccess(bus, 1u, kWrite, aligned - 4u, 0x77777777u);
+            expectBusClean(bus);
+        }
+        {
+            const std::uint32_t rawSp = kData + 0x102u;
+            const std::uint32_t aligned = kData + 0x100u;
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            bus.memory().write16(model, kThumbPc, thumbPushPop(true, false, 0x09u));
+            bus.memory().write32(model, aligned, 0x12121212u);
+            bus.memory().write32(model, aligned + 4u, 0x34343434u);
+            cpu.setReg(13u, rawSp);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0x12121212u);
+            DUET_CHECK(cpu.reg(3u) == 0x34343434u);
+            DUET_CHECK(cpu.reg(13u) == rawSp + 8u);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kRead, aligned, 0x12121212u);
+            expectAccess(bus, 1u, kRead, aligned + 4u, 0x34343434u);
+            expectBusClean(bus);
+        }
+
+        // POP {R0-R7, PC}: bit 0 of the loaded value selects ARM (ARM946E-S)
+        // or is ignored (ARM7TDMI, which stays in Thumb state); bits[1:0] ==
+        // 0b10 is refused on ARM946E-S after all reads, with no state change.
+        {
+            const std::uint32_t top = kData + 0x40u;
+            const PcCase* cases = model == kArm7 ? arm7Cases : arm9Cases;
+            const std::size_t caseCount = model == kArm7 ? 4u : 6u;
+            for (std::size_t c = 0u; c < caseCount; ++c) {
+                const PcCase& testCase = cases[c];
+                RecordingBus bus(model);
+                Cpu cpu(model);
+                setThumbState(cpu, kThumbPc);
+                setFlags(cpu, false, true, true, true);
+                const std::uint32_t beforeCpsr = cpu.cpsr();
+                bus.memory().write16(model, kThumbPc, thumbPushPop(true, true, 0xFFu));
+                for (std::uint32_t r = 0u; r < 8u; ++r) {
+                    bus.memory().write32(model, top + 4u * r, 0xB0000000u | r);
+                }
+                bus.memory().write32(model, top + 32u, testCase.loadedPc);
+                cpu.setReg(13u, top);
+                const CpuSnapshot before = snapshot(cpu);
+
+                const StepResult result = cpu.step(bus);
+                DUET_CHECK(bus.dataAccessCount() == 9u);
+                for (std::uint32_t r = 0u; r < 8u; ++r) {
+                    expectAccess(bus, r, kRead, top + 4u * r, 0xB0000000u | r);
+                }
+                expectAccess(bus, 8u, kRead, top + 32u, testCase.loadedPc);
+                expectBusClean(bus);
+
+                if (testCase.ok) {
+                    DUET_CHECK(result == StepResult::Ok);
+                    for (std::uint32_t r = 0u; r < 8u; ++r) {
+                        DUET_CHECK(cpu.reg(r) == (0xB0000000u | r));
+                    }
+                    DUET_CHECK(cpu.reg(13u) == top + 36u);
+                    DUET_CHECK(cpu.pc() == testCase.pc);
+                    DUET_CHECK(cpu.isThumb() == testCase.thumb);
+                    // Only the T bit may change; the flags are preserved.
+                    const std::uint32_t lowFlags = allFlags | kCpsrI | kCpsrF;
+                    DUET_CHECK((cpu.cpsr() & lowFlags) == (beforeCpsr & lowFlags));
+                    DUET_CHECK(((cpu.cpsr() & kCpsrT) != 0u) == testCase.thumb);
+                } else {
+                    DUET_CHECK(result == StepResult::Unimplemented);
+                    expectUnchanged(cpu, before);
+                }
+            }
+        }
+
+        // Empty register lists without LR or PC: 0xB400 (PUSH {}) and
+        // 0xBC00 (POP {}) are refused with no data access.
+        for (const std::uint16_t instruction : {0xB400u, 0xBC00u}) {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            bus.memory().write16(model, kThumbPc, instruction);
+            cpu.setReg(13u, sp);
+            const CpuSnapshot before = snapshot(cpu);
+
+            const StepResult result = cpu.step(bus);
+            DUET_CHECK(result == StepResult::Unimplemented);
+            expectRejected(bus, result);
+            expectUnchanged(cpu, before);
+        }
+    }
+
+    // A PUSH {R4, LR} / POP {R4, PC} pair returns to the caller's Thumb
+    // instruction; the loaded return address keeps bit 0 set.
+    for (const CpuModel model : {kArm7, kArm9}) {
+        RecordingBus bus(model);
+        Cpu cpu(model);
+        setThumbState(cpu, kThumbPc);
+        const std::uint32_t top = kData + 0x600u;
+        const std::uint32_t returnAddress = kData + 0x500u;
+        bus.memory().write16(model, kThumbPc, thumbPushPop(false, true, 0x10u));       // PUSH {R4, LR}
+        bus.memory().write16(model, kThumbPc + 2u, thumbPushPop(true, true, 0x10u));   // POP {R4, PC}
+        bus.memory().write16(model, returnAddress, thumbMovImm(5u, 0x77u));            // MOV R5, #0x77
+        cpu.setReg(13u, top);
+        cpu.setReg(14u, returnAddress | 1u);
+        cpu.setReg(4u, 0x44444444u);
+        cpu.setReg(5u, 0u);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(13u) == top - 8u);
+        DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+        DUET_CHECK(cpu.reg(4u) == 0x44444444u);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(4u) == 0x44444444u);
+        DUET_CHECK(cpu.reg(13u) == top);
+        DUET_CHECK(cpu.pc() == returnAddress);
+        DUET_CHECK(cpu.isThumb());
+        DUET_CHECK(bus.dataAccessCount() == 4u);
+        expectAccess(bus, 0u, kWrite, top - 8u, 0x44444444u);
+        expectAccess(bus, 1u, kWrite, top - 4u, returnAddress | 1u);
+        expectAccess(bus, 2u, kRead, top - 8u, 0x44444444u);
+        expectAccess(bus, 3u, kRead, top - 4u, returnAddress | 1u);
+        expectBusClean(bus);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(5u) == 0x77u);
+        DUET_CHECK(cpu.pc() == returnAddress + 2u);
+        DUET_CHECK(cpu.isThumb());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thumb format 15: LDMIA and STMIA.
+// ---------------------------------------------------------------------------
+
+void testThumbMultipleTransfer() {
+    // Encoder goldens against documented encodings.
+    DUET_CHECK(thumbMultiple(false, 1u, 0x0Au) == 0xC10Au);  // STMIA R1!, {R1, R3}
+    DUET_CHECK(thumbMultiple(true, 0u, 0x0Bu) == 0xC80Bu);   // LDMIA R0!, {R0, R1, R3}
+
+    for (const CpuModel model : {kArm7, kArm9}) {
+        const std::uint32_t base = kData + 0x100u;
+
+        // LDMIA R1!, {R0, R2, R5}: words at ascending addresses go to
+        // ascending registers, R1 becomes base + 12, flags are untouched.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            setFlags(cpu, true, false, true, false);
+            const std::uint32_t cpsr = cpu.cpsr();
+            for (std::uint32_t i = 0u; i < 3u; ++i) {
+                bus.memory().write32(model, base + 4u * i, wordAt(base + 4u * i));
+            }
+            bus.memory().write16(model, kThumbPc, thumbMultiple(true, 1u, 0x25u));
+            cpu.setReg(1u, base);
+            cpu.setReg(0u, 0xDEADBEEFu);
+            cpu.setReg(2u, 0xDEADBEEFu);
+            cpu.setReg(5u, 0xDEADBEEFu);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == wordAt(base));
+            DUET_CHECK(cpu.reg(2u) == wordAt(base + 4u));
+            DUET_CHECK(cpu.reg(5u) == wordAt(base + 8u));
+            DUET_CHECK(cpu.reg(1u) == base + 12u);
+            DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+            DUET_CHECK(cpu.isThumb());
+            DUET_CHECK(cpu.cpsr() == cpsr);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kRead, base, wordAt(base));
+            expectAccess(bus, 1u, kRead, base + 4u, wordAt(base + 4u));
+            expectAccess(bus, 2u, kRead, base + 8u, wordAt(base + 8u));
+            expectBusClean(bus);
+            for (std::uint32_t i = 0u; i < 3u; ++i) {
+                std::uint32_t word = 0u;
+                DUET_CHECK(bus.memory().read32(model, base + 4u * i, word));
+                DUET_CHECK(word == wordAt(base + 4u * i));
+            }
+        }
+
+        // LDMIA R1!, {R0, R1, R2}: the loaded value for R1 wins over the
+        // write-back.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            bus.memory().write32(model, base, 0x01010101u);
+            bus.memory().write32(model, base + 4u, 0x02020202u);
+            bus.memory().write32(model, base + 8u, 0x03030303u);
+            bus.memory().write16(model, kThumbPc, thumbMultiple(true, 1u, 0x07u));
+            cpu.setReg(1u, base);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0x01010101u);
+            DUET_CHECK(cpu.reg(1u) == 0x02020202u);
+            DUET_CHECK(cpu.reg(2u) == 0x03030303u);
+            DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kRead, base, 0x01010101u);
+            expectAccess(bus, 1u, kRead, base + 4u, 0x02020202u);
+            expectAccess(bus, 2u, kRead, base + 8u, 0x03030303u);
+            expectBusClean(bus);
+        }
+
+        // STMIA R1!, {R0, R2, R5}: stores in ascending register order, R1
+        // becomes base + 12, neighbours keep their sentinel, flags kept.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            setFlags(cpu, false, false, true, true);
+            const std::uint32_t cpsr = cpu.cpsr();
+            for (std::uint32_t a = base - 4u; a <= base + 12u; a += 4u) {
+                bus.memory().write32(model, a, 0x5A5A5A5Au);
+            }
+            bus.memory().write16(model, kThumbPc, thumbMultiple(false, 1u, 0x25u));
+            cpu.setReg(0u, 0x11110000u);
+            cpu.setReg(1u, base);
+            cpu.setReg(2u, 0x22220000u);
+            cpu.setReg(5u, 0x55550000u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0x11110000u);
+            DUET_CHECK(cpu.reg(1u) == base + 12u);
+            DUET_CHECK(cpu.reg(2u) == 0x22220000u);
+            DUET_CHECK(cpu.reg(5u) == 0x55550000u);
+            DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+            DUET_CHECK(cpu.isThumb());
+            DUET_CHECK(cpu.cpsr() == cpsr);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kWrite, base, 0x11110000u);
+            expectAccess(bus, 1u, kWrite, base + 4u, 0x22220000u);
+            expectAccess(bus, 2u, kWrite, base + 8u, 0x55550000u);
+            expectBusClean(bus);
+            for (std::uint32_t a = base - 4u; a <= base + 12u; a += 4u) {
+                std::uint32_t expected = 0x5A5A5A5Au;
+                if (a == base) {
+                    expected = 0x11110000u;
+                } else if (a == base + 4u) {
+                    expected = 0x22220000u;
+                } else if (a == base + 8u) {
+                    expected = 0x55550000u;
+                }
+                std::uint32_t word = 0u;
+                DUET_CHECK(bus.memory().read32(model, a, word));
+                DUET_CHECK(word == expected);
+            }
+        }
+
+        // STMIA R1!, {R1, R3, R5}: the base is the lowest-numbered register
+        // in the list, so the original base is stored first.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            bus.memory().write16(model, kThumbPc, thumbMultiple(false, 1u, 0x2Au));
+            cpu.setReg(1u, base);
+            cpu.setReg(3u, 0x33333333u);
+            cpu.setReg(5u, 0x55555555u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(1u) == base + 12u);
+            DUET_CHECK(cpu.pc() == kThumbPc + 2u);
+            DUET_CHECK(bus.dataAccessCount() == 3u);
+            expectAccess(bus, 0u, kWrite, base, base);
+            expectAccess(bus, 1u, kWrite, base + 4u, 0x33333333u);
+            expectAccess(bus, 2u, kWrite, base + 8u, 0x55555555u);
+            expectBusClean(bus);
+        }
+
+        // STMIA R1!, {R0, R1, R3}: the base is in the list with a
+        // lower-numbered register, which is UNPREDICTABLE and refused.
+        for (const std::uint32_t list : {0x0003u, 0x000Bu, 0x0023u, 0x0043u}) {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            bus.memory().write16(model, kThumbPc, thumbMultiple(false, 1u, list));
+            cpu.setReg(0u, 0xAAAA0000u);
+            cpu.setReg(1u, base);
+            cpu.setReg(3u, 0xBBBB0003u);
+            cpu.setReg(5u, 0xCCCC0005u);
+            cpu.setReg(6u, 0xDDDD0006u);
+            const CpuSnapshot before = snapshot(cpu);
+
+            const StepResult result = cpu.step(bus);
+            DUET_CHECK(result == StepResult::Unimplemented);
+            expectRejected(bus, result);
+            expectUnchanged(cpu, before);
+        }
+
+        // Unaligned base: transfer addresses use the aligned base, while RB
+        // advances by 4N from the raw value.
+        {
+            const std::uint32_t rawBase = kData + 0x102u;
+            const std::uint32_t aligned = kData + 0x100u;
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            bus.memory().write32(model, aligned, 0xAAAA1111u);
+            bus.memory().write32(model, aligned + 4u, 0xBBBB2222u);
+            bus.memory().write16(model, kThumbPc, thumbMultiple(true, 1u, 0x05u));
+            cpu.setReg(1u, rawBase);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0xAAAA1111u);
+            DUET_CHECK(cpu.reg(2u) == 0xBBBB2222u);
+            DUET_CHECK(cpu.reg(1u) == rawBase + 8u);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kRead, aligned, 0xAAAA1111u);
+            expectAccess(bus, 1u, kRead, aligned + 4u, 0xBBBB2222u);
+            expectBusClean(bus);
+        }
+        {
+            const std::uint32_t rawBase = kData + 0x102u;
+            const std::uint32_t aligned = kData + 0x100u;
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            bus.memory().write16(model, kThumbPc, thumbMultiple(false, 1u, 0x05u));
+            cpu.setReg(0u, 0xAAAA1111u);
+            cpu.setReg(1u, rawBase);
+            cpu.setReg(2u, 0xBBBB2222u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(1u) == rawBase + 8u);
+            DUET_CHECK(cpu.reg(1u) == kData + 0x10Au);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kWrite, aligned, 0xAAAA1111u);
+            expectAccess(bus, 1u, kWrite, aligned + 4u, 0xBBBB2222u);
+            expectBusClean(bus);
+        }
+
+        // Empty register list: 0xC000 and 0xC800 are refused.
+        for (const std::uint16_t instruction : {0xC000u, 0xC800u}) {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setThumbState(cpu, kThumbPc);
+            bus.memory().write16(model, kThumbPc, instruction);
+            cpu.setReg(0u, base);
+            const CpuSnapshot before = snapshot(cpu);
+
+            const StepResult result = cpu.step(bus);
+            DUET_CHECK(result == StepResult::Unimplemented);
+            expectRejected(bus, result);
+            expectUnchanged(cpu, before);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-word transfers across an unmapped boundary, and the SWI vector.
+// ---------------------------------------------------------------------------
+
+void testBlockTransferMultiWordFaults() {
+    // On ARM946E-S with WRAMCNT = 3 the shared-WRAM window is unmapped, so
+    // 0x02FFFFF8 and 0x02FFFFFC are the last two mapped words before the
+    // hole at 0x03000000.
+    const std::uint32_t first = 0x02FFFFF8u;
+    const std::uint32_t second = 0x02FFFFFCu;
+    const std::uint32_t hole = 0x03000000u;
+    const CpuModel model = kArm9;
+
+    // LDMIA R1, {R2, R3, R4} (and R1! form): the first two reads succeed,
+    // the third fails. No register, PC, CPSR, or write-back changes.
+    for (const bool writeBackBit : {false, true}) {
+        RecordingBus bus(model);
+        Cpu cpu(model);
+        setArmState(cpu, kArmPc);
+        bus.memory().setWramControl(3u);
+        bus.memory().write32(model, first, 0xAAAAAAA2u);
+        bus.memory().write32(model, second, 0xBBBBBBB3u);
+        bus.memory().write32(
+            model, kArmPc,
+            armBlock(0xEu, false, true, false, writeBackBit, true, 1u, 0x001Cu));
+        cpu.setReg(1u, first);
+        cpu.setReg(2u, 0xDEAD0002u);
+        cpu.setReg(3u, 0xDEAD0003u);
+        cpu.setReg(4u, 0xDEAD0004u);
+        const CpuSnapshot before = snapshot(cpu);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::DataFault);
+        expectUnchanged(cpu, before);
+        DUET_CHECK(bus.fetchCount() == 1u);
+        DUET_CHECK(bus.dataAccessCount() == 3u);
+        expectAccess(bus, 0u, kRead, first, 0xAAAAAAA2u);
+        expectAccess(bus, 1u, kRead, second, 0xBBBBBBB3u);
+        expectAccess(bus, 2u, kRead, hole, 0u, false);
+        expectBusClean(bus);
+    }
+
+    // STMIA R1!, {R0, R3, R5, R6}: the first two words are written, the
+    // third write fails, and the fourth is never attempted. Earlier writes
+    // remain in memory; R1, PC, and CPSR are unchanged.
+    {
+        RecordingBus bus(model);
+        Cpu cpu(model);
+        setArmState(cpu, kArmPc);
+        bus.memory().setWramControl(3u);
+        bus.memory().write32(
+            model, kArmPc, armBlock(0xEu, false, true, false, true, false, 1u, 0x0069u));
+        cpu.setReg(0u, 0x0000AAA0u);
+        cpu.setReg(1u, first);
+        cpu.setReg(3u, 0x0000BBB3u);
+        cpu.setReg(5u, 0x0000CCC5u);
+        cpu.setReg(6u, 0x0000DDD6u);
+        const CpuSnapshot before = snapshot(cpu);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::DataFault);
+        expectUnchanged(cpu, before);
+        DUET_CHECK(bus.dataAccessCount() == 3u);  // The fourth write is not attempted.
+        expectAccess(bus, 0u, kWrite, first, 0x0000AAA0u);
+        expectAccess(bus, 1u, kWrite, second, 0x0000BBB3u);
+        expectAccess(bus, 2u, kWrite, hole, 0x0000CCC5u, false);
+        expectBusClean(bus);
+        std::uint32_t word = 0u;
+        DUET_CHECK(bus.memory().read32(model, first, word));
+        DUET_CHECK(word == 0x0000AAA0u);
+        DUET_CHECK(bus.memory().read32(model, second, word));
+        DUET_CHECK(word == 0x0000BBB3u);
+    }
+
+    // Thumb LDMIA R1!, {R2, R3, R4}: fully atomic on fault.
+    {
+        RecordingBus bus(model);
+        Cpu cpu(model);
+        setThumbState(cpu, kThumbPc);
+        bus.memory().setWramControl(3u);
+        bus.memory().write32(model, first, 0xAAAAAAA2u);
+        bus.memory().write32(model, second, 0xBBBBBBB3u);
+        bus.memory().write16(model, kThumbPc, thumbMultiple(true, 1u, 0x1Cu));
+        cpu.setReg(1u, first);
+        cpu.setReg(2u, 0xDEAD0002u);
+        cpu.setReg(3u, 0xDEAD0003u);
+        cpu.setReg(4u, 0xDEAD0004u);
+        const CpuSnapshot before = snapshot(cpu);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::DataFault);
+        expectUnchanged(cpu, before);
+        DUET_CHECK(bus.dataAccessCount() == 3u);
+        expectAccess(bus, 0u, kRead, first, 0xAAAAAAA2u);
+        expectAccess(bus, 1u, kRead, second, 0xBBBBBBB3u);
+        expectAccess(bus, 2u, kRead, hole, 0u, false);
+        expectBusClean(bus);
+    }
+
+    // Thumb POP {R0, R1, R2}: fully atomic on fault, SP and PC untouched.
+    {
+        RecordingBus bus(model);
+        Cpu cpu(model);
+        setThumbState(cpu, kThumbPc);
+        bus.memory().setWramControl(3u);
+        bus.memory().write32(model, first, 0x11110000u);
+        bus.memory().write32(model, second, 0x22220001u);
+        bus.memory().write16(model, kThumbPc, thumbPushPop(true, false, 0x07u));
+        cpu.setReg(13u, first);
+        cpu.setReg(0u, 0xDEAD0000u);
+        cpu.setReg(1u, 0xDEAD0001u);
+        cpu.setReg(2u, 0xDEAD0002u);
+        const CpuSnapshot before = snapshot(cpu);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::DataFault);
+        expectUnchanged(cpu, before);
+        DUET_CHECK(bus.dataAccessCount() == 3u);
+        expectAccess(bus, 0u, kRead, first, 0x11110000u);
+        expectAccess(bus, 1u, kRead, second, 0x22220001u);
+        expectAccess(bus, 2u, kRead, hole, 0u, false);
+        expectBusClean(bus);
+    }
+
+    // Thumb STMIA R1!, {R0, R3, R5, R6}: partial writes, later words not
+    // attempted, R1/PC/CPSR unchanged.
+    {
+        RecordingBus bus(model);
+        Cpu cpu(model);
+        setThumbState(cpu, kThumbPc);
+        bus.memory().setWramControl(3u);
+        bus.memory().write16(model, kThumbPc, thumbMultiple(false, 1u, 0x69u));
+        cpu.setReg(0u, 0x0000AAA0u);
+        cpu.setReg(1u, first);
+        cpu.setReg(3u, 0x0000BBB3u);
+        cpu.setReg(5u, 0x0000CCC5u);
+        cpu.setReg(6u, 0x0000DDD6u);
+        const CpuSnapshot before = snapshot(cpu);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::DataFault);
+        expectUnchanged(cpu, before);
+        DUET_CHECK(bus.dataAccessCount() == 3u);
+        expectAccess(bus, 0u, kWrite, first, 0x0000AAA0u);
+        expectAccess(bus, 1u, kWrite, second, 0x0000BBB3u);
+        expectAccess(bus, 2u, kWrite, hole, 0x0000CCC5u, false);
+        expectBusClean(bus);
+        std::uint32_t word = 0u;
+        DUET_CHECK(bus.memory().read32(model, first, word));
+        DUET_CHECK(word == 0x0000AAA0u);
+        DUET_CHECK(bus.memory().read32(model, second, word));
+        DUET_CHECK(word == 0x0000BBB3u);
+    }
+
+    // Thumb PUSH {R0, R3, R5, R6} with SP just past the boundary: the two
+    // words below 0x03000000 are written, the next write fails, and the
+    // fourth word is not attempted. SP and PC are unchanged.
+    {
+        RecordingBus bus(model);
+        Cpu cpu(model);
+        setThumbState(cpu, kThumbPc);
+        bus.memory().setWramControl(3u);
+        bus.memory().write16(model, kThumbPc, thumbPushPop(false, false, 0x69u));
+        cpu.setReg(13u, 0x03000008u);
+        cpu.setReg(0u, 0x0000AAA0u);
+        cpu.setReg(3u, 0x0000BBB3u);
+        cpu.setReg(5u, 0x0000CCC5u);
+        cpu.setReg(6u, 0x0000DDD6u);
+        const CpuSnapshot before = snapshot(cpu);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::DataFault);
+        expectUnchanged(cpu, before);
+        DUET_CHECK(bus.dataAccessCount() == 3u);
+        expectAccess(bus, 0u, kWrite, first, 0x0000AAA0u);
+        expectAccess(bus, 1u, kWrite, second, 0x0000BBB3u);
+        expectAccess(bus, 2u, kWrite, hole, 0x0000CCC5u, false);
+        expectBusClean(bus);
+        std::uint32_t word = 0u;
+        DUET_CHECK(bus.memory().read32(model, first, word));
+        DUET_CHECK(word == 0x0000AAA0u);
+        DUET_CHECK(bus.memory().read32(model, second, word));
+        DUET_CHECK(word == 0x0000BBB3u);
+    }
+
+    // LDM(2) from IRQ mode across the same boundary: atomic as well.
+    {
+        RecordingBus bus(model);
+        Cpu cpu(model);
+        setArmState(cpu, kArmPc);
+        setMode(cpu, ProcessorMode::Irq);
+        bus.memory().setWramControl(3u);
+        bus.memory().write32(model, first, 0xAAAAAAA2u);
+        // LDMIA R3, {R0, R2, R5}^: reads first, second, then the hole.
+        bus.memory().write32(
+            model, kArmPc, armBlock(0xEu, false, true, true, false, true, 3u, 0x0025u));
+        cpu.setReg(3u, first);
+        cpu.setReg(0u, 0xDEAD0000u);
+        cpu.setReg(2u, 0xDEAD0002u);
+        cpu.setReg(5u, 0xDEAD0005u);
+        const CpuSnapshot before = snapshot(cpu);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::DataFault);
+        expectUnchanged(cpu, before);
+        DUET_CHECK(bus.dataAccessCount() == 3u);
+        expectAccess(bus, 0u, kRead, first, 0xAAAAAAA2u);
+        expectAccess(bus, 1u, kRead, second, 0u);  // Zeroed RAM, read succeeds.
+        expectAccess(bus, 2u, kRead, hole, 0u, false);
+        expectBusClean(bus);
+    }
+
+    // SWI vectors are outside the modelled memory on both CPUs, so the SWI
+    // step succeeds and the vector fetch faults on the following step.
+    for (const CpuModel vectorModel : {kArm7, kArm9}) {
+        const std::uint32_t vector =
+            vectorModel == CpuModel::Arm946eS ? 0xFFFF0008u : 0x00000008u;
+
+        // ARM SWI from User mode.
+        {
+            RecordingBus bus(vectorModel);
+            Cpu cpu(vectorModel);
+            cpu.setCpsr(allFlags | kCpsrF | 0x10u);  // User, ARM, F set, I clear
+            cpu.setPc(kArmPc);
+            cpu.setReg(14u, 0x11111111u);
+            bus.memory().write32(vectorModel, kArmPc, armSwi(0xEu, 0x00ABCDu));
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.pc() == vector);
+            DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+            DUET_CHECK(!cpu.isThumb());
+            DUET_CHECK(cpu.cpsr() == (allFlags | kCpsrI | kCpsrF | 0x13u));
+            DUET_CHECK(cpu.reg(14u) == kArmPc + 4u);
+            DUET_CHECK(bus.dataAccessCount() == 0u);
+            DUET_CHECK(bus.fetchCount() == 1u);
+            expectBusClean(bus);
+
+            const CpuSnapshot afterSwi = snapshot(cpu);
+            DUET_CHECK(cpu.step(bus) == StepResult::DataFault);
+            expectUnchanged(cpu, afterSwi);
+            DUET_CHECK(bus.dataAccessCount() == 0u);
+            DUET_CHECK(bus.fetchCount() == 2u);
+            expectBusClean(bus);
+        }
+
+        // Thumb SWI from User mode: LR = pc + 2 (even), SPSR captures the
+        // Thumb state bit, and the high vector still faults on fetch.
+        {
+            RecordingBus bus(vectorModel);
+            Cpu cpu(vectorModel);
+            cpu.setCpsr(kCpsrZ | kCpsrT | kCpsrF | 0x10u);
+            cpu.setPc(kThumbPc);
+            cpu.setReg(14u, 0x22222222u);
+            bus.memory().write16(vectorModel, kThumbPc, thumbSwi(0x5Au));
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.pc() == vector);
+            DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+            DUET_CHECK(!cpu.isThumb());
+            DUET_CHECK(cpu.cpsr() == (kCpsrZ | kCpsrI | kCpsrF | 0x13u));
+            DUET_CHECK(cpu.reg(14u) == kThumbPc + 2u);
+            DUET_CHECK(cpu.spsr() == (kCpsrZ | kCpsrT | kCpsrF | 0x10u));
+            DUET_CHECK(bus.dataAccessCount() == 0u);
+            expectBusClean(bus);
+
+            const CpuSnapshot afterSwi = snapshot(cpu);
+            DUET_CHECK(cpu.step(bus) == StepResult::DataFault);
+            expectUnchanged(cpu, afterSwi);
+            DUET_CHECK(bus.dataAccessCount() == 0u);
+            expectBusClean(bus);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3175,6 +4922,11 @@ int main() {
     testArmLoadPc();
     testArmRejectedForms();
     testArmFaultsAtomic();
+    testArmBlockTransferMatrix();
+    testArmBlockTransferFormsAndRejections();
+    testArmBlockTransferPc();
+    testArmBlockTransferExceptionReturn();
+    testArmBlockTransferUserBank();
     testThumbEncoderGoldens();
     testThumbPcRelativeLoad();
     testThumbRegisterOffsetWordByte();
@@ -3185,6 +4937,9 @@ int main() {
     testThumbUnalignedRejected();
     testThumbFaultsAtomic();
     testThumbNeighboringFormatsUnimplemented();
+    testThumbPushPop();
+    testThumbMultipleTransfer();
+    testBlockTransferMultiWordFaults();
     testStoredInstructionExecutesFromRam();
 
     std::printf("duet_cpu_memory_tests: %d checks, %d failures\n",

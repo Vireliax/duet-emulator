@@ -79,6 +79,11 @@ std::uint32_t Cpu::cpsrMask() const noexcept {
     return model_ == CpuModel::Arm946eS ? kArm9CpsrMask : kArm7CpsrMask;
 }
 
+bool Cpu::isValidModeField(std::uint32_t bits) noexcept {
+    ProcessorMode ignored = ProcessorMode::User;
+    return decodeMode(bits, ignored);
+}
+
 std::uint32_t& Cpu::bankedReg(std::uint8_t index) noexcept {
     if (index < 8u) {
         return r0_r7_[index];
@@ -107,6 +112,41 @@ const std::uint32_t& Cpu::bankedReg(std::uint8_t index) const noexcept {
 
     const int slot = modeSlot(mode_);
     return index == 13u ? r13R14_[slot][0] : r13R14_[slot][1];
+}
+
+std::uint32_t Cpu::readUserReg(std::uint8_t index) const noexcept {
+    if (index < 8u) {
+        return r0_r7_[index];
+    }
+    if (index < 13u) {
+        // User registers share the non-FIQ bank for R8-R12.
+        return r8_r12_[index - 8u];
+    }
+    if (index == 13u) {
+        return r13R14_[0][0];
+    }
+    if (index == 14u) {
+        return r13R14_[0][1];
+    }
+    return readReg(15u);
+}
+
+void Cpu::writeUserReg(std::uint8_t index, std::uint32_t value) noexcept {
+    if (index < 8u) {
+        r0_r7_[index] = value;
+        return;
+    }
+    if (index < 13u) {
+        r8_r12_[index - 8u] = value;
+        return;
+    }
+    if (index == 13u) {
+        r13R14_[0][0] = value;
+        return;
+    }
+    if (index == 14u) {
+        r13R14_[0][1] = value;
+    }
 }
 
 std::uint32_t Cpu::readReg(std::uint8_t index) const noexcept {
@@ -183,6 +223,18 @@ void Cpu::restoreCpsrFromSpsr() noexcept {
     }
 }
 
+void Cpu::enterSwiException(std::uint32_t returnAddress) noexcept {
+    constexpr std::uint32_t kArm7SwiVector = 0x00000008u;
+    constexpr std::uint32_t kArm9HighSwiVector = 0xFFFF0008u;
+
+    const int slot = modeSlot(ProcessorMode::Supervisor);
+    r13R14_[static_cast<std::size_t>(slot)][1] = returnAddress;
+    spsr_[static_cast<std::size_t>(slot)] = cpsr_;
+    setCpsr((cpsr_ & ~(kCpsrModeMask | kCpsrT)) |
+            static_cast<std::uint32_t>(ProcessorMode::Supervisor) | kCpsrI);
+    pc_ = model_ == CpuModel::Arm946eS ? kArm9HighSwiVector : kArm7SwiVector;
+}
+
 void Cpu::setLogicFlags(std::uint32_t result, bool carry) noexcept {
     std::uint32_t value = cpsr_ & ~(kCpsrN | kCpsrZ | kCpsrC);
     if ((result & 0x80000000u) != 0u) {
@@ -210,6 +262,19 @@ void Cpu::setArithmeticFlags(std::uint32_t result, bool carry, bool overflow) no
     }
     if (overflow) {
         value |= kCpsrV;
+    }
+    cpsr_ = value;
+}
+
+void Cpu::setNzFlags(bool negative, bool zero) noexcept {
+    // MUL/MLA and their Thumb counterparts only update N and Z; C and V are
+    // left unchanged on both CPU models (see docs/architecture.md).
+    std::uint32_t value = cpsr_ & ~(kCpsrN | kCpsrZ);
+    if (negative) {
+        value |= kCpsrN;
+    }
+    if (zero) {
+        value |= kCpsrZ;
     }
     cpsr_ = value;
 }

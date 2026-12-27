@@ -90,8 +90,16 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
         const std::uint8_t rs = static_cast<std::uint8_t>((instr >> 3) & 7u);
         const std::uint8_t rd = static_cast<std::uint8_t>(instr & 7u);
 
-        if (op == 13u) {  // MUL is deferred.
-            return StepResult::Unimplemented;
+        if (op == 13u) {  // MUL: Rd = Rd * Rs, N and Z updated.
+            if (rd == rs) {
+                // Rd and Rs naming the same register is UNPREDICTABLE.
+                return StepResult::Unimplemented;
+            }
+            const std::uint32_t result = readReg(rd) * readReg(rs);
+            bankedReg(rd) = result;
+            setNzFlags((result & 0x80000000u) != 0u, result == 0u);
+            pc_ += 2u;
+            return StepResult::Ok;
         }
 
         const std::uint32_t rdValue = readReg(rd);
@@ -492,11 +500,27 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
         return StepResult::Ok;
     }
 
-    // Format 16: conditional branch.
+    // Format 14: PUSH and POP. Bit 11 selects load (POP) vs store (PUSH),
+    // bit 8 adds LR to a push or PC to a pop, and bits 7:0 name R0-R7.
+    // The 0xB600-0xB7FF and 0xBE00-0xBFFF encodings are not part of it.
+    if ((instr & 0xF600u) == 0xB400u) {
+        return executeThumbPushPop(bus, instr);
+    }
+
+    // Format 15: LDMIA and STMIA on low registers.
+    if ((instr & 0xF000u) == 0xC000u) {
+        return executeThumbMultiple(bus, instr);
+    }
+
+    // Format 16 and 17: conditional branch and SWI.
     if ((instr & 0xF000u) == 0xD000u) {
         const std::uint32_t condition = (instr >> 8) & 0x0Fu;
-        if (condition >= 0xEu) {
-            // 1110 is the permanently undefined instruction; 1111 is SWI.
+        if (condition == 0xFu) {  // Format 17: SWI imm8.
+            enterSwiException(pc_ + 2u);
+            return StepResult::Ok;
+        }
+        if (condition == 0xEu) {
+            // 1110 is the permanently undefined instruction.
             return StepResult::Unimplemented;
         }
 
@@ -550,9 +574,179 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
         return StepResult::Ok;
     }
 
-    // Push/pop, LDM/STM, SWI, MUL, and other formats are deliberately left
-    // for later milestones.
+    // Every remaining encoding (including the undefined 0xB600/0xBE00
+    // patterns) is unimplemented.
     return StepResult::Unimplemented;
+}
+
+StepResult Cpu::executeThumbPushPop(Bus& bus, std::uint32_t instruction) {
+    const bool isPop = ((instruction >> 11) & 1u) != 0u;
+    const bool extraRegister = ((instruction >> 8) & 1u) != 0u;
+    const std::uint32_t registerList = instruction & 0xFFu;
+
+    if (registerList == 0u && !extraRegister) {
+        return StepResult::Unimplemented;  // Empty register list.
+    }
+
+    std::uint32_t count = extraRegister ? 1u : 0u;
+    for (std::uint32_t bits = registerList; bits != 0u; bits >>= 1) {
+        count += bits & 1u;
+    }
+
+    const std::uint32_t sp = readReg(13u);
+    const std::uint32_t bytes = count * 4u;
+
+    if (!isPop) {
+        // PUSH: full descending stack. R0-R7 are stored in ascending order,
+        // then LR in the current bank when bit 8 is set.
+        std::uint32_t address = (sp & ~3u) - bytes;
+        for (std::uint8_t index = 0u; index < 8u; ++index) {
+            if ((registerList & (1u << index)) != 0u) {
+                if (!bus.write32(model_, address, readReg(index))) {
+                    // Earlier words remain stored; SP and PC are unchanged.
+                    return StepResult::DataFault;
+                }
+                address += 4u;
+            }
+        }
+        if (extraRegister) {
+            if (!bus.write32(model_, address, readReg(14u))) {
+                return StepResult::DataFault;
+            }
+        }
+        bankedReg(13u) = sp - bytes;
+        pc_ += 2u;
+        return StepResult::Ok;
+    }
+
+    // POP: stage all loads so a read fault leaves every register, SP, PC,
+    // and CPSR unchanged.
+    const std::uint32_t start = sp & ~3u;
+    std::uint32_t address = start;
+    std::array<std::uint32_t, 8> loaded{};
+    std::uint32_t loadedPc = 0u;
+
+    for (std::uint8_t index = 0u; index < 8u; ++index) {
+        if ((registerList & (1u << index)) != 0u) {
+            if (!bus.read32(model_, address, loaded[index])) {
+                return StepResult::DataFault;
+            }
+            address += 4u;
+        }
+    }
+    if (extraRegister) {
+        if (!bus.read32(model_, address, loadedPc)) {
+            return StepResult::DataFault;
+        }
+    }
+
+    if (extraRegister && model_ == CpuModel::Arm946eS && (loadedPc & 3u) == 2u) {
+        // ARMv5T: bits[1:0] == 0b10 is not a valid interworking target.
+        return StepResult::Unimplemented;
+    }
+
+    for (std::uint8_t index = 0u; index < 8u; ++index) {
+        if ((registerList & (1u << index)) != 0u) {
+            bankedReg(index) = loaded[index];
+        }
+    }
+    bankedReg(13u) = sp + bytes;
+
+    if (extraRegister) {
+        if (model_ == CpuModel::Arm946eS && (loadedPc & 1u) != 0u) {
+            // ARM946E-S: bit 0 selects the instruction set.
+            cpsr_ |= kCpsrT;
+            pc_ = loadedPc & ~1u;
+        } else if (model_ == CpuModel::Arm946eS) {
+            cpsr_ &= ~kCpsrT;
+            pc_ = loadedPc & ~3u;
+        } else {
+            // ARM7TDMI stays in Thumb state and ignores bit 0's state
+            // selection; the halfword target is formed by clearing bit 0.
+            pc_ = loadedPc & ~1u;
+        }
+        return StepResult::Ok;
+    }
+
+    pc_ += 2u;
+    return StepResult::Ok;
+}
+
+StepResult Cpu::executeThumbMultiple(Bus& bus, std::uint32_t instruction) {
+    const bool isLoad = ((instruction >> 11) & 1u) != 0u;
+    const std::uint8_t rb = static_cast<std::uint8_t>((instruction >> 8) & 7u);
+    const std::uint32_t registerList = instruction & 0xFFu;
+
+    if (registerList == 0u) {
+        return StepResult::Unimplemented;  // Empty register list.
+    }
+
+    const bool baseInList = (registerList & (1u << rb)) != 0u;
+    if (!isLoad && baseInList) {
+        // STMIA with the base in the list is only predictable when the base
+        // is the lowest-numbered register in the list; it then stores the
+        // original base value before write-back.
+        const std::uint32_t lowerRegisters = (1u << rb) - 1u;
+        if ((registerList & lowerRegisters) != 0u) {
+            return StepResult::Unimplemented;
+        }
+    }
+
+    std::uint32_t count = 0u;
+    for (std::uint32_t bits = registerList; bits != 0u; bits >>= 1) {
+        count += bits & 1u;
+    }
+
+    const std::uint32_t base = readReg(rb);
+    const std::uint32_t start = base & ~3u;
+    const std::uint32_t bytes = count * 4u;
+
+    if (isLoad) {
+        std::array<std::uint32_t, 8> loaded{};
+        std::uint32_t address = start;
+        for (std::uint8_t index = 0u; index < 8u; ++index) {
+            if ((registerList & (1u << index)) != 0u) {
+                if (!bus.read32(model_, address, loaded[index])) {
+                    return StepResult::DataFault;
+                }
+                address += 4u;
+            }
+        }
+
+        for (std::uint8_t index = 0u; index < 8u; ++index) {
+            if ((registerList & (1u << index)) != 0u) {
+                bankedReg(index) = loaded[index];
+            }
+        }
+        // A loaded base register wins over write-back; otherwise the base
+        // advances by four bytes per loaded register.
+        if (!baseInList) {
+            bankedReg(rb) = base + bytes;
+        }
+        pc_ += 2u;
+        return StepResult::Ok;
+    }
+
+    std::array<std::uint32_t, 8> stored{};
+    for (std::uint8_t index = 0u; index < 8u; ++index) {
+        if ((registerList & (1u << index)) != 0u) {
+            stored[index] = readReg(index);
+        }
+    }
+
+    std::uint32_t address = start;
+    for (std::uint8_t index = 0u; index < 8u; ++index) {
+        if ((registerList & (1u << index)) != 0u) {
+            if (!bus.write32(model_, address, stored[index])) {
+                // Earlier words remain stored; RB and PC are unchanged.
+                return StepResult::DataFault;
+            }
+            address += 4u;
+        }
+    }
+    bankedReg(rb) = base + bytes;
+    pc_ += 2u;
+    return StepResult::Ok;
 }
 
 }  // namespace duet::cpu
