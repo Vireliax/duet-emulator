@@ -59,7 +59,7 @@ bool flagV(const Cpu& cpu) {
 constexpr std::uint32_t armDpRaw(std::uint32_t cond, std::uint32_t opcode, bool setFlags,
                                  std::uint32_t rn, std::uint32_t rd, std::uint32_t operand2) {
     return (cond << 28) | (opcode << 21) | (setFlags ? (1u << 20) : 0u) |
-           ((rn & 0xFu) << 16) | ((rd & 0xFu) << 12) | (operand2 & 0xFFFu);
+           ((rn & 0xFu) << 16) | ((rd & 0xFu) << 12) | operand2;
 }
 
 constexpr std::uint32_t armDpImm(std::uint32_t opcode, bool setFlags, std::uint32_t rd,
@@ -1559,7 +1559,7 @@ void testThumbBxBlx() {
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.pc() == 0x5000u);
         DUET_CHECK(cpu.isThumb());
-        DUET_CHECK(cpu.reg(14u) == (kThumbPc + 2u) | 1u);
+        DUET_CHECK(cpu.reg(14u) == ((kThumbPc + 2u) | 1u));
 
         bus.write16(0x5000u, thumbImmOp(0u, 4u, 11u));
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
@@ -1578,7 +1578,7 @@ void testThumbBxBlx() {
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.pc() == 0x6000u);
         DUET_CHECK(!cpu.isThumb());
-        DUET_CHECK(cpu.reg(14u) == (kThumbPc + 2u) | 1u);
+        DUET_CHECK(cpu.reg(14u) == ((kThumbPc + 2u) | 1u));
 
         bus.write32(0x6000u, armBx(0xEu, 14u));
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
@@ -1802,7 +1802,7 @@ void testThumbBranchesAndLongCalls() {
             bus.write16(0x1002u, thumbLongSecondBl(0x20u));
             DUET_CHECK(cpu.step(bus) == StepResult::Ok);
             DUET_CHECK(cpu.pc() == (0x1004u + (0x10u << 12) + (0x20u << 1)));
-            DUET_CHECK(cpu.reg(14u) == (0x1002u + 2u) | 1u);
+            DUET_CHECK(cpu.reg(14u) == ((0x1002u + 2u) | 1u));
             DUET_CHECK(cpu.isThumb());
         }
     }
@@ -1822,7 +1822,7 @@ void testThumbBranchesAndLongCalls() {
         bus.write16(0x500002u, thumbLongSecondBl(0x3FFu));
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.pc() == 0x100802u);
-        DUET_CHECK(cpu.reg(14u) == (0x500002u + 2u) | 1u);
+        DUET_CHECK(cpu.reg(14u) == ((0x500002u + 2u) | 1u));
         DUET_CHECK(cpu.isThumb());
     }
 
@@ -1844,7 +1844,7 @@ void testThumbBranchesAndLongCalls() {
         bus.write16(0x1002u, thumbLongSecondBlx(0x3FEu));
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.pc() == 0x2800u);
-        DUET_CHECK(cpu.reg(14u) == (0x1002u + 2u) | 1u);
+        DUET_CHECK(cpu.reg(14u) == ((0x1002u + 2u) | 1u));
         DUET_CHECK(!cpu.isThumb());
 
         bus.write32(0x2800u, armBx(0xEu, 14u));
@@ -1854,7 +1854,8 @@ void testThumbBranchesAndLongCalls() {
     }
 
     {
-        // BLX pair aligns the computed target down to a word boundary.
+        // BLX pair with an even second-half offset. BLX requires bit 0 of
+        // the second half to be zero; the target is then word-aligned.
         Cpu cpu(CpuModel::Arm946eS);
         TestBus bus;
         setThumbState(cpu, 0x1002u);
@@ -1864,11 +1865,11 @@ void testThumbBranchesAndLongCalls() {
         DUET_CHECK(cpu.reg(14u) == 0x1006u);
         DUET_CHECK(cpu.pc() == 0x1004u);
 
-        // Second half offset 0x7FF: target = (0x1006 + 0xFFE) & ~3 = 0x2000.
-        bus.write16(0x1004u, thumbLongSecondBlx(0x7FFu));
+        // Second half offset 0x7FE: target = (0x1006 + 0xFFC) & ~3 = 0x2000.
+        bus.write16(0x1004u, thumbLongSecondBlx(0x7FEu));
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.pc() == 0x2000u);
-        DUET_CHECK(cpu.reg(14u) == (0x1004u + 2u) | 1u);
+        DUET_CHECK(cpu.reg(14u) == ((0x1004u + 2u) | 1u));
         DUET_CHECK(!cpu.isThumb());
     }
 
