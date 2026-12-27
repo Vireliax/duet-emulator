@@ -1,5 +1,8 @@
 #include "duet/cpu/cpu.h"
 
+#include <memory>
+
+#include "arm9.h"
 #include "internal.h"
 
 namespace duet::cpu {
@@ -36,11 +39,68 @@ bool decodeMode(std::uint32_t bits, ProcessorMode& mode) noexcept {
     }
 }
 
+// Bus adapter handed to the shared ARM/Thumb decoders for an ARM946E-S.
+// Every fetch and data access goes through the system control block first so
+// that TCM and caches are consulted ahead of the caller's bus. CP15
+// cache-maintenance operations bypass this adapter through Cpu::outerBus().
+class Arm9Bus final : public Bus {
+public:
+    Arm9Bus(Arm9System& system, Bus& outer) noexcept : system_(system), outer_(outer) {}
+
+    Bus& outer() noexcept { return outer_; }
+
+    bool fetch16(CpuModel cpu, std::uint32_t address, std::uint16_t& value) const override {
+        (void)cpu;
+        return system_.fetch16(outer_, address, value);
+    }
+    bool fetch32(CpuModel cpu, std::uint32_t address, std::uint32_t& value) const override {
+        (void)cpu;
+        return system_.fetch32(outer_, address, value);
+    }
+
+    bool read8(CpuModel cpu, std::uint32_t address, std::uint8_t& value) const override {
+        (void)cpu;
+        return system_.read8(outer_, address, value);
+    }
+    bool read16(CpuModel cpu, std::uint32_t address, std::uint16_t& value) const override {
+        (void)cpu;
+        return system_.read16(outer_, address, value);
+    }
+    bool read32(CpuModel cpu, std::uint32_t address, std::uint32_t& value) const override {
+        (void)cpu;
+        return system_.read32(outer_, address, value);
+    }
+
+    bool write8(CpuModel cpu, std::uint32_t address, std::uint8_t value) override {
+        (void)cpu;
+        return system_.write8(outer_, address, value);
+    }
+    bool write16(CpuModel cpu, std::uint32_t address, std::uint16_t value) override {
+        (void)cpu;
+        return system_.write16(outer_, address, value);
+    }
+    bool write32(CpuModel cpu, std::uint32_t address, std::uint32_t value) override {
+        (void)cpu;
+        return system_.write32(outer_, address, value);
+    }
+
+private:
+    Arm9System& system_;
+    Bus& outer_;
+};
+
 }  // namespace
 
-Cpu::Cpu(CpuModel model) noexcept : model_(model) {
+Cpu::Cpu(CpuModel model) : model_(model) {
+    if (model_ == CpuModel::Arm946eS) {
+        arm9_ = std::make_unique<Arm9System>();
+    }
     reset();
 }
+
+Cpu::~Cpu() = default;
+Cpu::Cpu(Cpu&& other) noexcept = default;
+Cpu& Cpu::operator=(Cpu&& other) noexcept = default;
 
 void Cpu::reset() noexcept {
     r0_r7_.fill(0u);
@@ -51,9 +111,15 @@ void Cpu::reset() noexcept {
     }
     spsr_.fill(0u);
 
+    if (arm9_ != nullptr) {
+        arm9_->reset();
+    }
+    irqLine_ = false;
+    fiqLine_ = false;
+
     mode_ = ProcessorMode::Supervisor;
     cpsr_ = kCpsrI | kCpsrF | static_cast<std::uint32_t>(ProcessorMode::Supervisor);
-    pc_ = 0u;
+    pc_ = model_ == CpuModel::Arm946eS ? 0xFFFF0000u : 0u;
 }
 
 int Cpu::modeSlot(ProcessorMode mode) const noexcept {
@@ -223,16 +289,77 @@ void Cpu::restoreCpsrFromSpsr() noexcept {
     }
 }
 
-void Cpu::enterSwiException(std::uint32_t returnAddress) noexcept {
-    constexpr std::uint32_t kArm7SwiVector = 0x00000008u;
-    constexpr std::uint32_t kArm9HighSwiVector = 0xFFFF0008u;
+std::uint32_t Cpu::vectorBase() const noexcept {
+    if (model_ == CpuModel::Arm946eS && arm9_ != nullptr && arm9_->vectorsHigh()) {
+        return 0xFFFF0000u;
+    }
+    return 0u;
+}
 
-    const int slot = modeSlot(ProcessorMode::Supervisor);
-    r13R14_[static_cast<std::size_t>(slot)][1] = returnAddress;
-    spsr_[static_cast<std::size_t>(slot)] = cpsr_;
-    setCpsr((cpsr_ & ~(kCpsrModeMask | kCpsrT)) |
-            static_cast<std::uint32_t>(ProcessorMode::Supervisor) | kCpsrI);
-    pc_ = model_ == CpuModel::Arm946eS ? kArm9HighSwiVector : kArm7SwiVector;
+void Cpu::takeException(ExceptionKind kind, std::uint32_t returnAddress) noexcept {
+    ProcessorMode targetMode = ProcessorMode::Supervisor;
+    std::uint32_t vectorOffset = 0u;
+    bool setFiqMask = false;
+    switch (kind) {
+    case ExceptionKind::UndefinedInstruction:
+        targetMode = ProcessorMode::Undefined;
+        vectorOffset = 0x04u;
+        break;
+    case ExceptionKind::SoftwareInterrupt:
+        targetMode = ProcessorMode::Supervisor;
+        vectorOffset = 0x08u;
+        break;
+    case ExceptionKind::PrefetchAbort:
+        targetMode = ProcessorMode::Abort;
+        vectorOffset = 0x0Cu;
+        break;
+    case ExceptionKind::DataAbort:
+        targetMode = ProcessorMode::Abort;
+        vectorOffset = 0x10u;
+        break;
+    case ExceptionKind::Irq:
+        targetMode = ProcessorMode::Irq;
+        vectorOffset = 0x18u;
+        break;
+    case ExceptionKind::Fiq:
+        targetMode = ProcessorMode::Fiq;
+        vectorOffset = 0x1Cu;
+        setFiqMask = true;
+        break;
+    }
+
+    const int slot = modeSlot(targetMode);
+    const std::size_t bank = static_cast<std::size_t>(slot);
+    // Entering the banked mode makes its R13/R14 the active ones and swaps in
+    // the FIQ R8-R12 bank when that is the target.
+    r13R14_[bank][1] = returnAddress;
+    spsr_[bank] = cpsr_;
+
+    std::uint32_t next = (cpsr_ & ~(kCpsrModeMask | kCpsrT)) |
+                         static_cast<std::uint32_t>(targetMode) | kCpsrI;
+    if (setFiqMask) {
+        next |= kCpsrF;
+    }
+    mode_ = targetMode;
+    cpsr_ = next;
+    pc_ = vectorBase() + vectorOffset;
+}
+
+Bus& Cpu::outerBus(Bus& bus) noexcept {
+    if (arm9_ != nullptr) {
+        return static_cast<Arm9Bus&>(bus).outer();
+    }
+    return bus;
+}
+
+StepResult Cpu::raiseDataAbort() noexcept {
+    takeException(ExceptionKind::DataAbort, pc_ + 8u);
+    return StepResult::Ok;
+}
+
+StepResult Cpu::raiseUndefinedInstruction() noexcept {
+    takeException(ExceptionKind::UndefinedInstruction, pc_ + (isThumb() ? 2u : 4u));
+    return StepResult::Ok;
 }
 
 void Cpu::setLogicFlags(std::uint32_t result, bool carry) noexcept {
@@ -280,17 +407,50 @@ void Cpu::setNzFlags(bool negative, bool zero) noexcept {
 }
 
 StepResult Cpu::step(Bus& bus) {
+    // Interrupt lines are level-triggered and sampled at the instruction
+    // boundary before the next fetch. FIQ has priority over IRQ; a masked
+    // line stays pending until software clears the mask.
+    if (fiqLine_ && (cpsr_ & kCpsrF) == 0u) {
+        takeException(ExceptionKind::Fiq, pc_ + 4u);
+        return StepResult::Ok;
+    }
+    if (irqLine_ && (cpsr_ & kCpsrI) == 0u) {
+        takeException(ExceptionKind::Irq, pc_ + 4u);
+        return StepResult::Ok;
+    }
+
+    if (arm9_ != nullptr) {
+        Arm9Bus systemBus(*arm9_, bus);
+        if (isThumb()) {
+            std::uint16_t instruction = 0u;
+            if (!systemBus.fetch16(model_, pc_, instruction)) {
+                takeException(ExceptionKind::PrefetchAbort, pc_ + 4u);
+                return StepResult::Ok;
+            }
+            return executeThumb(systemBus, instruction);
+        }
+
+        std::uint32_t instruction = 0u;
+        if (!systemBus.fetch32(model_, pc_, instruction)) {
+            takeException(ExceptionKind::PrefetchAbort, pc_ + 4u);
+            return StepResult::Ok;
+        }
+        return executeArm(systemBus, instruction);
+    }
+
     if (isThumb()) {
         std::uint16_t instruction = 0u;
         if (!bus.fetch16(model_, pc_, instruction)) {
-            return StepResult::DataFault;
+            takeException(ExceptionKind::PrefetchAbort, pc_ + 4u);
+            return StepResult::Ok;
         }
         return executeThumb(bus, instruction);
     }
 
     std::uint32_t instruction = 0u;
     if (!bus.fetch32(model_, pc_, instruction)) {
-        return StepResult::DataFault;
+        takeException(ExceptionKind::PrefetchAbort, pc_ + 4u);
+        return StepResult::Ok;
     }
     return executeArm(bus, instruction);
 }

@@ -1,5 +1,6 @@
 #include "duet/cpu/cpu.h"
 
+#include "arm9.h"
 #include "internal.h"
 
 namespace duet::cpu {
@@ -240,9 +241,13 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
                 return StepResult::Ok;
             }
 
-            // H1 == 1: BLX Rm, added in T variants of ARMv5. A non-zero
-            // source encoding (PC) is UNPREDICTABLE and left unimplemented.
-            if (model_ != CpuModel::Arm946eS || rs == 15u) {
+            // H1 == 1: BLX Rm, added in T variants of ARMv5 (the ARM946E-S).
+            // It is UNDEFINED on the ARM7TDMI; on the ARM946E-S a non-zero
+            // source encoding (PC) is UNPREDICTABLE and refused.
+            if (model_ != CpuModel::Arm946eS) {
+                return raiseUndefinedInstruction();
+            }
+            if (rs == 15u) {
                 return StepResult::Unimplemented;
             }
 
@@ -292,7 +297,7 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
 
         std::uint32_t value = 0u;
         if (!bus.read32(model_, address, value)) {
-            return StepResult::DataFault;
+            return raiseDataAbort();
         }
         bankedReg(rd) = value;
         pc_ += 2u;
@@ -317,13 +322,13 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
                 if (isLoad) {
                     std::uint8_t value = 0u;
                     if (!bus.read8(model_, address, value)) {
-                        return StepResult::DataFault;
+                        return raiseDataAbort();
                     }
                     bankedReg(rd) = value;
                 } else if (!bus.write8(
                                model_, address,
                                static_cast<std::uint8_t>(readReg(rd) & 0xFFu))) {
-                    return StepResult::DataFault;
+                    return raiseDataAbort();
                 }
             } else {
                 // Unaligned Thumb word accesses are UNPREDICTABLE before ARMv6.
@@ -333,11 +338,11 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
                 if (isLoad) {
                     std::uint32_t value = 0u;
                     if (!bus.read32(model_, address, value)) {
-                        return StepResult::DataFault;
+                        return raiseDataAbort();
                     }
                     bankedReg(rd) = value;
                 } else if (!bus.write32(model_, address, readReg(rd))) {
-                    return StepResult::DataFault;
+                    return raiseDataAbort();
                 }
             }
 
@@ -354,7 +359,7 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
             }
             if (!bus.write16(model_, address,
                              static_cast<std::uint16_t>(readReg(rd) & 0xFFFFu))) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
         } else if (half && !sign) {  // LDRH
             if ((address & 1u) != 0u) {
@@ -362,13 +367,13 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
             }
             std::uint16_t value = 0u;
             if (!bus.read16(model_, address, value)) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
             bankedReg(rd) = value;
         } else if (!half && sign) {  // LDRSB
             std::uint8_t value = 0u;
             if (!bus.read8(model_, address, value)) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
             bankedReg(rd) = detail::signExtend(value, 8u);
         } else {  // LDRSH
@@ -377,7 +382,7 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
             }
             std::uint16_t value = 0u;
             if (!bus.read16(model_, address, value)) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
             bankedReg(rd) = detail::signExtend(value, 16u);
         }
@@ -400,13 +405,13 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
             if (isLoad) {
                 std::uint8_t value = 0u;
                 if (!bus.read8(model_, address, value)) {
-                    return StepResult::DataFault;
+                    return raiseDataAbort();
                 }
                 bankedReg(rd) = value;
             } else if (!bus.write8(
                            model_, address,
                            static_cast<std::uint8_t>(readReg(rd) & 0xFFu))) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
         } else {
             if ((address & 3u) != 0u) {
@@ -415,11 +420,11 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
             if (isLoad) {
                 std::uint32_t value = 0u;
                 if (!bus.read32(model_, address, value)) {
-                    return StepResult::DataFault;
+                    return raiseDataAbort();
                 }
                 bankedReg(rd) = value;
             } else if (!bus.write32(model_, address, readReg(rd))) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
         }
 
@@ -441,12 +446,12 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
         if (isLoad) {
             std::uint16_t value = 0u;
             if (!bus.read16(model_, address, value)) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
             bankedReg(rd) = value;
         } else if (!bus.write16(model_, address,
                                 static_cast<std::uint16_t>(readReg(rd) & 0xFFFFu))) {
-            return StepResult::DataFault;
+            return raiseDataAbort();
         }
 
         pc_ += 2u;
@@ -466,11 +471,11 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
         if (isLoad) {
             std::uint32_t value = 0u;
             if (!bus.read32(model_, address, value)) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
             bankedReg(rd) = value;
         } else if (!bus.write32(model_, address, readReg(rd))) {
-            return StepResult::DataFault;
+            return raiseDataAbort();
         }
 
         pc_ += 2u;
@@ -516,12 +521,12 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
     if ((instr & 0xF000u) == 0xD000u) {
         const std::uint32_t condition = (instr >> 8) & 0x0Fu;
         if (condition == 0xFu) {  // Format 17: SWI imm8.
-            enterSwiException(pc_ + 2u);
+            takeException(ExceptionKind::SoftwareInterrupt, pc_ + 2u);
             return StepResult::Ok;
         }
         if (condition == 0xEu) {
-            // 1110 is the permanently undefined instruction.
-            return StepResult::Unimplemented;
+            // 0xDE00-0xDEFF is the permanently undefined instruction.
+            return raiseUndefinedInstruction();
         }
 
         if (detail::conditionPassed(condition, cpsr_)) {
@@ -560,9 +565,14 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
         return StepResult::Ok;
     }
 
-    // Format 19, H == 01: second half of BLX (Thumb-to-ARM call).
+    // Format 19, H == 01: second half of BLX (Thumb-to-ARM call). The
+    // suffix does not exist on the ARM7TDMI, where it is UNDEFINED. On the
+    // ARM946E-S the halfword must have bit 0 clear.
     if ((instr & 0xF800u) == 0xE800u) {
-        if (model_ != CpuModel::Arm946eS || (instr & 1u) != 0u) {
+        if (model_ != CpuModel::Arm946eS) {
+            return raiseUndefinedInstruction();
+        }
+        if ((instr & 1u) != 0u) {
             return StepResult::Unimplemented;
         }
 
@@ -574,9 +584,9 @@ StepResult Cpu::executeThumb(Bus& bus, std::uint16_t instruction) {
         return StepResult::Ok;
     }
 
-    // Every remaining encoding (including the undefined 0xB600/0xBE00
-    // patterns) is unimplemented.
-    return StepResult::Unimplemented;
+    // Every remaining encoding (0xB1xx-0xB3xx, 0xB6xx-0xB7xx, 0xB9xx-0xBBxx,
+    // 0xBExx-0xBFxx) is unallocated and therefore UNDEFINED.
+    return raiseUndefinedInstruction();
 }
 
 StepResult Cpu::executeThumbPushPop(Bus& bus, std::uint32_t instruction) {
@@ -604,14 +614,14 @@ StepResult Cpu::executeThumbPushPop(Bus& bus, std::uint32_t instruction) {
             if ((registerList & (1u << index)) != 0u) {
                 if (!bus.write32(model_, address, readReg(index))) {
                     // Earlier words remain stored; SP and PC are unchanged.
-                    return StepResult::DataFault;
+                    return raiseDataAbort();
                 }
                 address += 4u;
             }
         }
         if (extraRegister) {
             if (!bus.write32(model_, address, readReg(14u))) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
         }
         bankedReg(13u) = sp - bytes;
@@ -629,18 +639,19 @@ StepResult Cpu::executeThumbPushPop(Bus& bus, std::uint32_t instruction) {
     for (std::uint8_t index = 0u; index < 8u; ++index) {
         if ((registerList & (1u << index)) != 0u) {
             if (!bus.read32(model_, address, loaded[index])) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
             address += 4u;
         }
     }
     if (extraRegister) {
         if (!bus.read32(model_, address, loadedPc)) {
-            return StepResult::DataFault;
+            return raiseDataAbort();
         }
     }
 
-    if (extraRegister && model_ == CpuModel::Arm946eS && (loadedPc & 3u) == 2u) {
+    if (extraRegister && model_ == CpuModel::Arm946eS && !arm9_->disableLoadTbit() &&
+        (loadedPc & 3u) == 2u) {
         // ARMv5T: bits[1:0] == 0b10 is not a valid interworking target.
         return StepResult::Unimplemented;
     }
@@ -653,7 +664,11 @@ StepResult Cpu::executeThumbPushPop(Bus& bus, std::uint32_t instruction) {
     bankedReg(13u) = sp + bytes;
 
     if (extraRegister) {
-        if (model_ == CpuModel::Arm946eS && (loadedPc & 1u) != 0u) {
+        if (model_ == CpuModel::Arm946eS && arm9_->disableLoadTbit()) {
+            // c1 bit 15: no instruction set switch; stay in Thumb state and
+            // align the loaded value to a halfword.
+            pc_ = loadedPc & ~1u;
+        } else if (model_ == CpuModel::Arm946eS && (loadedPc & 1u) != 0u) {
             // ARM946E-S: bit 0 selects the instruction set.
             cpsr_ |= kCpsrT;
             pc_ = loadedPc & ~1u;
@@ -707,7 +722,7 @@ StepResult Cpu::executeThumbMultiple(Bus& bus, std::uint32_t instruction) {
         for (std::uint8_t index = 0u; index < 8u; ++index) {
             if ((registerList & (1u << index)) != 0u) {
                 if (!bus.read32(model_, address, loaded[index])) {
-                    return StepResult::DataFault;
+                    return raiseDataAbort();
                 }
                 address += 4u;
             }
@@ -739,7 +754,7 @@ StepResult Cpu::executeThumbMultiple(Bus& bus, std::uint32_t instruction) {
         if ((registerList & (1u << index)) != 0u) {
             if (!bus.write32(model_, address, stored[index])) {
                 // Earlier words remain stored; RB and PC are unchanged.
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
             address += 4u;
         }
