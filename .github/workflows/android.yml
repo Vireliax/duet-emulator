@@ -14,6 +14,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  cpu-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure native host tests
+        run: cmake -S native -B native/build/host -DDUET_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build native host tests
+        run: cmake --build native/build/host --parallel
+
+      - name: Run native host tests
+        run: ctest --test-dir native/build/host --output-on-failure
+
   build-debug:
     runs-on: ubuntu-latest
     timeout-minutes: 30

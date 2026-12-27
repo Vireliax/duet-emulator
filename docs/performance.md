@@ -11,6 +11,10 @@ Duet treats performance as a product feature, but only measurable changes are ac
 - Do not count skipped emulation as a speed improvement. Frameskip may reduce draw work, but it must be reported as a chosen setting.
 - Record the build identity, settings, scene/input replay, device, thermal state, and run duration with every result.
 
+## Current status
+
+The CPU core is a correctness-first interpreter foundation: architectural state, register banking, flags, and an initial ARM/Thumb instruction subset. It has no cycle timing, data memory, exception model, CP15/TCM/cache behavior, or machine scheduler, so there are no meaningful emulator performance numbers to report yet. The benchmark format below is a target for the first benchmark tool, not an implemented feature. Any later interpreter optimization or JIT backend must pass the same instruction tests and conformance scenes as this reference path.
+
 ## Metrics
 
 | Metric | Definition | Notes |
