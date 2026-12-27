@@ -12,7 +12,7 @@ namespace duet::memory {
 // depend on unmodeled peripherals:
 //
 //   Main RAM       0x02000000-0x02FFFFFF   4 MiB, mirrored every 4 MiB on both CPUs
-//   Shared WRAM    0x03000000-0x03FFFFFF   ARM9 window (33.5 MiB), WRAMCNT-allocated
+//   Shared WRAM    0x03000000-0x03FFFFFF   ARM9 window (16 MiB), WRAMCNT-allocated
 //                  0x03000000-0x037FFFFF   ARM7 window (8 MiB), WRAMCNT-allocated
 //   ARM7 WRAM      0x03800000-0x03FFFFFF   ARM7 only, 64 KiB mirrored every 64 KiB
 //   WRAMCNT        0x04000247              ARM9 only, 8-bit control register

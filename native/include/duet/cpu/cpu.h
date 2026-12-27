@@ -84,8 +84,8 @@ public:
     // Unimplemented encodings and bus faults leave all architectural state,
     // including the PC, unchanged. Unaligned word/byte ARM data transfers use
     // the pre-ARMv6 rotation/alignment behavior described in docs/architecture.md;
-    // unaligned halfword and Thumb word/halfword transfers are rejected as
-    // UNPREDICTABLE.
+    // unaligned halfword and Thumb word/halfword transfers, and LDR PC from
+    // an unaligned source address, are rejected as UNPREDICTABLE.
     StepResult step(Bus& bus);
 
     // Architectural register access, including R15 operand-read semantics

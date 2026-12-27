@@ -33,7 +33,7 @@ The emulator core starts with a correctness-first interpreter and shared-bus fou
 
 - **Architectural state:** shared R0–R7 and non-FIQ R8–R12, FIQ R8–R14, banked R13/R14 and SPSRs for FIQ, IRQ, Supervisor, Abort, and Undefined modes, User/System sharing, and deterministic reset into Supervisor mode with IRQ/FIQ masked. CPSR bits are masked per model (ARM9 keeps the Q flag).
 - **ARM state:** all 16 data-processing opcodes with immediate operands, immediate shifts, and register-specified shifts (`LSL`, `LSR`, `ASR`, `ROR`, `RRX`); `B`, `BL`, and `BX`; all 15 condition codes. ARM946E-S additionally implements `BLX` (immediate and register) and `CLZ`.
-- **ARM loads and stores:** single data transfer (`LDR`/`STR`/`LDRB`/`STRB`) with immediate and shifted-register offsets, pre/post-indexing, and writeback; halfword and signed transfers (`LDRH`/`STRH`/`LDRSB`/`LDRSH`) with immediate and register offsets. Word loads rotate unaligned addresses, word stores align the address, and `LDR PC` follows ARMv5T interworking on ARM946E-S and word-aligned branches on ARM7TDMI.
+- **ARM loads and stores:** single data transfer (`LDR`/`STR`/`LDRB`/`STRB`) with immediate and shifted-register offsets, pre/post-indexing, and writeback; halfword and signed transfers (`LDRH`/`STRH`/`LDRSB`/`LDRSH`) with immediate and register offsets. Word loads rotate unaligned addresses, word stores align the address, and `LDR PC` follows ARMv5T interworking on ARM946E-S and word-aligned branches on ARM7TDMI (an `LDR PC` from an unaligned source address is refused as UNPREDICTABLE).
 - **Thumb state:** formats 1–11 (except `MUL`), 12, 13, 16, 18, and 19, including ARM/Thumb interworking through `BX` and Thumb load/store formats 6–11. The `BL`/`BLX` pair and format-5 `BLX` are gated to ARM946E-S.
 - **Shared memory bus:** `cpu::Bus` exposes instruction fetch, 8/16/32-bit data reads and writes, and names the initiating processor. `duet::memory::MemoryBus` maps 4 MiB main RAM (mirrored), the 32 KiB shared WRAM with `WRAMCNT` allocation, and the 64 KiB ARM7 private WRAM.
 - **Step result:** unsupported or architecturally UNPREDICTABLE forms return `StepResult::Unimplemented`; rejected fetches or data accesses return `StepResult::DataFault`. Both leave registers, flags, PC, and memory unchanged.
@@ -43,11 +43,11 @@ The emulator core starts with a correctness-first interpreter and shared-bus fou
 | Region | ARM9 | ARM7 | Notes |
 |---|---|---|---|
 | Main RAM | `0x02000000–0x02FFFFFF` | same | 4 MiB, mirrored every 4 MiB. |
-| Shared WRAM | `0x03000000–0x037FFFFF` | `0x03000000–0x037FFFFF` | Two 16 KiB banks allocated by `WRAMCNT`. |
-| ARM7 private WRAM | not visible | `0x03800000–0x03FFFFFF` | 64 KiB, mirrored. |
+| Shared WRAM | `0x03000000–0x03FFFFFF` | `0x03000000–0x037FFFFF` | Two 16 KiB banks allocated by `WRAMCNT`, mirrored across each CPU's window. |
+| ARM7 private WRAM | not visible (that range is shared WRAM) | `0x03800000–0x03FFFFFF` | 64 KiB, mirrored. |
 | `WRAMCNT` | `0x04000247` (8-bit) | not accessible | Shared-WRAM allocation register. |
 
-`WRAMCNT` values `0–3` select ARM9 32 KiB / ARM7 0 KiB, ARM9 upper 16 KiB / ARM7 lower 16 KiB, ARM9 lower 16 KiB / ARM7 upper 16 KiB, or ARM9 0 KiB / ARM7 32 KiB. With 0 KiB the ARM7 shared window mirrors its private WRAM. Every other address is currently unmapped and produces a bus fault; see [docs/architecture.md](docs/architecture.md) for the exact mapping and deliberate emulator choices.
+`WRAMCNT` values `0–3` select ARM9 32 KiB / ARM7 0 KiB, ARM9 upper 16 KiB / ARM7 lower 16 KiB, ARM9 lower 16 KiB / ARM7 upper 16 KiB, or ARM9 0 KiB / ARM7 32 KiB. With 0 KiB the ARM7 shared window mirrors its private WRAM; on ARM9, `0x03800000–0x03FFFFFF` is part of the shared-WRAM window, not ARM7 private WRAM. Every other address is currently unmapped and produces a bus fault; see [docs/architecture.md](docs/architecture.md) for the exact mapping and deliberate emulator choices.
 
 Not implemented yet: exceptions, SWI, push/pop, LDM/STM, multiplies, saturation/DSP instructions, MRS/MSR, CP15/TCM/caches, cycle timing, BIOS/TCM/palette/VRAM/OAM/MMIO regions, DMA, the game-card interface, and any bootable machine. Those arrive in later milestones.
 

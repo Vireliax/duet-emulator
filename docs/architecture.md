@@ -95,8 +95,8 @@ All regions start zeroed. That is an emulator choice for determinism, not a hard
 | Region | ARM9 | ARM7 | Notes |
 |---|---|---|---|
 | Main RAM | `0x02000000–0x02FFFFFF` | same | 4 MiB, mirrored every 4 MiB on both CPUs. |
-| Shared WRAM window | `0x03000000–0x037FFFFF` | `0x03000000–0x037FFFFF` | Two 16 KiB banks, allocated by `WRAMCNT`, mirrored over the allocated size. |
-| ARM7 private WRAM | unmapped | `0x03800000–0x03FFFFFF` | 64 KiB, mirrored every 64 KiB, invisible to ARM9. |
+| Shared WRAM window | `0x03000000–0x03FFFFFF` | `0x03000000–0x037FFFFF` | Two 16 KiB banks, allocated by `WRAMCNT`, mirrored over the allocated size across each CPU's window. |
+| ARM7 private WRAM | not visible (that range is shared WRAM) | `0x03800000–0x03FFFFFF` | 64 KiB, mirrored every 64 KiB, invisible to ARM9. |
 | `WRAMCNT` | `0x04000247` | unmapped | ARM9-only 8-bit read/write register; bits 1:0 are used. |
 
 `WRAMCNT` allocation:
@@ -108,7 +108,7 @@ All regions start zeroed. That is an emulator choice for determinism, not a hard
 | 2 | Lower bank (16 KiB) | Upper bank (16 KiB) |
 | 3 | None: every ARM9 shared-window access fails. | Both banks (32 KiB) |
 
-`WRAMCNT` reads return the stored 2-bit value; bits 7:2 are ignored and read as zero. Only an 8-bit access at exactly `0x04000247` from ARM9 reaches it; 16/32-bit accesses at that address and every ARM7 access fail. The register resets to 0, which is an emulator choice because hardware power-up state is not treated as fixed here. Host code can also use `MemoryBus::setWramControl()` and `wramControl()`.
+On ARM9, `0x03800000–0x03FFFFFF` is part of the mirrored shared-WRAM window (it fails when ARM9 has 0 KiB allocated); on ARM7 the same addresses are private WRAM. `WRAMCNT` reads return the stored 2-bit value; bits 7:2 are ignored and read as zero. Only an 8-bit access at exactly `0x04000247` from ARM9 reaches it; 16/32-bit accesses at that address and every ARM7 access fail. The register resets to 0, which is an emulator choice because hardware power-up state is not treated as fixed here. Host code can also use `MemoryBus::setWramControl()` and `wramControl()`.
 
 Everything else is unmapped and every access fails: BIOS, TCM, palette RAM, VRAM, OAM, the GBA slot, game-card ROM, and all other I/O registers. This is an explicit emulator boundary for this milestone, not a claim that the hardware ignores those addresses. Bus faults are returned to the CPU as `StepResult::DataFault`; there is no exception vectoring yet.
 
@@ -122,7 +122,7 @@ Everything else is unmapped and every access fails: BIOS, TCM, palette RAM, VRAM
 - **Unaligned ARM word stores** align the address down to a word boundary and store the full word. Byte transfers accept any address.
 - **Unaligned ARM halfword accesses** (`LDRH`, `STRH`, `LDRSH` at an odd address) are UNPREDICTABLE before ARMv6 and return `StepResult::Unimplemented` before any bus access or writeback. `LDRSB` accepts any byte address.
 - **PC as an operand:** ordinary reads of R15 use `PC+8`. `STR PC` stores `PC+12`, the ARM7TDMI-documented IMPLEMENTATION DEFINED choice, applied uniformly to both models.
-- **`LDR PC`:** ARM946E-S uses bit 0 of the loaded value to select Thumb state and clears bit 1 (`PC = value & ~1` in Thumb, `value & ~3` in ARM); loaded values with `bits[1:0] == 0b10` are refused as `Unimplemented` after the read, before writeback or any other state change. ARM7TDMI word-aligns the target and leaves the instruction-set state unchanged.
+- **`LDR PC`:** on both models the source address must be word-aligned; an unaligned source is refused as `Unimplemented` before any bus access (the ARMv5T architecture marks a non-word-aligned address for a PC load UNPREDICTABLE, and Duet applies the same refusal to ARM7TDMI). ARM946E-S uses bit 0 of the loaded value to select Thumb state; in Thumb state it clears bit 0 only (`PC = value & ~1`), and in ARM state it clears bits 1:0 (`PC = value & ~3`). Loaded values with `bits[1:0] == 0b10` are refused as `Unimplemented` after the read, before writeback or any other state change. ARM7TDMI word-aligns the target and leaves the instruction-set state unchanged.
 - **Writeback** is applied when a load branches to the PC (except on a refused ARM946E-S target).
 
 Refused UNPREDICTABLE ARM forms return `StepResult::Unimplemented` before any bus access, with no writeback or other change:
@@ -133,7 +133,7 @@ Refused UNPREDICTABLE ARM forms return `StepResult::Unimplemented` before any bu
 - a register-specified shift amount (bit 4 set) in single data transfer;
 - non-zero bits 11:8 in register-offset halfword/signed transfers;
 - `LDRB`/`STRB`/`LDRH`/`LDRSH`/`LDRSB` into `R15`, and `STRH` with `R15` as source;
-- `LDR`/`LDRH`/`LDRSH` into `R15` from an unaligned source address;
+- `LDR` into `R15` from an unaligned source address;
 - halfword/signed space encodings that belong to swap/multiply (`S = 0, H = 0`) or to signed stores / `LDRD`/`STRD` (`S = 1, L = 0`).
 
 Thumb load/store formats 6–11:
