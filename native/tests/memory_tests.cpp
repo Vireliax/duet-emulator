@@ -1,5 +1,7 @@
 #include "duet/memory/memory_bus.h"
 
+#include <array>
+
 #include "test_support.h"
 
 namespace {
@@ -500,6 +502,199 @@ void testFreshBusIsZeroedAndIndependent() {
     DUET_CHECK(second.wramControl() == 0u);
 }
 
+void testBiosUploadAndMapping() {
+    MemoryBus bus;
+    DUET_CHECK(!bus.hasArm7Bios());
+    DUET_CHECK(!bus.hasArm9Bios());
+
+    // E-1: with no image loaded, the BIOS regions are unmapped on the owning
+    // CPU; accesses fail and leave the output untouched.
+    for (CpuModel cpu : {kArm9, kArm7}) {
+        const std::uint32_t base = cpu == kArm9 ? 0xFFFF0000u : 0x00000000u;
+        std::uint8_t byte = 0x5Au;
+        std::uint16_t half = 0x5A5Au;
+        std::uint32_t word = 0x5A5A5A5Au;
+        DUET_CHECK(!bus.read8(cpu, base, byte));
+        DUET_CHECK(byte == 0x5Au);
+        DUET_CHECK(!bus.read16(cpu, base, half));
+        DUET_CHECK(half == 0x5A5Au);
+        DUET_CHECK(!bus.read32(cpu, base, word));
+        DUET_CHECK(word == 0x5A5A5A5Au);
+        DUET_CHECK(!bus.fetch16(cpu, base, half));
+        DUET_CHECK(!bus.fetch32(cpu, base, word));
+        DUET_CHECK(!bus.write8(cpu, base, 0u));
+        DUET_CHECK(!bus.write16(cpu, base, 0u));
+        DUET_CHECK(!bus.write32(cpu, base, 0u));
+    }
+
+    std::array<std::uint8_t, MemoryBus::kArm9BiosSize> arm9Image{};
+    std::array<std::uint8_t, MemoryBus::kArm7BiosSize> arm7Image{};
+    for (std::uint32_t i = 0u; i < arm9Image.size(); ++i) {
+        arm9Image[i] = static_cast<std::uint8_t>((i * 3u + 1u) & 0xFFu);
+    }
+    for (std::uint32_t i = 0u; i < arm7Image.size(); ++i) {
+        arm7Image[i] = static_cast<std::uint8_t>((i * 5u + 7u) & 0xFFu);
+    }
+
+    // E-2: null pointers and wrong sizes are rejected and leave the bus
+    // unchanged.
+    DUET_CHECK(!bus.loadArm9Bios(nullptr, MemoryBus::kArm9BiosSize));
+    DUET_CHECK(!bus.loadArm9Bios(arm9Image.data(), MemoryBus::kArm9BiosSize - 1u));
+    DUET_CHECK(!bus.loadArm9Bios(arm9Image.data(), MemoryBus::kArm9BiosSize + 1u));
+    DUET_CHECK(!bus.loadArm9Bios(arm9Image.data(), 0u));
+    DUET_CHECK(!bus.hasArm9Bios());
+    DUET_CHECK(!bus.loadArm7Bios(nullptr, MemoryBus::kArm7BiosSize));
+    DUET_CHECK(!bus.loadArm7Bios(arm7Image.data(), MemoryBus::kArm7BiosSize - 1u));
+    DUET_CHECK(!bus.loadArm7Bios(arm7Image.data(), MemoryBus::kArm7BiosSize + 1u));
+    DUET_CHECK(!bus.loadArm7Bios(arm7Image.data(), 0u));
+    DUET_CHECK(!bus.hasArm7Bios());
+
+    // E-2: exact-size upload succeeds, one CPU at a time.
+    DUET_CHECK(bus.loadArm9Bios(arm9Image.data(), arm9Image.size()));
+    DUET_CHECK(bus.hasArm9Bios());
+    DUET_CHECK(!bus.hasArm7Bios());
+
+    // Every width at the first and last bytes of the 4 KiB image.
+    std::uint8_t byte = 0u;
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+    DUET_CHECK(bus.read8(kArm9, 0xFFFF0000u, byte));
+    DUET_CHECK(byte == arm9Image[0]);
+    DUET_CHECK(bus.read16(kArm9, 0xFFFF0000u, half));
+    DUET_CHECK(half == static_cast<std::uint16_t>(arm9Image[0] | (arm9Image[1] << 8)));
+    DUET_CHECK(bus.fetch32(kArm9, 0xFFFF0000u, word));
+    DUET_CHECK(word == (static_cast<std::uint32_t>(arm9Image[0]) |
+                        (static_cast<std::uint32_t>(arm9Image[1]) << 8) |
+                        (static_cast<std::uint32_t>(arm9Image[2]) << 16) |
+                        (static_cast<std::uint32_t>(arm9Image[3]) << 24)));
+    DUET_CHECK(bus.read8(kArm9, 0xFFFF0FFFu, byte));
+    DUET_CHECK(byte == arm9Image[0xFFF]);
+    DUET_CHECK(bus.read16(kArm9, 0xFFFF0FFEu, half));
+    DUET_CHECK(half == static_cast<std::uint16_t>(arm9Image[0xFFE] | (arm9Image[0xFFF] << 8)));
+    DUET_CHECK(bus.read32(kArm9, 0xFFFF0FFCu, word));
+    DUET_CHECK(word == (static_cast<std::uint32_t>(arm9Image[0xFFC]) |
+                        (static_cast<std::uint32_t>(arm9Image[0xFFD]) << 8) |
+                        (static_cast<std::uint32_t>(arm9Image[0xFFE]) << 16) |
+                        (static_cast<std::uint32_t>(arm9Image[0xFFF]) << 24)));
+
+    // E-10: the 4 KiB image is mirrored every 4 KiB across the whole top
+    // 64 KiB window (0xFFFF0000-0xFFFFFFFF).
+    for (std::uint32_t mirror : {0xFFFF1000u, 0xFFFF2000u, 0xFFFF7FFCu, 0xFFFF8000u,
+                                 0xFFFFF000u, 0xFFFFFFFCu}) {
+        const std::uint32_t offset = (mirror & 0xFFFu) & ~3u;
+        DUET_CHECK(bus.fetch32(kArm9, mirror, word));
+        DUET_CHECK(word == (static_cast<std::uint32_t>(arm9Image[offset]) |
+                            (static_cast<std::uint32_t>(arm9Image[offset + 1u]) << 8) |
+                            (static_cast<std::uint32_t>(arm9Image[offset + 2u]) << 16) |
+                            (static_cast<std::uint32_t>(arm9Image[offset + 3u]) << 24)));
+        DUET_CHECK(bus.read8(kArm9, mirror + 3u, byte));
+        DUET_CHECK(byte == arm9Image[offset + 3u]);
+    }
+
+    // Misaligned reads and fetches are rejected before any decode.
+    DUET_CHECK(!bus.read16(kArm9, 0xFFFF0001u, half));
+    DUET_CHECK(!bus.read32(kArm9, 0xFFFF0002u, word));
+    DUET_CHECK(!bus.read32(kArm9, 0xFFFF0FFEu, word));
+    DUET_CHECK(!bus.fetch16(kArm9, 0xFFFF0001u, half));
+    DUET_CHECK(!bus.fetch32(kArm9, 0xFFFF0002u, word));
+
+    // E-4: the ARM7 sees neither the image nor the callable region, and the
+    // ARM9 does not see the ARM7 BIOS region.
+    DUET_CHECK(!bus.read8(kArm7, 0xFFFF0000u, byte));
+    DUET_CHECK(!bus.read32(kArm7, 0xFFFF0000u, word));
+    DUET_CHECK(!bus.fetch32(kArm7, 0xFFFF0000u, word));
+    DUET_CHECK(!bus.write32(kArm7, 0xFFFF0000u, 0u));
+    DUET_CHECK(!bus.read8(kArm9, 0x00000000u, byte));
+    DUET_CHECK(!bus.read32(kArm9, 0x00000000u, word));
+    DUET_CHECK(!bus.write32(kArm9, 0x00000000u, 0u));
+
+    // E-3: writes to the loaded ARM9 BIOS (every width, direct and mirrored,
+    // and via fetch-adjacent addresses) return true and are ignored.
+    DUET_CHECK(bus.write8(kArm9, 0xFFFF0000u, 0xAAu));
+    DUET_CHECK(bus.write16(kArm9, 0xFFFF0000u, 0xBBCCu));
+    DUET_CHECK(bus.write32(kArm9, 0xFFFF0000u, 0xDDEEFF11u));
+    DUET_CHECK(bus.write32(kArm9, 0xFFFF0FFCu, 0xFFFFFFFFu));
+    DUET_CHECK(bus.write8(kArm9, 0xFFFF0FFFu, 0x42u));
+    DUET_CHECK(bus.write16(kArm9, 0xFFFF0FFEu, 0x4242u));
+    DUET_CHECK(bus.write32(kArm9, 0xFFFF8000u, 0x01020304u));
+    DUET_CHECK(bus.write8(kArm9, 0xFFFFFFFCu, 0x99u));
+    DUET_CHECK(bus.read8(kArm9, 0xFFFF0000u, byte));
+    DUET_CHECK(byte == arm9Image[0]);
+    DUET_CHECK(bus.read32(kArm9, 0xFFFF0FFCu, word));
+    DUET_CHECK(word == (static_cast<std::uint32_t>(arm9Image[0xFFC]) |
+                        (static_cast<std::uint32_t>(arm9Image[0xFFD]) << 8) |
+                        (static_cast<std::uint32_t>(arm9Image[0xFFE]) << 16) |
+                        (static_cast<std::uint32_t>(arm9Image[0xFFF]) << 24)));
+    DUET_CHECK(bus.read8(kArm9, 0xFFFF8000u, byte));
+    DUET_CHECK(byte == arm9Image[0]);
+
+    // A rejected re-upload leaves the loaded image intact; a valid one
+    // replaces it.
+    DUET_CHECK(!bus.loadArm9Bios(arm9Image.data(), 64u));
+    DUET_CHECK(bus.read8(kArm9, 0xFFFF0000u, byte));
+    DUET_CHECK(byte == arm9Image[0]);
+    arm9Image[0] = 0x77u;
+    DUET_CHECK(bus.loadArm9Bios(arm9Image.data(), arm9Image.size()));
+    DUET_CHECK(bus.read8(kArm9, 0xFFFF0000u, byte));
+    DUET_CHECK(byte == 0x77u);
+
+    // E-11: main RAM is independent of BIOS; an ARM7 BIOS upload does not
+    // shadow main RAM or change what the ARM9 sees at 0xFFFF0000.
+    DUET_CHECK(bus.write32(kArm9, 0x02000000u, 0x12345678u));
+    DUET_CHECK(bus.read32(kArm9, 0x02000000u, word));
+    DUET_CHECK(word == 0x12345678u);
+    DUET_CHECK(bus.read8(kArm9, 0xFFFF0000u, byte));
+    DUET_CHECK(byte == 0x77u);
+
+    // ARM7 BIOS: exact 16 KiB image at 0x0, ARM7 only, not mirrored.
+    DUET_CHECK(bus.loadArm7Bios(arm7Image.data(), arm7Image.size()));
+    DUET_CHECK(bus.hasArm7Bios());
+    DUET_CHECK(bus.hasArm9Bios());
+    DUET_CHECK(bus.read8(kArm7, 0x00000000u, byte));
+    DUET_CHECK(byte == arm7Image[0]);
+    DUET_CHECK(bus.fetch32(kArm7, 0x00000000u, word));
+    DUET_CHECK(word == (static_cast<std::uint32_t>(arm7Image[0]) |
+                        (static_cast<std::uint32_t>(arm7Image[1]) << 8) |
+                        (static_cast<std::uint32_t>(arm7Image[2]) << 16) |
+                        (static_cast<std::uint32_t>(arm7Image[3]) << 24)));
+    DUET_CHECK(bus.read16(kArm7, 0x00003FFEu, half));
+    DUET_CHECK(half == static_cast<std::uint16_t>(arm7Image[0x3FFE] | (arm7Image[0x3FFF] << 8)));
+    DUET_CHECK(bus.fetch32(kArm7, 0x00003FFCu, word));
+    DUET_CHECK(word == (static_cast<std::uint32_t>(arm7Image[0x3FFC]) |
+                        (static_cast<std::uint32_t>(arm7Image[0x3FFD]) << 8) |
+                        (static_cast<std::uint32_t>(arm7Image[0x3FFE]) << 16) |
+                        (static_cast<std::uint32_t>(arm7Image[0x3FFF]) << 24)));
+
+    // Not mirrored: the first byte past the 16 KiB image is unmapped.
+    DUET_CHECK(!bus.read8(kArm7, 0x00004000u, byte));
+    DUET_CHECK(!bus.read16(kArm7, 0x00004000u, half));
+    DUET_CHECK(!bus.read32(kArm7, 0x00003FFCu + 4u, word));
+    DUET_CHECK(!bus.fetch16(kArm7, 0x00004000u, half));
+    DUET_CHECK(!bus.fetch32(kArm7, 0x00004000u, word));
+    DUET_CHECK(!bus.write32(kArm7, 0x00004000u, 0u));
+    DUET_CHECK(!bus.read8(kArm7, 0x00010000u, byte));
+
+    // Writes to the ARM7 BIOS are accepted and ignored, every width.
+    DUET_CHECK(bus.write8(kArm7, 0x00000000u, 0xAAu));
+    DUET_CHECK(bus.write16(kArm7, 0x00000000u, 0xBBCCu));
+    DUET_CHECK(bus.write32(kArm7, 0x00003FFCu, 0xDDEEFF11u));
+    DUET_CHECK(bus.write8(kArm7, 0x00003FFFu, 0x55u));
+    DUET_CHECK(bus.read8(kArm7, 0x00000000u, byte));
+    DUET_CHECK(byte == arm7Image[0]);
+    DUET_CHECK(bus.read32(kArm7, 0x00003FFCu, word));
+    DUET_CHECK(word == (static_cast<std::uint32_t>(arm7Image[0x3FFC]) |
+                        (static_cast<std::uint32_t>(arm7Image[0x3FFD]) << 8) |
+                        (static_cast<std::uint32_t>(arm7Image[0x3FFE]) << 16) |
+                        (static_cast<std::uint32_t>(arm7Image[0x3FFF]) << 24)));
+
+    // The ARM7 BIOS sits in front of nothing else: main RAM and the ARM9
+    // high BIOS remain intact.
+    DUET_CHECK(bus.read32(kArm7, 0x02000000u, word));
+    DUET_CHECK(word == 0x12345678u);
+    DUET_CHECK(bus.read8(kArm9, 0xFFFF0000u, byte));
+    DUET_CHECK(byte == 0x77u);
+}
+
 }  // namespace
 
 int main() {
@@ -511,6 +706,7 @@ int main() {
     testSharedWramBoundaries();
     testUnmappedRegionsFail();
     testFreshBusIsZeroedAndIndependent();
+    testBiosUploadAndMapping();
 
     std::printf("memory tests: %d checks, %d failures\n", duet::test::checks,
                 duet::test::failures);

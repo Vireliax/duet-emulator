@@ -1,5 +1,6 @@
 #include "duet/cpu/cpu.h"
 
+#include "cp15_encoding.h"
 #include "test_support.h"
 
 namespace {
@@ -239,14 +240,20 @@ std::uint32_t modeBits(std::uint32_t mode) {
 
 void testResetState() {
     for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        // ARM7TDMI starts at address zero; ARM946E-S starts in its high-vector
+        // boot region (VINITHI sets CP15 c1.V, so PC = 0xFFFF0000).
+        const std::uint32_t resetPc =
+            model == CpuModel::Arm946eS ? 0xFFFF0000u : 0x00000000u;
         Cpu cpu(model);
         DUET_CHECK(cpu.model() == model);
         DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
         DUET_CHECK(!cpu.isThumb());
         DUET_CHECK(cpu.cpsr() == (kCpsrI | kCpsrF | static_cast<std::uint32_t>(ProcessorMode::Supervisor)));
-        DUET_CHECK(cpu.pc() == 0u);
+        DUET_CHECK(cpu.pc() == resetPc);
         DUET_CHECK(cpu.spsr() == 0u);
-        DUET_CHECK(cpu.reg(15u) == 8u);
+        DUET_CHECK(cpu.reg(15u) == resetPc + 8u);
+        DUET_CHECK(!cpu.irqLine());
+        DUET_CHECK(!cpu.fiqLine());
         for (std::uint8_t i = 0u; i < 15u; ++i) {
             DUET_CHECK(cpu.reg(i) == 0u);
         }
@@ -257,14 +264,18 @@ void testResetState() {
         }
         cpu.setPc(0x1234u);
         cpu.setSpsr(0xFFFFFFFFu);
+        cpu.setIrqLine(true);
+        cpu.setFiqLine(true);
         DUET_CHECK(cpu.spsr() != 0u);
 
         cpu.reset();
         DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
         DUET_CHECK(!cpu.isThumb());
         DUET_CHECK(cpu.cpsr() == (kCpsrI | kCpsrF | static_cast<std::uint32_t>(ProcessorMode::Supervisor)));
-        DUET_CHECK(cpu.pc() == 0u);
+        DUET_CHECK(cpu.pc() == resetPc);
         DUET_CHECK(cpu.spsr() == 0u);
+        DUET_CHECK(!cpu.irqLine());
+        DUET_CHECK(!cpu.fiqLine());
         for (std::uint8_t i = 0u; i < 15u; ++i) {
             DUET_CHECK(cpu.reg(i) == 0u);
         }
@@ -937,7 +948,9 @@ void testArmBxBlxClz() {
     }
 
     {
-        // ARM7TDMI does not implement BLX register or CLZ.
+        // ARM7TDMI does not implement BLX register or CLZ: both encodings
+        // are UNDEFINED and take the Undefined Instruction trap (low vector
+        // 0x00000004, LR_und = instruction + 4, SPSR_und = old CPSR).
         Cpu cpu(CpuModel::Arm7Tdmi);
         TestBus bus;
         setArmState(cpu, kArmPc);
@@ -946,29 +959,45 @@ void testArmBxBlxClz() {
         cpu.setReg(14u, 0xAAAA5555u);
         const std::uint32_t flags = cpu.cpsr();
         bus.write32(kArmPc, armBlxReg(0xEu, 3u));
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0x00000004u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Undefined);
         DUET_CHECK(!cpu.isThumb());
-        DUET_CHECK(cpu.reg(14u) == 0xAAAA5555u);
-        DUET_CHECK(cpu.cpsr() == flags);
+        DUET_CHECK(cpu.reg(14u) == kArmPc + 4u);
+        DUET_CHECK(cpu.spsr() == flags);
+        DUET_CHECK(cpu.cpsr() == ((flags & ~kCpsrModeMask) | modeBits(0x1Bu)));
+        DUET_CHECK(cpu.reg(3u) == 0x2001u);
+        DUET_CHECK(cpu.reg(4u) == 0x12345678u);
 
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kArmPc);
+        cpu.setReg(14u, 0xAAAA5555u);
+        const std::uint32_t flags2 = cpu.cpsr();
         bus.write32(kArmPc, armClz(0xEu, 0u, 3u));
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0x00000004u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Undefined);
         DUET_CHECK(cpu.reg(0u) == 0u);
-        DUET_CHECK(cpu.cpsr() == flags);
+        DUET_CHECK(cpu.reg(14u) == kArmPc + 4u);
+        DUET_CHECK(cpu.spsr() == flags2);
+        DUET_CHECK(cpu.cpsr() == ((flags2 & ~kCpsrModeMask) | modeBits(0x1Bu)));
 
         // A failed condition is still a NOP, even for the ARMv5-only forms.
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kArmPc);
         cpu.setCpsr(cpu.cpsr() & ~allFlags);
         cpu.setReg(2u, 1u);
+        cpu.setReg(14u, 0xAAAA5555u);
         bus.write32(kArmPc, armBlxReg(0x0u, 3u));  // BLXEQ with Z=0
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
         DUET_CHECK(cpu.reg(14u) == 0xAAAA5555u);
 
         bus.write32(cpu.pc(), armClz(0x0u, 0u, 3u));  // CLZEQ with Z=0
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.pc() == kArmPc + 8u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
     }
 
     {
@@ -1036,18 +1065,21 @@ void testArmBlxImmediate() {
     }
 
     {
-        // ARM7TDMI: BLX immediate is unavailable and leaves state untouched.
+        // ARM7TDMI: BLX immediate is UNDEFINED and takes the Undefined
+        // Instruction trap instead of switching state.
         Cpu cpu(CpuModel::Arm7Tdmi);
         TestBus bus;
         setArmState(cpu, kArmPc);
         cpu.setReg(14u, 0xAAAA5555u);
         const std::uint32_t before = cpu.cpsr();
         bus.write32(kArmPc, armBlxImm(false, 0x3FEu));
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0x00000004u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Undefined);
         DUET_CHECK(!cpu.isThumb());
-        DUET_CHECK(cpu.reg(14u) == 0xAAAA5555u);
-        DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.reg(14u) == kArmPc + 4u);
+        DUET_CHECK(cpu.spsr() == before);
+        DUET_CHECK(cpu.cpsr() == ((before & ~kCpsrModeMask) | modeBits(0x1Bu)));
     }
 
     {
@@ -1128,7 +1160,6 @@ void testArmUnsupportedEncodings() {
         const char* name;
     };
     static const Case cases[] = {
-        {0xEE110F10u, "MRC CP15"},
         {0xE1000090u, "SWP"},
         {0xE1000080u, "SMLAxy (DSP multiply)"},
         {0xE18100D0u, "signed store / LDRD space"},
@@ -1734,21 +1765,34 @@ void testArmPsrTransfer() {
         DUET_CHECK(cpu.pc() == kArmPc);
     }
 
-    // MSR CPSR_c switches mode. Bits outside the writable mask keep their
-    // old values even though they are set in the operand: on ARMv4T/v5TE
-    // the control byte only allows the mode field, so I and F are not
-    // changed by MSR.
+    // MSR CPSR_c writes the whole control byte in a privileged mode: I, F
+    // and the mode field are updated, bit 4 of the mode field is preserved,
+    // and fields not named by the mask are left alone even when the operand
+    // has bits set in them.
     {
         Cpu cpu(CpuModel::Arm946eS);
         TestBus bus;
-        setArmState(cpu, kArmPc);
-        setFlags(cpu, false, false, false, false);
-        cpu.setReg(1u, 0xF0000012u);  // IRQ with all flags set
+        setArmState(cpu, kArmPc);  // Supervisor with I and F set.
+        cpu.setReg(1u, 0xF0000012u);  // IRQ, I and F clear, flags set.
         bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 1u));
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.mode() == ProcessorMode::Irq);
         DUET_CHECK(!cpu.isThumb());
-        DUET_CHECK(cpu.cpsr() == (kCpsrI | kCpsrF | modeBits(0x12u)));
+        DUET_CHECK(cpu.cpsr() == modeBits(0x12u));  // Flags were not selected.
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+    }
+
+    // MSR CPSR_c can set I and F again through the control field.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        Cpu cpu(model);
+        TestBus bus;
+        cpu.setCpsr(modeBits(0x13u));  // Supervisor, I and F clear.
+        setArmState(cpu, kArmPc);
+        cpu.setReg(1u, 0x000000D3u);  // Supervisor, I and F set.
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.cpsr() == (kCpsrI | kCpsrF | modeBits(0x13u)));
         DUET_CHECK(cpu.pc() == kArmPc + 4u);
     }
 
@@ -1771,7 +1815,7 @@ void testArmPsrTransfer() {
         bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 1u));
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.mode() == ProcessorMode::User);
-        DUET_CHECK(cpu.cpsr() == 0x000000D0u);
+        DUET_CHECK(cpu.cpsr() == modeBits(0x10u));  // I and F were cleared too.
         DUET_CHECK(cpu.pc() == kArmPc + 4u);
     }
 
@@ -1785,7 +1829,7 @@ void testArmPsrTransfer() {
         bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 1u));
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
-        DUET_CHECK(cpu.cpsr() == (kCpsrI | kCpsrF | modeBits(0x13u)));
+        DUET_CHECK(cpu.cpsr() == modeBits(0x13u));  // I and F cleared by CPSR_c.
     }
 
     // Privileged MSR refuses an operand with the T bit set, even when only
@@ -2480,7 +2524,9 @@ void testThumbBxBlx() {
     }
 
     {
-        // ARM7TDMI does not implement Thumb BLX register: no state change.
+        // ARM7TDMI does not implement Thumb BLX register: the encoding is
+        // UNDEFINED and takes the Undefined Instruction trap (Thumb
+        // LR_und = instruction + 2, SPSR_und captures the T bit).
         Cpu cpu(CpuModel::Arm7Tdmi);
         TestBus bus;
         setThumbState(cpu, kThumbPc);
@@ -2488,11 +2534,14 @@ void testThumbBxBlx() {
         cpu.setReg(14u, 0xAAAA5555u);
         const std::uint32_t flags = cpu.cpsr();
         bus.write16(kThumbPc, thumbBlxReg(3u, false));
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.pc() == kThumbPc);
-        DUET_CHECK(cpu.isThumb());
-        DUET_CHECK(cpu.reg(14u) == 0xAAAA5555u);
-        DUET_CHECK(cpu.cpsr() == flags);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0x00000004u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Undefined);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.reg(14u) == kThumbPc + 2u);
+        DUET_CHECK(cpu.spsr() == flags);
+        DUET_CHECK(cpu.cpsr() == ((flags & ~(kCpsrModeMask | kCpsrT)) | modeBits(0x1Bu) | kCpsrI));
+        DUET_CHECK(cpu.reg(3u) == 0x5001u);
     }
 
     {
@@ -2631,17 +2680,21 @@ void testThumbConditionalBranches() {
     }
 
     {
-        // Condition 1110 is permanently undefined. Condition 1111 is the
-        // SWI format and is covered by the exception tests.
+        // Condition 1110 is permanently undefined and takes the Undefined
+        // Instruction trap. Condition 1111 is the SWI format and is covered
+        // by the exception tests.
         Cpu cpu(CpuModel::Arm7Tdmi);
         TestBus bus;
         setThumbState(cpu, kThumbPc);
         const std::uint32_t flags = cpu.cpsr();
         bus.write16(kThumbPc, thumbCondBranch(14u, 0x10u));
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.pc() == kThumbPc);
-        DUET_CHECK(cpu.cpsr() == flags);
-        DUET_CHECK(cpu.isThumb());
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0x00000004u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Undefined);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.reg(14u) == kThumbPc + 2u);
+        DUET_CHECK(cpu.spsr() == flags);
+        DUET_CHECK(cpu.cpsr() == ((flags & ~(kCpsrModeMask | kCpsrT)) | modeBits(0x1Bu) | kCpsrI));
     }
 }
 
@@ -2782,21 +2835,25 @@ void testThumbBranchesAndLongCalls() {
     }
 
     {
-        // ARM7TDMI does not implement BLX: both halves fail independently
-        // without changing state.
+        // ARM7TDMI does not implement BLX: the second half alone is
+        // UNDEFINED and takes the Undefined Instruction trap (Thumb
+        // LR_und = instruction + 2, SPSR_und captures the T bit).
         Cpu cpu(CpuModel::Arm7Tdmi);
         TestBus bus;
         setThumbState(cpu, 0x1000u);
         cpu.setReg(14u, 0xAAAA5555u);
         const std::uint32_t flags = cpu.cpsr();
         bus.write16(0x1000u, thumbLongSecondBlx(0x10u));
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.pc() == 0x1000u);
-        DUET_CHECK(cpu.reg(14u) == 0xAAAA5555u);
-        DUET_CHECK(cpu.cpsr() == flags);
-        DUET_CHECK(cpu.isThumb());
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0x00000004u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Undefined);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.reg(14u) == 0x1000u + 2u);
+        DUET_CHECK(cpu.spsr() == flags);
+        DUET_CHECK(cpu.cpsr() == ((flags & ~(kCpsrModeMask | kCpsrT)) | modeBits(0x1Bu) | kCpsrI));
 
-        // The first half is shared with BL and works on ARM7TDMI.
+        // The first half is shared with BL and still works on ARM7TDMI.
+        setThumbState(cpu, 0x1000u);
         bus.write16(0x1000u, thumbLongFirst(0x10u));
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.reg(14u) == 0x1000u + 4u + (0x10u << 12));
@@ -2806,19 +2863,44 @@ void testThumbBranchesAndLongCalls() {
 }
 
 void testThumbUnsupportedEncodings() {
-    // Undefined encodings and empty register lists must report Unimplemented
-    // without touching state.
-    static const std::uint16_t cases[] = {
+    // Architecturally UNDEFINED encodings take the Undefined Instruction trap
+    // (ARM9 high vector 0xFFFF0004, LR_und = instruction + 2, T cleared,
+    // SPSR_und keeps the T bit).
+    static const std::uint16_t undefinedCases[] = {
+        0xB100u,  // Unallocated space after format 13
         0xB600u,  // Undefined encoding in the format 14 space
+        0xB900u,  // Unallocated space above the POP half of format 14
         0xBE00u,  // Undefined encoding in the format 14 space (POP side)
         0xDE00u,  // Permanently undefined (format 16, condition 1110)
+    };
+
+    for (const std::uint16_t encoding : undefinedCases) {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setThumbState(cpu, kThumbPc);
+        cpu.setReg(0u, 0x12345678u);
+        const std::uint32_t flags = cpu.cpsr();
+        bus.write16(kThumbPc, encoding);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0xFFFF0004u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Undefined);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.reg(0u) == 0x12345678u);
+        DUET_CHECK(cpu.reg(14u) == kThumbPc + 2u);
+        DUET_CHECK(cpu.spsr() == flags);
+        DUET_CHECK(cpu.cpsr() == ((flags & ~(kCpsrModeMask | kCpsrT)) | modeBits(0x1Bu) | kCpsrI));
+    }
+
+    // UNPREDICTABLE empty register lists are refused with Unimplemented and
+    // leave all state untouched.
+    static const std::uint16_t refusedCases[] = {
         0xB400u,  // PUSH with an empty register list
         0xBC00u,  // POP with an empty register list
         0xC000u,  // STMIA with an empty register list
         0xC800u,  // LDMIA with an empty register list
     };
 
-    for (const std::uint16_t encoding : cases) {
+    for (const std::uint16_t encoding : refusedCases) {
         Cpu cpu(CpuModel::Arm946eS);
         TestBus bus;
         setThumbState(cpu, kThumbPc);
@@ -3062,7 +3144,9 @@ void testSwiException() {
         DUET_CHECK(cpu.cpsr() == before);
     }
 
-    // The Thumb permanently-undefined 0xDE** encoding is not an exception.
+    // The Thumb permanently-undefined 0xDE** encoding takes the Undefined
+    // Instruction trap, not the SWI vector: LR_und = instruction + 2, the
+    // mode becomes Undefined, and SPSR_und captures the old CPSR with T set.
     {
         Cpu cpu(CpuModel::Arm946eS);
         TestBus bus;
@@ -3070,12 +3154,13 @@ void testSwiException() {
         cpu.setReg(14u, 0x44444444u);
         const std::uint32_t before = cpu.cpsr();
         bus.write16(kThumbPc, 0xDE00u);
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.pc() == kThumbPc);
-        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
-        DUET_CHECK(cpu.reg(14u) == 0x44444444u);
-        DUET_CHECK(cpu.cpsr() == before);
-        DUET_CHECK(cpu.isThumb());
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0xFFFF0004u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Undefined);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.reg(14u) == kThumbPc + 2u);
+        DUET_CHECK(cpu.spsr() == before);
+        DUET_CHECK(cpu.cpsr() == ((before & ~(kCpsrModeMask | kCpsrT)) | modeBits(0x1Bu) | kCpsrI));
     }
 }
 
@@ -3171,6 +3256,1687 @@ void testInterworkingProgram() {
     DUET_CHECK(cpu.reg(0u) == 16u);
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 4: ARM946E-S CP15, undefined instructions, and interrupt entry.
+// ---------------------------------------------------------------------------
+
+struct PureSnapshot {
+    std::uint32_t pc = 0u;
+    std::uint32_t cpsr = 0u;
+    std::array<std::uint32_t, 16> regs{};
+};
+
+PureSnapshot capture(const Cpu& cpu) {
+    PureSnapshot s;
+    s.pc = cpu.pc();
+    s.cpsr = cpu.cpsr();
+    for (std::uint8_t i = 0u; i < 16u; ++i) {
+        s.regs[i] = cpu.reg(i);
+    }
+    return s;
+}
+
+void expectPureUnchanged(const Cpu& cpu, const PureSnapshot& s) {
+    DUET_CHECK(cpu.pc() == s.pc);
+    DUET_CHECK(cpu.cpsr() == s.cpsr);
+    for (std::uint8_t i = 0u; i < 16u; ++i) {
+        DUET_CHECK(cpu.reg(i) == s.regs[i]);
+    }
+}
+
+// CPSR after exception entry: mode switched, T cleared, I set, F set for FIQ
+// and preserved for every other exception, condition flags preserved.
+std::uint32_t entryCpsr(std::uint32_t oldCpsr, ProcessorMode mode) {
+    std::uint32_t value = (oldCpsr & ~(kCpsrModeMask | kCpsrT | kCpsrI | kCpsrF)) |
+                          static_cast<std::uint32_t>(mode) | kCpsrI;
+    if (mode == ProcessorMode::Fiq) {
+        value |= kCpsrF;
+    } else {
+        value |= oldCpsr & kCpsrF;
+    }
+    return value;
+}
+
+// Checks a taken exception entry against the pre-exception snapshot: target
+// mode, ARM state, vector, LR_<mode> = returnAddress, SPSR_<mode> = old CPSR,
+// CPSR per entryCpsr, and the shared low registers unchanged. For FIQ entry
+// only R0-R7 are shared with the interrupted mode; the FIQ bank is checked
+// separately by the caller. Interrupting FIQ mode with another exception
+// likewise only shares R0-R7, which the caller selects by passing
+// sharedRegs = 8 (0 selects the default for the target mode).
+void expectEntry(const Cpu& cpu, const PureSnapshot& before, ProcessorMode mode,
+                 std::uint32_t vector, std::uint32_t returnAddress,
+                 std::uint8_t sharedRegs = 0u) {
+    DUET_CHECK(cpu.mode() == mode);
+    DUET_CHECK(!cpu.isThumb());
+    DUET_CHECK(cpu.pc() == vector);
+    DUET_CHECK(cpu.cpsr() == entryCpsr(before.cpsr, mode));
+    DUET_CHECK(cpu.reg(14u) == returnAddress);
+    DUET_CHECK(cpu.spsr() == before.cpsr);
+    const std::uint8_t sharedCount =
+        sharedRegs != 0u ? sharedRegs : (mode == ProcessorMode::Fiq ? 8u : 13u);
+    for (std::uint8_t i = 0u; i < sharedCount; ++i) {
+        DUET_CHECK(cpu.reg(i) == before.regs[i]);
+    }
+}
+
+// Exception vector address under the reset CP15 state: ARM7TDMI always uses
+// the low vectors; ARM946E-S resets with c1.V = 1 and uses the high vectors.
+std::uint32_t resetVector(CpuModel model, std::uint32_t offset) {
+    return (model == CpuModel::Arm946eS ? 0xFFFF0000u : 0x00000000u) + offset;
+}
+
+// CP15 test programs live well above the reset TCM windows (ITCM covers
+// 0x00000000-0x00007FFF and DTCM 0x00000000-0x00003FFF at reset), so enabling
+// TCMs in these tests never diverts the fetch stream into the TCM arrays.
+constexpr std::uint32_t kCp15Code = 0x02000000u;
+
+void runArmInstruction(Cpu& cpu, TestBus& bus, std::uint32_t instruction) {
+    bus.write32(cpu.pc(), instruction);
+    const std::uint32_t before = cpu.pc();
+    DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+    DUET_CHECK(cpu.pc() == before + 4u);
+}
+
+std::uint32_t readCp15(Cpu& cpu, TestBus& bus, std::uint32_t rd, std::uint32_t crn,
+                       std::uint32_t crm, std::uint32_t opc2) {
+    cpu.setReg(static_cast<std::uint8_t>(rd), 0xDEADBEEFu);
+    runArmInstruction(cpu, bus, duet::test::mrcP15(rd, crn, crm, opc2));
+    return cpu.reg(static_cast<std::uint8_t>(rd));
+}
+
+void writeCp15(Cpu& cpu, TestBus& bus, std::uint32_t rd, std::uint32_t crn, std::uint32_t crm,
+               std::uint32_t opc2, std::uint32_t value) {
+    cpu.setReg(static_cast<std::uint8_t>(rd), value);
+    runArmInstruction(cpu, bus, duet::test::mcrP15(rd, crn, crm, opc2));
+}
+
+// A refused CP15 encoding (UNPREDICTABLE form or unimplemented register/op)
+// returns Unimplemented and leaves every register, CPSR, and the PC unchanged.
+void expectCp15Refused(Cpu& cpu, TestBus& bus, std::uint32_t instruction) {
+    bus.write32(cpu.pc(), instruction);
+    const PureSnapshot before = capture(cpu);
+    DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+    expectPureUnchanged(cpu, before);
+}
+
+// An encoding that is UNDEFINED takes the Undefined Instruction exception.
+void expectCp15Undefined(Cpu& cpu, TestBus& bus, std::uint32_t instruction, CpuModel model) {
+    bus.write32(cpu.pc(), instruction);
+    const PureSnapshot before = capture(cpu);
+    DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+    expectEntry(cpu, before, ProcessorMode::Undefined, resetVector(model, 0x04u), before.pc + 4u);
+}
+
+void testCp15EncodingGoldens() {
+    DUET_CHECK((duet::test::mrcP15(0u, 0u, 0u, 0u) == 0xEE100F10u));
+    DUET_CHECK((duet::test::mrcP15(1u, 1u, 0u, 0u) == 0xEE111F10u));
+    DUET_CHECK((duet::test::mrcP15(2u, 0u, 0u, 1u) == 0xEE102F30u));
+    DUET_CHECK((duet::test::mrcP15(3u, 1u, 0u, 0u) == 0xEE113F10u));
+    DUET_CHECK((duet::test::mcrP15(0u, 1u, 0u, 0u) == 0xEE010F10u));
+    DUET_CHECK((duet::test::mcrP15(0u, 7u, 5u, 0u) == 0xEE070F15u));
+    DUET_CHECK((duet::test::mcrP15(0u, 7u, 6u, 0u) == 0xEE070F16u));
+    // L = 0 (MCR), CRm = 6, opcode_2 = 1: invalidate D-cache line by MVA.
+    DUET_CHECK((duet::test::mcrP15(0u, 7u, 6u, 1u) == 0xEE070F36u));
+    DUET_CHECK((duet::test::mcrP15(0u, 7u, 10u, 4u) == 0xEE070F9Au));
+    DUET_CHECK((duet::test::mcrP15(0u, 7u, 0u, 4u) == 0xEE070F90u));
+    DUET_CHECK((duet::test::mcrP15(0u, 9u, 1u, 0u) == 0xEE090F11u));
+    DUET_CHECK((duet::test::mcrP15(5u, 7u, 10u, 2u) == 0xEE075F5Au));
+    // Condition and opcode_1 fields land in bits 31:28 and 23:21.
+    DUET_CHECK((duet::test::mrcP15(4u, 0u, 0u, 0u, 0x0u) == 0x0E104F10u));
+    DUET_CHECK((duet::test::mrcP15(0u, 0u, 0u, 0u, 0xEu, 3u) == 0xEE700F10u));
+    DUET_CHECK((duet::test::coprocessorTransfer(0xEu, true, 0u, 3u, 1u, 10u, 0u, 0u) ==
+                0xEE113A10u));
+    // c15, c8, 2 legacy Wait For Interrupt encoding.
+    DUET_CHECK((duet::test::mcrP15(0u, 15u, 8u, 2u) == 0xEE0F0F58u));
+}
+
+void testCp15PrivilegedAccess() {
+    const ProcessorMode modes[] = {
+        ProcessorMode::Supervisor, ProcessorMode::Irq,       ProcessorMode::Fiq,
+        ProcessorMode::Abort,      ProcessorMode::Undefined, ProcessorMode::System,
+    };
+
+    std::size_t modeIndex = 0u;
+    for (const ProcessorMode mode : modes) {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        const std::uint32_t flags = (modeIndex % 2u == 0u) ? allFlags : 0u;
+        const std::uint32_t modeCpsr =
+            flags | kCpsrI | kCpsrF | modeBits(static_cast<std::uint32_t>(mode));
+        cpu.setCpsr(modeCpsr);
+        cpu.setPc(kCp15Code);
+        if (mode != ProcessorMode::System) {
+            cpu.setSpsr(allFlags | modeBits(0x13u));
+        }
+        for (std::uint8_t i = 0u; i < 15u; ++i) {
+            cpu.setReg(i, 0x100u + i);
+        }
+        cpu.setReg(1u, 0x22222222u);
+        cpu.setReg(5u, 0xDEADBEEFu);
+        cpu.setReg(6u, 0xDEADBEEFu);
+        cpu.setReg(7u, 0xDEADBEEFu);
+
+        // MRC p15,0,R5,c0,c0,0: main ID into R5 only.
+        const std::uint32_t spsrBefore = cpu.spsr();
+        bus.write32(cpu.pc(), duet::test::mrcP15(5u, 0u, 0u, 0u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kCp15Code + 4u);
+        DUET_CHECK(cpu.reg(5u) == 0x41059461u);
+        DUET_CHECK(cpu.cpsr() == modeCpsr);
+        DUET_CHECK(cpu.spsr() == spsrBefore);
+        for (std::uint8_t i = 0u; i < 15u; ++i) {
+            if (i != 5u) {
+                std::uint32_t expected = 0x100u + i;
+                if (i == 1u) {
+                    expected = 0x22222222u;
+                } else if (i == 6u || i == 7u) {
+                    expected = 0xDEADBEEFu;
+                }
+                DUET_CHECK(cpu.reg(i) == expected);
+            }
+        }
+
+        // Cache type and TCM size registers.
+        DUET_CHECK(readCp15(cpu, bus, 6u, 0u, 0u, 1u) == 0x0F0D2112u);
+        DUET_CHECK(readCp15(cpu, bus, 7u, 0u, 0u, 2u) == 0x00140180u);
+
+        // MCR writes the CP15 register and never modifies Rd.
+        cpu.setReg(1u, 0x12345678u);
+        writeCp15(cpu, bus, 1u, 13u, 0u, 1u, 0x12345678u);
+        DUET_CHECK(cpu.reg(1u) == 0x12345678u);
+        DUET_CHECK(readCp15(cpu, bus, 2u, 13u, 0u, 1u) == 0x12345678u);
+        // MRC reads the CP15 register and never modifies it: reading twice
+        // returns the same value, and the source register is unaffected.
+        cpu.setReg(3u, 0x33333333u);
+        DUET_CHECK(readCp15(cpu, bus, 2u, 13u, 0u, 1u) == 0x12345678u);
+        DUET_CHECK(cpu.reg(3u) == 0x33333333u);
+
+        // c2 write then read: Rd keeps its value, flags/mode unchanged.
+        cpu.setReg(1u, 0xA5A5A5A5u);
+        writeCp15(cpu, bus, 1u, 2u, 0u, 0u, 0xA5u);
+        DUET_CHECK(cpu.reg(1u) == 0xA5u);
+        DUET_CHECK(readCp15(cpu, bus, 2u, 2u, 0u, 0u) == 0xA5u);
+        DUET_CHECK(cpu.cpsr() == modeCpsr);
+
+        ++modeIndex;
+    }
+}
+
+void testCp15RegisterOperands() {
+    // Every general-purpose register R0-R14 is a legal Rd for MRC, with all
+    // flags set and all flags clear, writing only that register.
+    for (const std::uint32_t flags : {allFlags, std::uint32_t{0u}}) {
+        for (std::uint32_t rd = 0u; rd < 15u; ++rd) {
+            Cpu cpu(CpuModel::Arm946eS);
+            TestBus bus;
+            cpu.setCpsr(flags | kCpsrI | modeBits(0x13u));
+            cpu.setPc(kCp15Code);
+            for (std::uint8_t i = 0u; i < 15u; ++i) {
+                cpu.setReg(i, 0x5000u + i);
+            }
+            bus.write32(kCp15Code, duet::test::mrcP15(rd, 0u, 0u, 1u));
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.pc() == kCp15Code + 4u);
+            DUET_CHECK(cpu.cpsr() == (flags | kCpsrI | modeBits(0x13u)));
+            for (std::uint8_t i = 0u; i < 15u; ++i) {
+                if (i == rd) {
+                    DUET_CHECK(cpu.reg(i) == 0x0F0D2112u);
+                } else {
+                    DUET_CHECK(cpu.reg(i) == static_cast<std::uint32_t>(0x5000u + i));
+                }
+            }
+        }
+    }
+
+    // MCR: only bit 20 selects read vs write. With L = 0 the CP15 register is
+    // written, while Rd and the flags are untouched even for Rd = R14.
+    for (const std::uint32_t flags : {allFlags, std::uint32_t{0u}}) {
+        for (const std::uint32_t rd : {0u, 7u, 13u, 14u}) {
+            Cpu cpu(CpuModel::Arm946eS);
+            TestBus bus;
+            cpu.setCpsr(flags | kCpsrI | modeBits(0x13u));
+            cpu.setPc(kCp15Code);
+            for (std::uint8_t i = 0u; i < 15u; ++i) {
+                cpu.setReg(i, 0x7000u + i);
+            }
+            const std::uint32_t value = 0x11110000u + rd;
+            cpu.setReg(static_cast<std::uint8_t>(rd), value);
+            bus.write32(kCp15Code, duet::test::mcrP15(rd, 13u, 1u, 1u));
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.pc() == kCp15Code + 4u);
+            DUET_CHECK(cpu.cpsr() == (flags | kCpsrI | modeBits(0x13u)));
+            for (std::uint8_t i = 0u; i < 15u; ++i) {
+                DUET_CHECK(cpu.reg(i) ==
+                           (i == rd ? value : static_cast<std::uint32_t>(0x7000u + i)));
+            }
+            // Read back the instruction process ID: the MCR wrote it.
+            DUET_CHECK(readCp15(cpu, bus, 13u, 13u, 1u, 1u) == value);
+        }
+    }
+}
+
+void testCp15ConditionAndUserMode() {
+    // A failed condition makes a CP15 ARM instruction a NOP, privileged or not.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        Cpu cpu(model);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kArmPc);
+        setFlags(cpu, false, false, false, false);  // Z clear: EQ fails.
+        cpu.setReg(0u, 0xFFFFFFFFu);
+        const PureSnapshot before = capture(cpu);
+        bus.write32(kArmPc, duet::test::mrcP15(0u, 0u, 0u, 0u, 0x0u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.reg(0u) == 0xFFFFFFFFu);
+        DUET_CHECK(cpu.cpsr() == before.cpsr);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+
+        bus.write32(kArmPc + 4u, duet::test::mcrP15(0u, 1u, 0u, 0u, 0x0u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 8u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.cpsr() == before.cpsr);
+
+        // EQ with Z set: the condition passes, but a CP15 MRC/MCR is only
+        // accepted with condition AL. Every other passing condition is
+        // refused as UNPREDICTABLE on both models, before the ARM7TDMI
+        // no-CP15 check, leaving all state unchanged.
+        setFlags(cpu, false, true, false, false);
+        bus.write32(kArmPc + 8u, duet::test::mrcP15(0u, 0u, 0u, 0u, 0x0u));
+        const PureSnapshot beforePass = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        expectPureUnchanged(cpu, beforePass);
+    }
+
+    // ARM7TDMI with condition AL: the encoding is UNDEFINED (no CP15) and
+    // takes the Undefined Instruction exception.
+    {
+        Cpu cpu(CpuModel::Arm7Tdmi);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kArmPc);
+        bus.write32(kArmPc, duet::test::mrcP15(0u, 0u, 0u, 0u));
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Undefined, 0x00000004u, kArmPc + 4u);
+    }
+
+    // ARM946E-S User mode: every CP15 access is UNDEFINED, not Unimplemented
+    // and not silently executed. I is clear in the pre-exception User state
+    // and F is tested both ways.
+    const std::uint32_t cases[] = {
+        duet::test::mrcP15(0u, 0u, 0u, 0u),
+        duet::test::mrcP15(3u, 1u, 0u, 0u),
+        duet::test::mcrP15(0u, 1u, 0u, 0u),
+        duet::test::mcrP15(1u, 13u, 0u, 1u),
+        duet::test::mcrP15(2u, 7u, 6u, 0u),
+        duet::test::mrcP15(4u, 2u, 0u, 0u),
+    };
+
+    for (const bool fiqMasked : {false, true}) {
+        for (const std::uint32_t instruction : cases) {
+            Cpu cpu(CpuModel::Arm946eS);
+            TestBus bus;
+            cpu.setCpsr(allFlags | (fiqMasked ? kCpsrF : 0u) | modeBits(0x10u));
+            cpu.setPc(kArmPc);
+            cpu.setReg(0u, 0xFFFFFFFFu);
+            cpu.setReg(1u, 0xFFFFFFFFu);
+            cpu.setReg(2u, 0xFFFFFFFFu);
+            cpu.setReg(3u, 0xDEADBEEFu);
+            cpu.setReg(4u, 0x44444444u);
+            cpu.setReg(14u, 0x11111111u);  // User LR.
+            bus.write32(kArmPc, instruction);
+            const PureSnapshot before = capture(cpu);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            expectEntry(cpu, before, ProcessorMode::Undefined, 0xFFFF0004u, kArmPc + 4u);
+            DUET_CHECK(cpu.reg(0u) == 0xFFFFFFFFu);
+            DUET_CHECK(cpu.reg(3u) == 0xDEADBEEFu);
+            DUET_CHECK((cpu.cpsr() & kCpsrI) != 0u);
+            DUET_CHECK(((cpu.cpsr() & kCpsrF) != 0u) == fiqMasked);
+
+            // The pre-exception User bank (SP/LR) is intact.
+            setMode(cpu, ProcessorMode::User);
+            DUET_CHECK(cpu.reg(14u) == 0x11111111u);
+        }
+    }
+
+    // A User-mode CP15 MCR that would be accepted in a privileged mode must
+    // leave the CP15 register untouched: run it in User mode, then read c1
+    // back from Supervisor mode and see the reset value.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(modeBits(0x10u));  // User, ARM, I clear.
+        cpu.setPc(kArmPc);
+        cpu.setReg(0u, 0xFFFFFFFFu);
+        bus.write32(kArmPc, duet::test::mcrP15(0u, 1u, 0u, 0u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Undefined);
+        DUET_CHECK(cpu.pc() == 0xFFFF0004u);
+
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kCp15Code);
+        DUET_CHECK(readCp15(cpu, bus, 1u, 1u, 0u, 0u) == 0x00002078u);
+        DUET_CHECK(readCp15(cpu, bus, 2u, 2u, 0u, 0u) == 0u);
+    }
+}
+
+void testCp15Arm7Undefined() {
+    // The ARM7TDMI has no CP15: every MRC/MCR p15 is UNDEFINED in every mode,
+    // with low vectors and the standard Undefined mode entry state.
+    const ProcessorMode modes[] = {
+        ProcessorMode::Supervisor, ProcessorMode::System, ProcessorMode::User,
+        ProcessorMode::Irq,        ProcessorMode::Fiq,    ProcessorMode::Abort,
+        ProcessorMode::Undefined,
+    };
+    const std::uint32_t encodings[] = {
+        duet::test::mrcP15(0u, 0u, 0u, 0u),
+        duet::test::mcrP15(0u, 1u, 0u, 0u),
+        duet::test::mrcP15(1u, 1u, 0u, 0u),
+        duet::test::mcrP15(0u, 7u, 5u, 0u),
+        duet::test::mrcP15(2u, 0u, 0u, 1u),
+    };
+
+    for (const ProcessorMode mode : modes) {
+        for (const std::uint32_t instruction : encodings) {
+            for (const bool fiqMasked : {false, true}) {
+                Cpu cpu(CpuModel::Arm7Tdmi);
+                TestBus bus;
+                cpu.setCpsr(allFlags | (fiqMasked ? kCpsrF : 0u) |
+                            modeBits(static_cast<std::uint32_t>(mode)));
+                cpu.setPc(kArmPc);
+                cpu.setReg(0u, 0xFFFFFFFFu);
+                cpu.setReg(1u, 0xFFFFFFFFu);
+                cpu.setReg(2u, 0x22222222u);
+                bus.write32(kArmPc, instruction);
+                const PureSnapshot before = capture(cpu);
+
+                DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+                expectEntry(cpu, before, ProcessorMode::Undefined, 0x00000004u, kArmPc + 4u);
+                DUET_CHECK(cpu.reg(0u) == 0xFFFFFFFFu);
+                DUET_CHECK(cpu.reg(2u) == 0x22222222u);
+            }
+        }
+    }
+}
+
+void testCp15UndefinedEncodings() {
+    // Coprocessors other than CP15 do not exist: MRC/MCR to them is UNDEFINED
+    // on both models in privileged modes.
+    const std::uint32_t otherCoprocessors[] = {0u, 1u, 8u, 10u, 14u};
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        for (const std::uint32_t cp : otherCoprocessors) {
+            for (const bool read : {false, true}) {
+                Cpu cpu(model);
+                TestBus bus;
+                setArmState(cpu, kArmPc);
+                cpu.setReg(0u, 0xDEADBEEFu);
+                cpu.setReg(3u, 0x33333333u);
+                expectCp15Undefined(
+                    cpu, bus,
+                    duet::test::coprocessorTransfer(0xEu, read, 0u, 0u, 2u, cp, 0u, 0u), model);
+                DUET_CHECK(cpu.reg(0u) == 0xDEADBEEFu);
+                DUET_CHECK(cpu.reg(3u) == 0x33333333u);
+            }
+        }
+
+        // CDP, LDC, STC, MCRR, MRRC and coprocessor-space words with bit 4
+        // clear are not MRC/MCR and are UNDEFINED even when they name CP15.
+        const std::uint32_t undefinedWords[] = {
+            0xEE000F00u,  // CDP p15, 0, c0, c0, c0, 0
+            0xED900F00u,  // LDC p15, c0, [r0]
+            0xED800F00u,  // STC p15, c0, [r0]
+            0xEC400F00u,  // MCRR p15, 0, r0, r0, c0
+            0xEC500F00u,  // MRRC p15, 0, r0, r0, c0
+            0xEE110E00u,  // MRC space with bit 4 clear (unallocated)
+            0xEE110E10u,  // MRC with coprocessor number 14 (bit 4 set)
+            0xEE000000u,  // all-zero coprocessor-space word
+        };
+        for (const std::uint32_t instruction : undefinedWords) {
+            Cpu cpu(model);
+            TestBus bus;
+            setArmState(cpu, kArmPc);
+            cpu.setReg(0u, 0xDEADBEEFu);
+            cpu.setReg(3u, 0x33333333u);
+            expectCp15Undefined(cpu, bus, instruction, model);
+            DUET_CHECK(cpu.reg(0u) == 0xDEADBEEFu);
+            DUET_CHECK(cpu.reg(3u) == 0x33333333u);
+        }
+    }
+
+    // Sanity: the same space on ARM946E-S SVC executes CP15 as expected.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        DUET_CHECK(readCp15(cpu, bus, 4u, 0u, 0u, 0u) == 0x41059461u);
+    }
+}
+
+void testCp15RefusedRegisters() {
+    // Every unimplemented or UNPREDICTABLE CP15 operand form returns
+    // Unimplemented with no architectural state change, on both reads and
+    // writes. After all refusals the implemented registers still hold their
+    // reset values.
+    Cpu cpu(CpuModel::Arm946eS);
+    TestBus bus;
+    cpu.setCpsr(modeBits(0x13u));
+    cpu.setPc(kCp15Code);
+    cpu.setReg(0u, 0xCAFEBABEu);
+
+    // Passing conditions other than AL are refused, including the
+    // unconditional 0xF space.
+    setFlags(cpu, true, true, true, true);  // Z set: EQ is true.
+    expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 0u, 0u, 0u, 0xAu));
+    expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 1u, 0u, 0u, 0xAu));
+    expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 0u, 0u, 0u, 0xFu));
+    expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 1u, 0u, 0u, 0xFu));
+
+    // Rd = R15 is UNPREDICTABLE for both MRC and MCR, including cache and
+    // TCM operations where it would act as an implicit operand.
+    expectCp15Refused(cpu, bus, duet::test::mrcP15(15u, 0u, 0u, 0u));
+    expectCp15Refused(cpu, bus, duet::test::mrcP15(15u, 1u, 0u, 0u));
+    expectCp15Refused(cpu, bus, duet::test::mcrP15(15u, 1u, 0u, 0u));
+    expectCp15Refused(cpu, bus, duet::test::mcrP15(15u, 7u, 5u, 0u));
+    expectCp15Refused(cpu, bus, duet::test::mcrP15(15u, 7u, 6u, 0u));
+    expectCp15Refused(cpu, bus, duet::test::mcrP15(15u, 7u, 10u, 1u));
+    expectCp15Refused(cpu, bus, duet::test::mcrP15(15u, 9u, 1u, 0u));
+    expectCp15Refused(cpu, bus, duet::test::mcrP15(15u, 13u, 0u, 1u));
+
+    // Only opcode_1 == 0 is implemented.
+    for (const std::uint32_t opcode1 : {1u, 3u, 7u}) {
+        expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 0u, 0u, 0u, 0xEu, opcode1));
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 1u, 0u, 0u, 0xEu, opcode1));
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 7u, 5u, 0u, 0xEu, opcode1));
+    }
+
+    // c0: writes are refused for every opcode_2; reads are refused for every
+    // non-zero CRm.
+    for (std::uint32_t opcode2 = 0u; opcode2 < 8u; ++opcode2) {
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 0u, 0u, opcode2));
+    }
+    for (std::uint32_t crm = 1u; crm < 16u; ++crm) {
+        for (std::uint32_t opcode2 = 0u; opcode2 < 4u; ++opcode2) {
+            expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 0u, crm, opcode2));
+        }
+    }
+
+    // c1: CRm and opcode_2 must both be zero.
+    for (const std::uint32_t crm : {1u, 15u}) {
+        expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 1u, crm, 0u));
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 1u, crm, 0u));
+    }
+    for (std::uint32_t opcode2 = 1u; opcode2 < 8u; ++opcode2) {
+        expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 1u, 0u, opcode2));
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 1u, 0u, opcode2));
+    }
+
+    // c2 / c3: CRm must be zero; opcode_2 is 0/1 for c2 and 0 for c3.
+    for (const std::uint32_t crm : {1u, 15u}) {
+        for (const std::uint32_t opcode2 : {0u, 1u}) {
+            expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 2u, crm, opcode2));
+            expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 2u, crm, opcode2));
+        }
+        expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 3u, crm, 0u));
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 3u, crm, 0u));
+    }
+    for (std::uint32_t opcode2 = 2u; opcode2 < 8u; ++opcode2) {
+        expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 2u, 0u, opcode2));
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 2u, 0u, opcode2));
+    }
+    for (std::uint32_t opcode2 = 1u; opcode2 < 8u; ++opcode2) {
+        expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 3u, 0u, opcode2));
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 3u, 0u, opcode2));
+    }
+
+    // c5: CRm must be zero; opcode_2 is 0..3.
+    for (const std::uint32_t crm : {1u, 15u}) {
+        for (std::uint32_t opcode2 = 0u; opcode2 < 4u; ++opcode2) {
+            expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 5u, crm, opcode2));
+            expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 5u, crm, opcode2));
+        }
+    }
+    for (std::uint32_t opcode2 = 4u; opcode2 < 8u; ++opcode2) {
+        expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 5u, 0u, opcode2));
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 5u, 0u, opcode2));
+    }
+
+    // c6: CRm is 0..7. Reads accept opcode_2 0 and 1; writes accept only 0.
+    for (const std::uint32_t crm : {8u, 15u}) {
+        for (const std::uint32_t opcode2 : {0u, 1u}) {
+            expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 6u, crm, opcode2));
+            expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 6u, crm, opcode2));
+        }
+    }
+    for (std::uint32_t opcode2 = 2u; opcode2 < 8u; ++opcode2) {
+        expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 6u, 0u, opcode2));
+    }
+    for (std::uint32_t opcode2 = 1u; opcode2 < 8u; ++opcode2) {
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 6u, 0u, opcode2));
+    }
+
+    // c9: only CRm == 1 (region register) with opcode_2 0 (DTCM) or 1 (ITCM)
+    // exists; lockdown encodings are refused.
+    for (const std::uint32_t crm : {0u, 2u, 15u}) {
+        for (const std::uint32_t opcode2 : {0u, 1u}) {
+            expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 9u, crm, opcode2));
+            expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 9u, crm, opcode2));
+        }
+    }
+    for (std::uint32_t opcode2 = 2u; opcode2 < 8u; ++opcode2) {
+        expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 9u, 1u, opcode2));
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 9u, 1u, opcode2));
+    }
+
+    // c13: opcode_2 must be 1; CRm is 0 (data) or 1 (instruction).
+    for (std::uint32_t opcode2 = 0u; opcode2 < 8u; ++opcode2) {
+        if (opcode2 == 1u) {
+            continue;
+        }
+        expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 13u, 0u, opcode2));
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 13u, 0u, opcode2));
+    }
+    for (std::uint32_t crm = 2u; crm < 16u; ++crm) {
+        expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 13u, crm, 1u));
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 13u, crm, 1u));
+    }
+
+    // Unimplemented CRn values: 4, 8, 10, 11, 12, 14 (c15 is special).
+    for (const std::uint32_t crn : {4u, 8u, 10u, 11u, 12u, 14u}) {
+        for (std::uint32_t crm = 0u; crm < 16u; crm += 5u) {
+            for (std::uint32_t opcode2 = 0u; opcode2 < 8u; opcode2 += 3u) {
+                expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, crn, crm, opcode2));
+                expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, crn, crm, opcode2));
+            }
+        }
+    }
+
+    // c15: every read is refused, and every write is refused except the one
+    // legacy WFI encoding (c15, c8, 2) tested with the cache operations.
+    for (std::uint32_t crm = 0u; crm < 16u; ++crm) {
+        for (std::uint32_t opcode2 = 0u; opcode2 < 8u; ++opcode2) {
+            expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 15u, crm, opcode2));
+            if (!(crm == 8u && opcode2 == 2u)) {
+                expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 15u, crm, opcode2));
+            }
+        }
+    }
+
+    // Nothing leaked into the implemented registers.
+    DUET_CHECK(readCp15(cpu, bus, 1u, 1u, 0u, 0u) == 0x00002078u);
+    DUET_CHECK(readCp15(cpu, bus, 2u, 2u, 0u, 0u) == 0u);
+    DUET_CHECK(readCp15(cpu, bus, 2u, 2u, 0u, 1u) == 0u);
+    DUET_CHECK(readCp15(cpu, bus, 3u, 3u, 0u, 0u) == 0u);
+    for (std::uint32_t opcode2 = 0u; opcode2 < 4u; ++opcode2) {
+        DUET_CHECK(readCp15(cpu, bus, 4u, 5u, 0u, opcode2) == 0u);
+    }
+    for (std::uint32_t crm = 0u; crm < 8u; ++crm) {
+        DUET_CHECK(readCp15(cpu, bus, 5u, 6u, crm, 0u) == 0u);
+        DUET_CHECK(readCp15(cpu, bus, 5u, 6u, crm, 1u) == 0u);
+    }
+    DUET_CHECK(readCp15(cpu, bus, 6u, 9u, 1u, 0u) == 0x0Au);
+    DUET_CHECK(readCp15(cpu, bus, 7u, 9u, 1u, 1u) == 0x0Cu);
+    DUET_CHECK(readCp15(cpu, bus, 8u, 13u, 0u, 1u) == 0u);
+    DUET_CHECK(readCp15(cpu, bus, 9u, 13u, 1u, 1u) == 0u);
+}
+
+void testCp15RefusedCacheOps() {
+    Cpu cpu(CpuModel::Arm946eS);
+    TestBus bus;
+    cpu.setCpsr(modeBits(0x13u));
+    cpu.setPc(kCp15Code);
+    cpu.setReg(0u, 0x02100000u);
+
+    // No c7 read operation exists.
+    for (std::uint32_t crm = 0u; crm < 16u; ++crm) {
+        for (std::uint32_t opcode2 = 0u; opcode2 < 8u; ++opcode2) {
+            expectCp15Refused(cpu, bus, duet::test::mrcP15(0u, 7u, crm, opcode2));
+        }
+    }
+
+    // Cache-operation encodings that are not implemented are refused.
+    const std::pair<std::uint32_t, std::uint32_t> invalidOps[] = {
+        {7u, 0u},  {10u, 0u}, {14u, 0u}, {5u, 2u},  {6u, 2u},  {10u, 3u},
+        {11u, 0u}, {11u, 1u}, {13u, 0u}, {14u, 3u}, {5u, 4u},  {0u, 0u},
+        {13u, 2u}, {15u, 1u}, {0u, 1u},  {5u, 3u},  {6u, 3u},  {13u, 3u},
+        {10u, 5u}, {14u, 5u}, {0u, 5u},  {0u, 3u},  {6u, 5u},  {14u, 7u},
+    };
+    for (const auto& op : invalidOps) {
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 7u, op.first, op.second));
+    }
+
+    // Every implemented cache maintenance encoding is accepted; with caches
+    // disabled they are inert. A range of operands covers unaligned MVAs,
+    // out-of-range set/way selectors, and reserved bits.
+    const std::pair<std::uint32_t, std::uint32_t> validOps[] = {
+        {5u, 0u},  {5u, 1u},  {13u, 1u}, {6u, 0u},  {6u, 1u},  {10u, 1u},
+        {14u, 1u}, {10u, 2u}, {14u, 2u}, {10u, 4u}, {0u, 4u},
+    };
+    const std::uint32_t operands[] = {0u, 0x02100000u, 0xFFFFFFFFu, 0x0000001Fu};
+    for (const auto& op : validOps) {
+        for (const std::uint32_t operand : operands) {
+            cpu.setReg(0u, operand);
+            runArmInstruction(cpu, bus, duet::test::mcrP15(0u, 7u, op.first, op.second));
+            DUET_CHECK(cpu.reg(0u) == operand);
+        }
+    }
+
+    // Legacy WFI (c15, c8, 2) is accepted as a NOP.
+    cpu.setReg(0u, 0xDEADBEEFu);
+    writeCp15(cpu, bus, 0u, 15u, 8u, 2u, 0u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 1u, 0u, 0u) == 0x00002078u);
+    DUET_CHECK(cpu.cpsr() == modeBits(0x13u));
+}
+
+void testCp15RegisterMasks() {
+    Cpu cpu(CpuModel::Arm946eS);
+    TestBus bus;
+    cpu.setCpsr(modeBits(0x13u));
+    cpu.setPc(kCp15Code);
+    cpu.setReg(0u, 0xCAFEBABEu);
+
+    // c1: reset value, write masks, and every writable bit individually.
+    // Bits 3..6 read as one (SBO); all other bits outside the mask read zero.
+    DUET_CHECK(readCp15(cpu, bus, 1u, 1u, 0u, 0u) == 0x00002078u);
+    writeCp15(cpu, bus, 0u, 1u, 0u, 0u, 0xFFFFFFFFu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 1u, 0u, 0u) == 0x000FF0FDu);
+    writeCp15(cpu, bus, 0u, 1u, 0u, 0u, 0x00000000u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 1u, 0u, 0u) == 0x00000078u);
+    const std::uint32_t controlBits[] = {0u, 2u, 7u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u};
+    for (const std::uint32_t bit : controlBits) {
+        writeCp15(cpu, bus, 0u, 1u, 0u, 0u, 1u << bit);
+        DUET_CHECK(readCp15(cpu, bus, 1u, 1u, 0u, 0u) == (((1u << bit) & 0x000FF085u) | 0x78u));
+    }
+    // Non-writable bits alone leave only the SBO bits set.
+    writeCp15(cpu, bus, 0u, 1u, 0u, 0u, 0xFFFFF000u & ~0x000FF000u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 1u, 0u, 0u) == 0x00000078u);
+    writeCp15(cpu, bus, 0u, 1u, 0u, 0u, 0x00002078u);  // Restore V = 1.
+
+    // c2: independent 8-bit data / instruction bitmaps.
+    writeCp15(cpu, bus, 0u, 2u, 0u, 0u, 0x1A5u);
+    writeCp15(cpu, bus, 0u, 2u, 0u, 1u, 0xFFFFFFFFu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 2u, 0u, 0u) == 0xA5u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 2u, 0u, 1u) == 0xFFu);
+    writeCp15(cpu, bus, 0u, 2u, 0u, 1u, 0x55AAu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 2u, 0u, 1u) == 0xAAu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 2u, 0u, 0u) == 0xA5u);
+
+    // c3: 8-bit bufferable bitmap, independent of c2.
+    writeCp15(cpu, bus, 0u, 3u, 0u, 0u, 0xFFFFFFFFu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 3u, 0u, 0u) == 0xFFu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 2u, 0u, 0u) == 0xA5u);
+    writeCp15(cpu, bus, 0u, 3u, 0u, 0u, 0x15A5u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 3u, 0u, 0u) == 0xA5u);
+
+    // c5: opcode_2 0/1 keep 16 bits; 2/3 keep all 32 bits.
+    writeCp15(cpu, bus, 0u, 5u, 0u, 0u, 0xAAAA5555u);
+    writeCp15(cpu, bus, 0u, 5u, 0u, 1u, 0xBBBB6666u);
+    writeCp15(cpu, bus, 0u, 5u, 0u, 2u, 0xCCCC7777u);
+    writeCp15(cpu, bus, 0u, 5u, 0u, 3u, 0xDDDD8888u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 5u, 0u, 0u) == 0x00005555u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 5u, 0u, 1u) == 0x00006666u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 5u, 0u, 2u) == 0xCCCC7777u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 5u, 0u, 3u) == 0xDDDD8888u);
+    writeCp15(cpu, bus, 0u, 5u, 0u, 0u, 0xFFFFFFFFu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 5u, 0u, 0u) == 0x0000FFFFu);
+
+    // c6: regions 0..7 store (base bits 31:12, size bits 5:1, enable bit 0);
+    // reads with opcode_2 0 and 1 both return the stored value. Regions stay
+    // disabled in this test so no access attributes change.
+    for (std::uint32_t crm = 0u; crm < 8u; ++crm) {
+        const std::uint32_t value = (0x10000000u + (crm << 12)) | (11u << 1) | 0xFC0u;
+        writeCp15(cpu, bus, 0u, 6u, crm, 0u, value);
+        const std::uint32_t expected = value & 0xFFFFF03Fu;
+        DUET_CHECK(readCp15(cpu, bus, 1u, 6u, crm, 0u) == expected);
+        DUET_CHECK(readCp15(cpu, bus, 1u, 6u, crm, 1u) == expected);
+    }
+    writeCp15(cpu, bus, 0u, 6u, 7u, 0u, 0xFFFFFFFFu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 6u, 7u, 0u) == 0xFFFFF03Fu);
+    for (std::uint32_t crm = 0u; crm < 8u; ++crm) {
+        writeCp15(cpu, bus, 0u, 6u, crm, 0u, 0u);
+        DUET_CHECK(readCp15(cpu, bus, 1u, 6u, crm, 0u) == 0u);
+    }
+
+    // c9: TCM region registers. Reset values: DTCM 16 KiB at 0 (N = 5), ITCM
+    // 32 KiB at 0 (N = 6), fixed base not stored.
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 0u) == 0x0Au);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 1u) == 0x0Cu);
+
+    // DTCM: 4 KiB at 0x02000000 (N = 11); low address bits below bit 12
+    // and other reserved bits are not stored.
+    writeCp15(cpu, bus, 0u, 9u, 1u, 0u, 0x02000FD6u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 0u) == 0x02000016u);
+    // DTCM: 1 GiB at 0xC0000000 (N = 21) ends exactly at 4 GiB.
+    writeCp15(cpu, bus, 0u, 9u, 1u, 0u, 0xC000002Au);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 0u) == 0xC000002Au);
+    // DTCM: 4 GiB at 0 (N = 23) is the largest and final legal area.
+    writeCp15(cpu, bus, 0u, 9u, 1u, 0u, 0x0000002Eu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 0u) == 0x0000002Eu);
+    writeCp15(cpu, bus, 0u, 9u, 1u, 0u, 0x0Au);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 0u) == 0x0Au);
+
+    // ITCM: base is fixed at zero; any base bits in the written value are
+    // refused, while ignored low bits are masked away.
+    writeCp15(cpu, bus, 0u, 9u, 1u, 1u, 0x00000FD6u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 1u) == (11u << 1));
+    writeCp15(cpu, bus, 0u, 9u, 1u, 1u, 0x2Eu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 1u) == 0x2Eu);
+    writeCp15(cpu, bus, 0u, 9u, 1u, 1u, 0x06u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 1u) == 0x06u);
+    writeCp15(cpu, bus, 0u, 9u, 1u, 1u, 0x0Cu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 1u) == 0x0Cu);
+
+    // Refused TCM writes: size below 4 KiB (N = 0..2), size above 4 GiB
+    // (N = 24..31), non-zero ITCM base, misaligned DTCM base, and a DTCM
+    // area that would wrap the 32-bit address space.
+    const std::uint32_t badSizes[] = {0x00u, 0x02u, 0x04u, 0x30u, 0x3Eu};
+    for (const std::uint32_t value : badSizes) {
+        for (std::uint32_t opcode2 = 0u; opcode2 < 2u; ++opcode2) {
+            cpu.setReg(0u, value);
+            expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 9u, 1u, opcode2));
+        }
+    }
+    struct TcmBad {
+        std::uint32_t opcode2;
+        std::uint32_t value;
+    };
+    const TcmBad badBases[] = {
+        {1u, 0x02000016u},  // ITCM with non-zero base.
+        {1u, 0x00010016u},  // ITCM base in the low address bits above 0.
+        {0u, 0x02001018u},  // DTCM 8 KiB area not aligned to 8 KiB.
+        {0u, 0x8000102Au},  // DTCM 1 GiB area not aligned to 1 GiB.
+        {0u, 0x0000102Eu},  // DTCM 4 GiB area with non-zero base.
+        {0u, 0xC000102Au},  // DTCM 1 GiB at 0xC0001000: misaligned.
+    };
+    for (const TcmBad& bad : badBases) {
+        cpu.setReg(0u, bad.value);
+        expectCp15Refused(cpu, bus, duet::test::mcrP15(0u, 9u, 1u, bad.opcode2));
+    }
+    // The refused writes did not change either region register.
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 0u) == 0x0Au);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 1u) == 0x0Cu);
+
+    // c13: independent 32-bit data and instruction process IDs.
+    writeCp15(cpu, bus, 0u, 13u, 0u, 1u, 0x11112222u);
+    writeCp15(cpu, bus, 0u, 13u, 1u, 1u, 0x33334444u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 13u, 0u, 1u) == 0x11112222u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 13u, 1u, 1u) == 0x33334444u);
+    writeCp15(cpu, bus, 0u, 13u, 0u, 1u, 0xFFFFFFFFu);
+    writeCp15(cpu, bus, 0u, 13u, 1u, 1u, 0x00000000u);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 13u, 0u, 1u) == 0xFFFFFFFFu);
+    DUET_CHECK(readCp15(cpu, bus, 1u, 13u, 1u, 1u) == 0u);
+}
+
+void testCp15VectorBaseAndReset() {
+    // ARM946E-S resets with c1.V = 1: every exception uses the high vectors.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kCp15Code);
+        DUET_CHECK(readCp15(cpu, bus, 0u, 1u, 0u, 0u) == 0x00002078u);
+        const std::uint32_t instructionPc = cpu.pc();
+        bus.write32(instructionPc, armSwi(0xEu, 0u));
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Supervisor, 0xFFFF0008u, instructionPc + 4u);
+    }
+
+    // Setting V = 0 moves the SWI and Undefined Instruction vectors low.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kCp15Code);
+        writeCp15(cpu, bus, 0u, 1u, 0u, 0u, 0x00000078u);
+        DUET_CHECK(readCp15(cpu, bus, 0u, 1u, 0u, 0u) == 0x00000078u);
+        const std::uint32_t instructionPc = cpu.pc();
+        bus.write32(instructionPc, armSwi(0xEu, 0x123456u));
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Supervisor, 0x00000008u, instructionPc + 4u);
+    }
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kCp15Code);
+        writeCp15(cpu, bus, 0u, 1u, 0u, 0u, 0x00000078u);
+        const std::uint32_t instructionPc = cpu.pc();
+        bus.write32(instructionPc, 0xE7F000F0u);  // UDF
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Undefined, 0x00000004u, instructionPc + 4u);
+    }
+
+    // Reset restores every CP15 register to its reset value and discards TCM
+    // and cache contents.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kCp15Code);
+        // Program non-reset values into every writable register. Control bits
+        // enable the TCMs and both caches (load mode stays off); code stays
+        // above the TCM windows.
+        writeCp15(cpu, bus, 0u, 1u, 0u, 0u, 0x0005F0FDu);
+        writeCp15(cpu, bus, 0u, 2u, 0u, 0u, 0xFFu);
+        writeCp15(cpu, bus, 0u, 2u, 0u, 1u, 0xFFu);
+        writeCp15(cpu, bus, 0u, 3u, 0u, 0u, 0xFFu);
+        writeCp15(cpu, bus, 0u, 5u, 0u, 0u, 0x1234u);
+        writeCp15(cpu, bus, 0u, 5u, 0u, 1u, 0x5678u);
+        writeCp15(cpu, bus, 0u, 5u, 0u, 2u, 0x9ABCDEF0u);
+        writeCp15(cpu, bus, 0u, 5u, 0u, 3u, 0x0FEDCBA9u);
+        writeCp15(cpu, bus, 0u, 6u, 0u, 0u, 0x3FFFu);  // Region 0: all 4 GiB.
+        writeCp15(cpu, bus, 0u, 6u, 3u, 0u, 0x02001017u);
+        writeCp15(cpu, bus, 0u, 9u, 1u, 0u, 0x02001016u);
+        writeCp15(cpu, bus, 0u, 9u, 1u, 1u, 0x18u);
+        writeCp15(cpu, bus, 0u, 13u, 0u, 1u, 0x11112222u);
+        writeCp15(cpu, bus, 0u, 13u, 1u, 1u, 0x33334444u);
+        // Populate the instruction cache with a line fetched from region 0.
+        bus.write32(0x02100000u, 0xE1A00000u);  // MOV R0, R0
+        cpu.setPc(0x02100000u);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        // Store one word into ITCM at 0x00000100 (ITCM enabled at reset size
+        // 32 KiB). The code keeps executing above the TCM windows.
+        // Use fresh code addresses: the CP15 setup stream above has already
+        // populated the instruction cache line at kCp15Code.
+        cpu.setPc(0x02110000u);
+        cpu.setReg(1u, 0x55667788u);
+        cpu.setReg(2u, 0x00000100u);
+        bus.write32(0x02110000u, 0xE5821000u);  // STR R1, [R2]
+        bus.write32(0x02110004u, 0xE5934000u);  // LDR R4, [R3]
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        // The store went to ITCM, not to the outer bus.
+        std::uint32_t outerWord = 0u;
+        DUET_CHECK(bus.read32(CpuModel::Arm946eS, 0x00000100u, outerWord));
+        DUET_CHECK(outerWord == 0u);
+        cpu.setPc(0x02110004u);
+        cpu.setReg(3u, 0x00000100u);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(4u) == 0x55667788u);
+
+        cpu.reset();
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kCp15Code);
+        DUET_CHECK(readCp15(cpu, bus, 0u, 1u, 0u, 0u) == 0x00002078u);
+        DUET_CHECK(readCp15(cpu, bus, 0u, 2u, 0u, 0u) == 0u);
+        DUET_CHECK(readCp15(cpu, bus, 0u, 2u, 0u, 1u) == 0u);
+        DUET_CHECK(readCp15(cpu, bus, 0u, 3u, 0u, 0u) == 0u);
+        for (std::uint32_t opcode2 = 0u; opcode2 < 4u; ++opcode2) {
+            DUET_CHECK(readCp15(cpu, bus, 1u, 5u, 0u, opcode2) == 0u);
+        }
+        for (std::uint32_t crm = 0u; crm < 8u; ++crm) {
+            DUET_CHECK(readCp15(cpu, bus, 1u, 6u, crm, 0u) == 0u);
+        }
+        DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 0u) == 0x0Au);
+        DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 1u) == 0x0Cu);
+        DUET_CHECK(readCp15(cpu, bus, 1u, 13u, 0u, 1u) == 0u);
+        DUET_CHECK(readCp15(cpu, bus, 1u, 13u, 1u, 1u) == 0u);
+
+        // V is back to 1: the SWI vector is high again.
+        const std::uint32_t instructionPc = cpu.pc();
+        bus.write32(instructionPc, armSwi(0xEu, 0u));
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Supervisor, 0xFFFF0008u, instructionPc + 4u);
+
+        // TCM contents were discarded: the old ITCM word is no longer visible
+        // to the CPU, and the outer bus word is 0.
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kCp15Code);
+        bus.write32(kCp15Code, 0xE5934000u);  // LDR R4, [R3]
+        cpu.setReg(3u, 0x00000100u);
+        cpu.setReg(4u, 0xFFFFFFFFu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(4u) == 0u);
+
+        // Cache contents were discarded: after reset the CPU sees the outer
+        // bus word even though region 0 is no longer configured at all.
+        bus.write32(0x02100000u, 0x12345678u);
+        cpu.setPc(0x02100010u);
+        bus.write32(0x02100010u, 0xE5934000u);  // LDR R4, [R3]
+        cpu.setReg(3u, 0x02100000u);
+        cpu.setReg(4u, 0u);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(4u) == 0x12345678u);
+    }
+}
+void testUndefinedInstructionEntry() {
+    // Architecturally UNDEFINED ARM encodings take the Undefined Instruction
+    // exception with LR_und = instruction + 4 and SPSR_und = old CPSR. The
+    // registers named by the undefined instruction are left untouched.
+    const std::uint32_t commonUndefined[] = {
+        0xE7F000F0u,  // UDF
+        0xE7FFFFFFu,  // UDF with non-zero unallocated fields
+        0xEE000F00u,  // CDP p15
+        0xED900F00u,  // LDC p15
+        0xED800F00u,  // STC p15
+        0xEC400F00u,  // MCRR p15
+        0xEC500F00u,  // MRRC p15
+        0xEE110E10u,  // MRC p14
+        0xEE110E00u,  // Coprocessor space with bit 4 clear
+    };
+    const std::uint32_t arm7Undefined[] = {
+        0xFA000000u,  // BLX (immediate)
+        0xFA000001u,  // BLX (immediate), H = 1
+        0xE12FFF30u,  // BLX Rm
+        0xE16F0F10u,  // CLZ R0, R0
+        0xE1200070u,  // BKPT
+        0xEE100F10u,  // MRC p15 (no CP15 on ARM7TDMI)
+        0xE1000050u,  // Unallocated control-extension encoding
+    };
+
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        const std::uint32_t* extra = model == CpuModel::Arm7Tdmi ? arm7Undefined : nullptr;
+        const std::size_t extraCount = model == CpuModel::Arm7Tdmi ? 7u : 0u;
+        for (std::size_t index = 0u; index < 9u + extraCount; ++index) {
+            const std::uint32_t instruction =
+                index < 9u ? commonUndefined[index] : extra[index - 9u];
+            for (const bool fiqMasked : {false, true}) {
+                Cpu cpu(model);
+                TestBus bus;
+                cpu.setCpsr(allFlags | (fiqMasked ? kCpsrF : 0u) | modeBits(0x13u));
+                cpu.setPc(kArmPc);
+                cpu.setReg(0u, 0xDEADBEEFu);
+                cpu.setReg(2u, 0x22222222u);
+                cpu.setReg(14u, 0x11111111u);  // Supervisor LR: untouched, not the exception bank.
+                bus.write32(kArmPc, instruction);
+                const PureSnapshot before = capture(cpu);
+
+                DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+                expectEntry(cpu, before, ProcessorMode::Undefined,
+                            resetVector(model, 0x04u), kArmPc + 4u);
+                DUET_CHECK(cpu.reg(0u) == 0xDEADBEEFu);
+                DUET_CHECK(cpu.reg(2u) == 0x22222222u);
+
+                setMode(cpu, ProcessorMode::Supervisor);
+                DUET_CHECK(cpu.reg(14u) == 0x11111111u);
+            }
+        }
+    }
+
+    // UDF with a failing condition is a NOP on both models, not an exception.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        Cpu cpu(model);
+        TestBus bus;
+        cpu.setCpsr(modeBits(0x13u));  // Z clear: EQ fails.
+        setArmState(cpu, kArmPc);
+        bus.write32(kArmPc, 0x07F000F0u);  // UDF with condition EQ
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.cpsr() == before.cpsr);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+    }
+
+    // ARM946E-S recognises BKPT and unallocated control-extension encodings
+    // as valid-but-unimplemented instructions, and refuses cond != AL
+    // coprocessor space, leaving all state unchanged.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(modeBits(0x13u));
+        setArmState(cpu, kArmPc);
+        expectCp15Refused(cpu, bus, 0xE1200070u);  // BKPT
+        expectCp15Refused(cpu, bus, 0xE1000050u);  // Unallocated control extension
+        expectCp15Refused(cpu, bus, 0xFE100F10u);  // MRC p15 with cond = 0xF
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.pc() == kArmPc);
+    }
+
+    // Undefined Instruction taken from Undefined mode overwrites the
+    // Undefined bank's LR and SPSR; shared low registers are preserved.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | kCpsrF | modeBits(0x1Bu));
+        cpu.setSpsr(0xAAAA5555u);
+        cpu.setReg(14u, 0x11111111u);
+        cpu.setReg(4u, 0x44444444u);
+        cpu.setPc(kArmPc);
+        bus.write32(kArmPc, 0xE7F000F0u);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Undefined, 0xFFFF0004u, kArmPc + 4u);
+        DUET_CHECK(cpu.reg(14u) == kArmPc + 4u);
+        DUET_CHECK(cpu.spsr() == before.cpsr);
+        DUET_CHECK(cpu.reg(4u) == 0x44444444u);
+    }
+
+    // Undefined Instruction taken from FIQ mode leaves the FIQ bank (R8-R12,
+    // LR_fiq, SPSR_fiq) untouched and enters Undefined mode with low vectors
+    // on ARM7TDMI / high vectors on ARM946E-S.
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        Cpu cpu(model);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::Fiq);
+        cpu.setCpsr(allFlags | modeBits(0x11u));  // FIQ, F clear.
+        for (std::uint8_t i = 8u; i <= 12u; ++i) {
+            cpu.setReg(i, 0x80000000u + i);
+        }
+        cpu.setReg(13u, 0x77770000u);
+        cpu.setReg(14u, 0x77770001u);
+        cpu.setSpsr(allFlags | modeBits(0x13u));
+        const std::uint32_t fiqSpsr = cpu.spsr();
+        cpu.setPc(kArmPc);
+        bus.write32(kArmPc, 0xE7F000F0u);
+        const PureSnapshot before = capture(cpu);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        // F was clear before entry and stays clear for Undefined Instruction.
+        // R8-R12 belong to the FIQ bank before the exception and to the
+        // (UNBANKED) shared registers afterwards, so only R0-R7 are compared.
+        expectEntry(cpu, before, ProcessorMode::Undefined, resetVector(model, 0x04u),
+                    kArmPc + 4u, 8u);
+        for (std::uint8_t i = 8u; i <= 12u; ++i) {
+            DUET_CHECK(cpu.reg(i) == 0u);
+        }
+
+        setMode(cpu, ProcessorMode::Fiq);
+        for (std::uint8_t i = 8u; i <= 12u; ++i) {
+            DUET_CHECK(cpu.reg(i) == 0x80000000u + i);
+        }
+        DUET_CHECK(cpu.reg(13u) == 0x77770000u);
+        DUET_CHECK(cpu.reg(14u) == 0x77770001u);
+        DUET_CHECK(cpu.spsr() == fiqSpsr);
+    }
+}
+
+void testThumbUndefinedInstruction() {
+    // Permanently undefined 0xDE** and the unallocated Thumb spaces take
+    // Undefined Instruction with LR_und = thumb instruction + 2, SPSR_und
+    // capturing T = 1, and an ARM-state handler at the Undefined vector.
+    const std::uint16_t undefinedHalfwords[] = {
+        0xDE00u, 0xDEFFu,  // Permanently undefined
+        0xB100u, 0xB1FFu,  // Unallocated
+        0xB200u, 0xB300u,  // Unallocated
+        0xB600u, 0xB700u,  // Unallocated above PUSH/POP
+        0xB900u, 0xBA00u, 0xBBFFu,  // Unallocated
+        0xBE00u, 0xBFFFu,  // Unallocated above POP
+        0xBF00u,           // Not a NOP in this Thumb version
+    };
+
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        for (const std::uint16_t instruction : undefinedHalfwords) {
+            for (const bool fiqMasked : {false, true}) {
+                Cpu cpu(model);
+                TestBus bus;
+                cpu.setCpsr(allFlags | (fiqMasked ? kCpsrF : 0u) | modeBits(0x13u));
+                setThumbState(cpu, kThumbPc);
+                cpu.setReg(0u, 0xDEADBEEFu);
+                cpu.setReg(14u, 0x11111111u);
+                bus.write16(kThumbPc, instruction);
+                const PureSnapshot before = capture(cpu);
+                DUET_CHECK((before.cpsr & kCpsrT) != 0u);
+
+                DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+                expectEntry(cpu, before, ProcessorMode::Undefined,
+                            resetVector(model, 0x04u), kThumbPc + 2u);
+                DUET_CHECK((cpu.spsr() & kCpsrT) != 0u);
+                DUET_CHECK((cpu.cpsr() & kCpsrT) == 0u);
+                DUET_CHECK(cpu.reg(0u) == 0xDEADBEEFu);
+            }
+        }
+    }
+
+    // Thumb undefined from User mode: the User bank is untouched.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x10u));  // User, ARM, I clear.
+        setThumbState(cpu, kThumbPc);
+        cpu.setReg(13u, 0x10101010u);
+        cpu.setReg(14u, 0x20202020u);
+        bus.write16(kThumbPc, 0xDE00u);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Undefined, 0xFFFF0004u, kThumbPc + 2u);
+        setMode(cpu, ProcessorMode::User);
+        DUET_CHECK(cpu.reg(13u) == 0x10101010u);
+        DUET_CHECK(cpu.reg(14u) == 0x20202020u);
+    }
+
+    // Thumb-to-ARM BLX suffix: undefined on ARM7TDMI; on ARM946E-S it is a
+    // valid instruction when bit 0 is clear and refused when bit 0 is set.
+    for (const std::uint16_t suffix : {0xE800u, 0xE801u, 0xEFFEu}) {
+        Cpu arm7(CpuModel::Arm7Tdmi);
+        TestBus bus7;
+        arm7.setCpsr(allFlags | modeBits(0x13u));
+        setThumbState(arm7, kThumbPc);
+        arm7.setReg(14u, 0x00003000u);
+        bus7.write16(kThumbPc, suffix);
+        const PureSnapshot before7 = capture(arm7);
+        DUET_CHECK(arm7.step(bus7) == StepResult::Ok);
+        expectEntry(arm7, before7, ProcessorMode::Undefined, 0x00000004u, kThumbPc + 2u);
+    }
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x13u));
+        setThumbState(cpu, kThumbPc);
+        cpu.setReg(14u, 0x00003000u);
+        bus.write16(kThumbPc, 0xE800u);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.pc() == 0x00003000u);
+        DUET_CHECK(cpu.reg(14u) == ((kThumbPc + 2u) | 1u));
+    }
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x13u));
+        setThumbState(cpu, kThumbPc);
+        bus.write16(kThumbPc, 0xE801u);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        expectPureUnchanged(cpu, before);
+    }
+}
+
+void testIrqFiqEntry() {
+    // IRQ entry in ARM state: LR_irq = pc + 4, SPSR_irq = old CPSR, mode IRQ,
+    // ARM state, I set, F preserved from the interrupted state. IRQ SP/LR and
+    // SPSR live in the IRQ bank; the interrupted bank is untouched.
+    for (const bool fiqWasSet : {false, true}) {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | (fiqWasSet ? kCpsrF : 0u) | modeBits(0x13u));  // SVC, I clear.
+        cpu.setPc(kArmPc);
+        cpu.setReg(0u, 0xAAAAAAAAu);
+        cpu.setReg(13u, 0x13000000u);
+        cpu.setReg(14u, 0x13000004u);
+        const std::uint32_t svcSpsr = allFlags | kCpsrI | modeBits(0x13u);
+        const std::uint32_t irqBankSpsr = allFlags | kCpsrF | modeBits(0x12u);
+        cpu.setSpsr(svcSpsr);
+        // Preload the IRQ bank to prove SP_irq survives and LR_irq/SPSR_irq
+        // are overwritten.
+        setMode(cpu, ProcessorMode::Irq);
+        cpu.setReg(13u, 0x1A000000u);
+        cpu.setReg(14u, 0x1A000004u);
+        cpu.setSpsr(irqBankSpsr);
+        setMode(cpu, ProcessorMode::Supervisor);
+        bus.write32(kArmPc, armDpImm(13u, false, 0u, 0u, 0u, 0x55u));  // MOV R0, #0x55
+        bus.write32(resetVector(CpuModel::Arm946eS, 0x18u), 0xE1A00000u);  // MOV R0, R0
+        const PureSnapshot before = capture(cpu);
+
+        cpu.setIrqLine(true);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Irq, 0xFFFF0018u, kArmPc + 4u);
+        DUET_CHECK((cpu.cpsr() & kCpsrI) != 0u);
+        DUET_CHECK(((cpu.cpsr() & kCpsrF) != 0u) == fiqWasSet);
+        DUET_CHECK(cpu.reg(13u) == 0x1A000000u);
+        DUET_CHECK(cpu.reg(0u) == 0xAAAAAAAAu);  // Interrupted instruction did not run.
+
+        // The line is still asserted, but I is now set: the handler executes
+        // the instruction at the IRQ vector instead of re-entering.
+        DUET_CHECK(cpu.irqLine());
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Irq);
+        DUET_CHECK(cpu.pc() == 0xFFFF001Cu);
+        DUET_CHECK(cpu.reg(14u) == kArmPc + 4u);
+
+        // The interrupted Supervisor bank is intact.
+        setMode(cpu, ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.reg(13u) == 0x13000000u);
+        DUET_CHECK(cpu.reg(14u) == 0x13000004u);
+        DUET_CHECK(cpu.spsr() == svcSpsr);
+    }
+
+    // FIQ entry: LR_fiq = pc + 4, SPSR_fiq = old CPSR, FIQ R8-R12 bank is
+    // switched in, SP_fiq survives, F and I are set in the handler. The
+    // IRQ and Supervisor banks are untouched.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        // Preload FIQ bank.
+        setMode(cpu, ProcessorMode::Fiq);
+        cpu.setCpsr(allFlags | modeBits(0x11u));
+        for (std::uint8_t i = 8u; i <= 12u; ++i) {
+            cpu.setReg(i, 0xF8000000u + i);
+        }
+        cpu.setReg(13u, 0x17170000u);
+        cpu.setReg(14u, 0x17170004u);
+        const std::uint32_t fiqBankSpsr = allFlags | modeBits(0x11u);
+        const std::uint32_t irqBankSpsr = allFlags | kCpsrF | modeBits(0x12u);
+        const std::uint32_t svcSpsr = allFlags | kCpsrI | kCpsrF | modeBits(0x13u);
+        cpu.setSpsr(fiqBankSpsr);
+        // Preload IRQ bank.
+        setMode(cpu, ProcessorMode::Irq);
+        cpu.setReg(13u, 0x1A000000u);
+        cpu.setReg(14u, 0x1A000004u);
+        cpu.setSpsr(irqBankSpsr);
+        // Run in Supervisor mode with F and I clear.
+        setMode(cpu, ProcessorMode::Supervisor);
+        cpu.setCpsr(allFlags | modeBits(0x13u));
+        cpu.setPc(kArmPc);
+        for (std::uint8_t i = 0u; i <= 12u; ++i) {
+            cpu.setReg(i, 0x13000000u + i);
+        }
+        cpu.setReg(13u, 0x1300000Du);
+        cpu.setReg(14u, 0x1300000Eu);
+        cpu.setSpsr(svcSpsr);
+        bus.write32(resetVector(CpuModel::Arm946eS, 0x1Cu), 0xE1A00000u);
+        const PureSnapshot before = capture(cpu);
+
+        cpu.setFiqLine(true);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Fiq, 0xFFFF001Cu, kArmPc + 4u);
+        DUET_CHECK((cpu.cpsr() & (kCpsrI | kCpsrF)) == (kCpsrI | kCpsrF));
+        for (std::uint8_t i = 8u; i <= 12u; ++i) {
+            DUET_CHECK(cpu.reg(i) == 0xF8000000u + i);
+        }
+        DUET_CHECK(cpu.reg(13u) == 0x17170000u);
+        DUET_CHECK(cpu.reg(0u) == 0x13000000u);  // Shared R0-R7 from the interrupted state.
+
+        // F and I mask the still-asserted FIQ line: vector executes next.
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Fiq);
+        DUET_CHECK(cpu.pc() == 0xFFFF0020u);
+        DUET_CHECK(cpu.reg(14u) == kArmPc + 4u);
+
+        // Supervisor and IRQ banks are intact.
+        setMode(cpu, ProcessorMode::Supervisor);
+        for (std::uint8_t i = 8u; i <= 12u; ++i) {
+            DUET_CHECK(cpu.reg(i) == 0x13000000u + i);
+        }
+        DUET_CHECK(cpu.reg(13u) == 0x1300000Du);
+        DUET_CHECK(cpu.reg(14u) == 0x1300000Eu);
+        DUET_CHECK(cpu.spsr() == svcSpsr);
+        setMode(cpu, ProcessorMode::Irq);
+        DUET_CHECK(cpu.reg(13u) == 0x1A000000u);
+        DUET_CHECK(cpu.reg(14u) == 0x1A000004u);
+        DUET_CHECK(cpu.spsr() == irqBankSpsr);
+        setMode(cpu, ProcessorMode::Fiq);
+        DUET_CHECK(cpu.spsr() == before.cpsr);
+        DUET_CHECK(cpu.reg(13u) == 0x17170000u);
+    }
+
+    // IRQ entry in Thumb state: LR_irq = pc + 4 even in Thumb state, SPSR
+    // records T = 1, handler starts in ARM state.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x1Fu));  // System mode, I and F clear.
+        setThumbState(cpu, kThumbPc);
+        cpu.setReg(0u, 0xAAAAAAAAu);
+        bus.write16(kThumbPc, 0x2001u);  // MOV R0, #1 (would run if not interrupted)
+        const PureSnapshot before = capture(cpu);
+
+        cpu.setIrqLine(true);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Irq, 0xFFFF0018u, kThumbPc + 4u);
+        DUET_CHECK((cpu.spsr() & kCpsrT) != 0u);
+        DUET_CHECK((cpu.cpsr() & kCpsrT) == 0u);
+        DUET_CHECK(cpu.reg(0u) == 0xAAAAAAAAu);
+    }
+}
+
+void testInterruptPriorityAndSampling() {
+    // FIQ has priority over IRQ when both lines are asserted and both are
+    // unmasked. IRQ stays pending and is taken at the next boundary where it
+    // is unmasked.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x1Fu));  // System mode, I and F clear.
+        cpu.setPc(kArmPc);
+        cpu.setReg(0u, 0x11111111u);
+        bus.write32(resetVector(CpuModel::Arm946eS, 0x1Cu), 0xE1A00000u);
+        bus.write32(resetVector(CpuModel::Arm946eS, 0x18u), 0xE1A00000u);
+        cpu.setIrqLine(true);
+        cpu.setFiqLine(true);
+        const PureSnapshot before = capture(cpu);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Fiq, 0xFFFF001Cu, kArmPc + 4u);
+        DUET_CHECK(cpu.reg(0u) == 0x11111111u);
+
+        // In FIQ mode I and F are both set: the still-pending IRQ line is
+        // masked while the FIQ vector instruction runs.
+        DUET_CHECK(cpu.irqLine());
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Fiq);
+        DUET_CHECK(cpu.pc() == 0xFFFF0020u);
+
+        // Returning to a state with I clear lets the pending IRQ through at
+        // the very next boundary, before the instruction at the current PC.
+        // Release FIQ first: it is still unmasked and would win priority.
+        cpu.setFiqLine(false);
+        setMode(cpu, ProcessorMode::Supervisor);
+        cpu.setCpsr(allFlags | modeBits(0x13u));  // I and F clear.
+        cpu.setPc(0x4000u);
+        const PureSnapshot beforeIrq = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, beforeIrq, ProcessorMode::Irq, 0xFFFF0018u, 0x4004u);
+    }
+
+    // FIQ is taken even when I is set; IRQ is taken even when F is set.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | kCpsrI | modeBits(0x13u));  // SVC, I set, F clear.
+        cpu.setPc(kArmPc);
+        cpu.setFiqLine(true);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Fiq, 0xFFFF001Cu, kArmPc + 4u);
+    }
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | kCpsrF | modeBits(0x13u));  // SVC, F set, I clear.
+        cpu.setPc(kArmPc);
+        cpu.setIrqLine(true);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Irq, 0xFFFF0018u, kArmPc + 4u);
+        DUET_CHECK((cpu.cpsr() & kCpsrF) != 0u);  // IRQ preserves F.
+    }
+
+    // Masked lines are not taken; the instruction at PC executes, and the
+    // level stays pending until unmasked.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | kCpsrI | kCpsrF | modeBits(0x1Fu));  // System, both masked.
+        cpu.setPc(kArmPc);
+        cpu.setReg(0u, 0u);
+        bus.write32(kArmPc, armDpImm(13u, false, 0u, 0u, 0u, 1u));  // MOV R0, #1
+        cpu.setIrqLine(true);
+        cpu.setFiqLine(true);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::System);
+        DUET_CHECK(cpu.cpsr() == before.cpsr);
+        DUET_CHECK(cpu.reg(0u) == 1u);
+        DUET_CHECK(cpu.irqLine() && cpu.fiqLine());
+
+        // Unmask only F: FIQ runs at the next boundary, IRQ remains pending.
+        cpu.setCpsr(cpu.cpsr() & ~kCpsrF);
+        const PureSnapshot beforeFiq = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, beforeFiq, ProcessorMode::Fiq, 0xFFFF001Cu, kArmPc + 8u);
+    }
+
+    // A line asserted and then deasserted between instruction boundaries is
+    // never taken (level-triggered sampling at the boundary only).
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x1Fu));
+        cpu.setPc(kArmPc);
+        cpu.setReg(0u, 0u);
+        bus.write32(kArmPc, armDpImm(13u, false, 0u, 0u, 0u, 2u));  // MOV R0, #2
+        cpu.setIrqLine(true);
+        cpu.setFiqLine(true);
+        cpu.setIrqLine(false);
+        cpu.setFiqLine(false);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.cpsr() == before.cpsr);
+        DUET_CHECK(cpu.reg(0u) == 2u);
+    }
+
+    // MSR clearing I in the instruction stream lets a pending IRQ through at
+    // the next boundary; setting I keeps it masked.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | kCpsrI | modeBits(0x13u));  // SVC, IRQ masked.
+        cpu.setPc(kArmPc);
+        cpu.setReg(0u, modeBits(0x13u));  // Clear I (and F), stay in SVC.
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 0u));  // MSR CPSR_c, R0
+        cpu.setIrqLine(true);
+
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK((cpu.cpsr() & kCpsrI) == 0u);
+        DUET_CHECK(cpu.irqLine());
+
+        const PureSnapshot beforeIrq = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, beforeIrq, ProcessorMode::Irq, 0xFFFF0018u, kArmPc + 8u);
+    }
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x13u));  // SVC, I clear, no line pending.
+        cpu.setPc(kArmPc);
+        cpu.setReg(0u, modeBits(0x13u) | kCpsrI);  // Set I, stay in SVC.
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 0u));  // MSR CPSR_c, R0
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK((cpu.cpsr() & kCpsrI) != 0u);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+
+        // Now assert IRQ: it must stay pending until the mask is cleared.
+        cpu.setIrqLine(true);
+        const std::uint32_t irqPc = cpu.pc();
+        bus.write32(irqPc, armDpImm(13u, false, 5u, 0u, 0u, 9u));  // MOV R5, #9
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.pc() == irqPc + 4u);
+        DUET_CHECK(cpu.reg(5u) == 9u);
+        // MOV without S left the flags and mode unchanged.
+        DUET_CHECK((cpu.cpsr() & ~kCpsrI) == before.cpsr);
+    }
+
+    // MSR clearing F while both lines are pending gives FIQ priority at the
+    // next boundary.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | kCpsrI | kCpsrF | modeBits(0x13u));
+        cpu.setPc(kArmPc);
+        cpu.setReg(0u, modeBits(0x13u));  // Clear I and F.
+        bus.write32(kArmPc, armMsrReg(0xEu, false, 0x1u, 0u));
+        cpu.setIrqLine(true);
+        cpu.setFiqLine(true);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK((cpu.cpsr() & (kCpsrI | kCpsrF)) == 0u);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Fiq, 0xFFFF001Cu, kArmPc + 8u);
+    }
+
+    // An instruction that writes the PC (branch and MOV PC) is followed by
+    // an interrupt taken at the new PC: IRQ LR = target + 4.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x1Fu));
+        cpu.setPc(kArmPc);
+        bus.write32(kArmPc, armBranch(0xEu, false, 0x3FEu));  // B 0x2000
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0x2000u);
+        cpu.setIrqLine(true);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Irq, 0xFFFF0018u, 0x2004u);
+    }
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x1Fu));
+        cpu.setPc(kArmPc);
+        cpu.setReg(0u, 0x3000u);
+        bus.write32(kArmPc, armDpReg(13u, false, 15u, 0u, 0u));  // MOV PC, R0
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0x3000u);
+        cpu.setFiqLine(true);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Fiq, 0xFFFF001Cu, 0x3004u);
+    }
+
+    // A pending interrupt is sampled before the fetch: with I clear an IRQ
+    // is taken instead of the SWI at PC. With I set the SWI runs first, and a
+    // FIQ asserted in the SWI handler is taken at the next boundary because
+    // SWI entry preserves F.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x13u));
+        cpu.setPc(kArmPc);
+        cpu.setReg(0u, 0x11111111u);
+        bus.write32(kArmPc, armSwi(0xEu, 0x1234u));
+        cpu.setIrqLine(true);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Irq, 0xFFFF0018u, kArmPc + 4u);
+        DUET_CHECK(cpu.reg(0u) == 0x11111111u);
+    }
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | kCpsrI | modeBits(0x13u));  // SVC, IRQ masked, F clear.
+        cpu.setPc(kArmPc);
+        bus.write32(kArmPc, armSwi(0xEu, 0x1234u));
+        cpu.setIrqLine(true);
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, before, ProcessorMode::Supervisor, 0xFFFF0008u, kArmPc + 4u);
+        DUET_CHECK((cpu.cpsr() & kCpsrI) != 0u);
+        DUET_CHECK((cpu.cpsr() & kCpsrF) == 0u);
+        DUET_CHECK(cpu.irqLine());
+
+        // Assert FIQ in the SWI handler: F is clear, so FIQ is taken at the
+        // handler PC + 4, while the IRQ line stays pending behind I.
+        cpu.setFiqLine(true);
+        const PureSnapshot beforeFiq = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        expectEntry(cpu, beforeFiq, ProcessorMode::Fiq, 0xFFFF001Cu, 0xFFFF000Cu);
+        DUET_CHECK(cpu.irqLine());
+    }
+
+    // Reset clears both interrupt lines even if they were asserted.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setIrqLine(true);
+        cpu.setFiqLine(true);
+        cpu.reset();
+        DUET_CHECK(!cpu.irqLine());
+        DUET_CHECK(!cpu.fiqLine());
+        bus.write32(0xFFFF0000u, 0xE1A00000u);
+        cpu.setPc(0xFFFF0000u);
+        // Reset CPSR has I and F set: the instruction at the reset PC runs.
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0xFFFF0004u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+
+        // With lines still clear, clearing I/F executes the next instruction.
+        cpu.setCpsr(allFlags | modeBits(0x13u));
+        bus.write32(0xFFFF0004u, 0xE1A00000u);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == 0xFFFF0008u);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+    }
+}
+
+void testExceptionReturn() {
+    // SWI from User mode returns with SUBS PC, LR, #4: CPSR is restored from
+    // SPSR (User mode, I clear, F set, ARM state, flags) and PC returns to
+    // the SWI instruction.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        const std::uint32_t userCpsr = allFlags | kCpsrF | modeBits(0x10u);
+        cpu.setCpsr(userCpsr);
+        cpu.setPc(kArmPc);
+        cpu.setReg(13u, 0x10101010u);
+        cpu.setReg(14u, 0x20202020u);
+        bus.write32(kArmPc, armSwi(0xEu, 0u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Supervisor);
+        DUET_CHECK(cpu.pc() == 0xFFFF0008u);
+        DUET_CHECK(cpu.reg(14u) == kArmPc + 4u);
+        DUET_CHECK(cpu.spsr() == userCpsr);
+
+        const std::uint32_t handler = 0xFFFF0008u;
+        bus.write32(handler, armDpImm(2u, true, 15u, 14u, 0u, 4u));  // SUBS PC, LR, #4
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::User);
+        DUET_CHECK(!cpu.isThumb());
+        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.cpsr() == userCpsr);
+        DUET_CHECK(cpu.reg(13u) == 0x10101010u);
+        DUET_CHECK(cpu.reg(14u) == 0x20202020u);
+    }
+
+    // IRQ from a Thumb context returns with MOVS PC, LR: CPSR is restored
+    // from SPSR_irq (System mode, T = 1, I clear, F clear) and execution
+    // resumes in Thumb state. The IRQ line is level-triggered and I is clear
+    // again, so the next boundary takes another IRQ with the new LR.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        const std::uint32_t systemCpsr = allFlags | modeBits(0x1Fu);  // I, F clear.
+        cpu.setCpsr(systemCpsr);
+        setThumbState(cpu, kThumbPc);
+        const std::uint32_t thumbCpsr = cpu.cpsr();
+        bus.write16(kThumbPc + 4u, 0x2001u);
+        cpu.setIrqLine(true);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Irq);
+        DUET_CHECK(cpu.pc() == 0xFFFF0018u);
+        DUET_CHECK(cpu.reg(14u) == kThumbPc + 4u);
+        DUET_CHECK(cpu.spsr() == thumbCpsr);
+
+        const std::uint32_t handler = 0xFFFF0018u;
+        bus.write32(handler, armDpReg(13u, true, 15u, 0u, 14u));  // MOVS PC, LR
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::System);
+        DUET_CHECK(cpu.isThumb());
+        DUET_CHECK(cpu.pc() == kThumbPc + 4u);
+        DUET_CHECK(cpu.cpsr() == thumbCpsr);
+
+        // Still asserted and now unmasked: a second IRQ is taken before the
+        // Thumb instruction at kThumbPc + 4 can run.
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Irq);
+        DUET_CHECK(cpu.pc() == 0xFFFF0018u);
+        DUET_CHECK(cpu.reg(14u) == kThumbPc + 8u);
+    }
+
+    // LDM(3): LDMIA SP!, {PC}^ restores CPSR from SPSR (including T, I, F,
+    // mode and flags), loads the PC, and writes back SP_<mode>.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x1Fu));  // System, I and F clear.
+        setThumbState(cpu, kThumbPc);
+        const std::uint32_t interruptedCpsr = cpu.cpsr();
+        cpu.setIrqLine(true);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::Irq);
+
+        const std::uint32_t handler = 0xFFFF0018u;
+        const std::uint32_t irqStack = 0x3000u;
+        const std::uint32_t returnTarget = kThumbPc + 4u;
+        cpu.setReg(13u, irqStack);
+        bus.write32(irqStack, returnTarget | 1u);
+        bus.write32(handler, 0xE8FD8000u);  // LDMIA SP!, {PC}^
+
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.mode() == ProcessorMode::System);
+        DUET_CHECK(cpu.isThumb());
+        DUET_CHECK(cpu.pc() == returnTarget);
+        DUET_CHECK(cpu.cpsr() == interruptedCpsr);
+
+        // SP was written back in the IRQ bank, not in System mode.
+        DUET_CHECK(cpu.reg(13u) != irqStack + 4u);
+        setMode(cpu, ProcessorMode::Irq);
+        DUET_CHECK(cpu.reg(13u) == irqStack + 4u);
+    }
+}
 }  // namespace
 
 int main() {
@@ -3206,6 +4972,24 @@ int main() {
     testThumbMultiply();
     testSwiException();
     testInterworkingProgram();
+
+    testCp15EncodingGoldens();
+    testCp15PrivilegedAccess();
+    testCp15RegisterOperands();
+    testCp15ConditionAndUserMode();
+    testCp15Arm7Undefined();
+    testCp15UndefinedEncodings();
+
+    testCp15RefusedRegisters();
+    testCp15RefusedCacheOps();
+    testCp15RegisterMasks();
+    testCp15VectorBaseAndReset();
+
+    testUndefinedInstructionEntry();
+    testThumbUndefinedInstruction();
+    testIrqFiqEntry();
+    testInterruptPriorityAndSampling();
+    testExceptionReturn();
 
     std::printf("duet_cpu_tests: %d checks, %d failure(s)\n", duet::test::checks,
                 duet::test::failures);
