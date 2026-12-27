@@ -22,6 +22,10 @@ All notable changes to Duet are documented here. The format follows [Keep a Chan
 - Added ARM and Thumb `SWI` exception entry: Supervisor mode with I set, return address in LR_svc, old CPSR in SPSR_svc, and model-specific vectors (`0x00000008` on ARM7TDMI, `0xFFFF0008` on ARM946E-S). Exception return is available through `MOVS PC, LR` and `LDM(3)`.
 - Extended `duet_cpu_tests` and `duet_cpu_memory_tests` with multiply, PSR transfer, `LDM`/`STM`, `PUSH`/`POP`, Thumb multiple-transfer, and `SWI` coverage, including addressing-mode matrices, base-in-list and model-split cases, user-bank forms, and multi-word fault behavior across an unmapped boundary.
 
+### Changed
+
+- Clarified that Duet is independently maintained and does not accept outside contributions or pull requests. Replaced `CONTRIBUTING.md` with a brief maintenance notice, removed the pull-request template and the README contribution invitation, and kept the repository public under `GPL-3.0-or-later`.
+
 ### Notes
 
 - Loads, stores, multiplies, block transfers, `PUSH`/`POP`, `MRS`/`MSR`, `SWI` entry, and a first shared memory bus are in place, but the machine is still incomplete: the remaining exception vectors (reset, undefined instruction, IRQ, data abort, FIQ), `SWP`, saturation/DSP/media instructions, coprocessor/CP15, TCM/caches, cycle timing, BIOS/TCM/VRAM/OAM/palette/other MMIO, DMA, and the game-card interface are not implemented. Unsupported and refused UNPREDICTABLE encodings return `StepResult::Unimplemented` without changing state; multi-word loads are atomic on a bus fault, while multi-word stores stop at the failing word and keep earlier writes. The APK still cannot run games.
