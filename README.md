@@ -2,7 +2,7 @@
 
 Duet is an original, open-source Nintendo DS emulator, designed first for Android and built around a platform-independent C++17 core. Windows support is a future goal; it is not part of the current build scope.
 
-> **Status: early CPU foundation.** Duet cannot run games yet. The repository contains project documentation, a minimal Android shell, and a platform-independent C++17 CPU foundation for the ARM946E-S (ARM9) and ARM7TDMI (ARM7). There is no memory bus, exception model, or emulated machine yet.
+> **Status: early CPU and memory foundation.** Duet cannot run games yet. The repository contains project documentation, a minimal Android shell, and a platform-independent C++17 core with an interpreter foundation for the ARM946E-S (ARM9) and ARM7TDMI (ARM7), ARM/Thumb loads and stores, and a first shared memory bus (main RAM and WRAM). There is no exception model, DMA, MMIO peripheral set, or bootable machine yet.
 
 ## Direction
 
@@ -16,7 +16,7 @@ Duet is an original, open-source Nintendo DS emulator, designed first for Androi
 
 ```text
 app/                    Minimal Android shell (Kotlin)
-native/                 Platform-neutral C++17 CPU core, Android JNI library, and host tests
+native/                 Platform-neutral C++17 CPU and memory core, Android JNI library, and host tests
 docs/                   Architecture and performance policies
 scripts/                Release-note extraction
 .github/workflows/      Android CI and tagged-release workflows
@@ -27,20 +27,33 @@ CHANGELOG.md            Release history and unreleased changes
 
 The planned emulator modules and dependency rules are described in [docs/architecture.md](docs/architecture.md).
 
-## CPU foundation (Milestone 1)
+## CPU and memory foundation (Milestones 1–2)
 
-The first emulator module is a correctness-first interpreter foundation shared by both DS processors, selected with `CpuModel::Arm7Tdmi` or `CpuModel::Arm946eS`:
+The emulator core starts with a correctness-first interpreter and shared-bus foundation used by both DS processors, selected with `CpuModel::Arm7Tdmi` or `CpuModel::Arm946eS`:
 
 - **Architectural state:** shared R0–R7 and non-FIQ R8–R12, FIQ R8–R14, banked R13/R14 and SPSRs for FIQ, IRQ, Supervisor, Abort, and Undefined modes, User/System sharing, and deterministic reset into Supervisor mode with IRQ/FIQ masked. CPSR bits are masked per model (ARM9 keeps the Q flag).
 - **ARM state:** all 16 data-processing opcodes with immediate operands, immediate shifts, and register-specified shifts (`LSL`, `LSR`, `ASR`, `ROR`, `RRX`); `B`, `BL`, and `BX`; all 15 condition codes. ARM946E-S additionally implements `BLX` (immediate and register) and `CLZ`.
-- **Thumb state:** formats 1–5 (except `MUL`), 12, 13, 16, 18, and 19, including ARM/Thumb interworking through `BX`. The `BL`/`BLX` pair and format-5 `BLX` are gated to ARM946E-S.
-- **Step result:** unsupported encodings return `StepResult::Unimplemented` without changing registers, flags, or the PC.
+- **ARM loads and stores:** single data transfer (`LDR`/`STR`/`LDRB`/`STRB`) with immediate and shifted-register offsets, pre/post-indexing, and writeback; halfword and signed transfers (`LDRH`/`STRH`/`LDRSB`/`LDRSH`) with immediate and register offsets. Word loads rotate unaligned addresses, word stores align the address, and `LDR PC` follows ARMv5T interworking on ARM946E-S and word-aligned branches on ARM7TDMI (an `LDR PC` from an unaligned source address is refused as UNPREDICTABLE).
+- **Thumb state:** formats 1–11 (except `MUL`), 12, 13, 16, 18, and 19, including ARM/Thumb interworking through `BX` and Thumb load/store formats 6–11. The `BL`/`BLX` pair and format-5 `BLX` are gated to ARM946E-S.
+- **Shared memory bus:** `cpu::Bus` exposes instruction fetch, 8/16/32-bit data reads and writes, and names the initiating processor. `duet::memory::MemoryBus` maps 4 MiB main RAM (mirrored), the 32 KiB shared WRAM with `WRAMCNT` allocation, and the 64 KiB ARM7 private WRAM.
+- **Step result:** unsupported or architecturally UNPREDICTABLE forms return `StepResult::Unimplemented`; rejected fetches or data accesses return `StepResult::DataFault`. Both leave registers, flags, PC, and memory unchanged.
 
-Not implemented yet: loads and stores, push/pop, LDM/STM, multiplies, saturation/DSP instructions, MRS/MSR, SWI and exceptions, CP15/TCM/caches, cycle timing, MMIO, and data memory. Those arrive in later milestones.
+### Memory map (Milestone 2)
 
-## Running the CPU tests
+| Region | ARM9 | ARM7 | Notes |
+|---|---|---|---|
+| Main RAM | `0x02000000–0x02FFFFFF` | same | 4 MiB, mirrored every 4 MiB. |
+| Shared WRAM | `0x03000000–0x03FFFFFF` | `0x03000000–0x037FFFFF` | Two 16 KiB banks allocated by `WRAMCNT`, mirrored across each CPU's window. |
+| ARM7 private WRAM | not visible (that range is shared WRAM) | `0x03800000–0x03FFFFFF` | 64 KiB, mirrored. |
+| `WRAMCNT` | `0x04000247` (8-bit) | not accessible | Shared-WRAM allocation register. |
 
-The CPU core has no Android or OS dependencies. With CMake 3.22.1+ and a C++17 compiler:
+`WRAMCNT` values `0–3` select ARM9 32 KiB / ARM7 0 KiB, ARM9 upper 16 KiB / ARM7 lower 16 KiB, ARM9 lower 16 KiB / ARM7 upper 16 KiB, or ARM9 0 KiB / ARM7 32 KiB. With 0 KiB the ARM7 shared window mirrors its private WRAM; on ARM9, `0x03800000–0x03FFFFFF` is part of the shared-WRAM window, not ARM7 private WRAM. Every other address is currently unmapped and produces a bus fault; see [docs/architecture.md](docs/architecture.md) for the exact mapping and deliberate emulator choices.
+
+Not implemented yet: exceptions, SWI, push/pop, LDM/STM, multiplies, saturation/DSP instructions, MRS/MSR, CP15/TCM/caches, cycle timing, BIOS/TCM/palette/VRAM/OAM/MMIO regions, DMA, the game-card interface, and any bootable machine. Those arrive in later milestones.
+
+## Running the host tests
+
+The native core has no Android or OS dependencies. With CMake 3.22.1+ and a C++17 compiler:
 
 ```bash
 cmake -S native -B native/build/host -DDUET_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Debug
@@ -48,7 +61,7 @@ cmake --build native/build/host --parallel
 ctest --test-dir native/build/host --output-on-failure
 ```
 
-CI runs these commands in the `cpu-tests` job on Linux before building the Android debug APK.
+This builds and runs the CPU, memory, and CPU-memory test executables. CI runs the same commands in the `cpu-tests` job on Linux before building the Android debug APK.
 
 ## Building the Android app
 

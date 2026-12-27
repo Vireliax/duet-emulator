@@ -214,11 +214,20 @@ void Cpu::setArithmeticFlags(std::uint32_t result, bool carry, bool overflow) no
     cpsr_ = value;
 }
 
-StepResult Cpu::step(const Bus& bus) {
+StepResult Cpu::step(Bus& bus) {
     if (isThumb()) {
-        return executeThumb(bus.read16(pc_));
+        std::uint16_t instruction = 0u;
+        if (!bus.fetch16(model_, pc_, instruction)) {
+            return StepResult::DataFault;
+        }
+        return executeThumb(bus, instruction);
     }
-    return executeArm(bus.read32(pc_));
+
+    std::uint32_t instruction = 0u;
+    if (!bus.fetch32(model_, pc_, instruction)) {
+        return StepResult::DataFault;
+    }
+    return executeArm(bus, instruction);
 }
 
 }  // namespace duet::cpu

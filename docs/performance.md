@@ -13,7 +13,7 @@ Duet treats performance as a product feature, but only measurable changes are ac
 
 ## Current status
 
-The CPU core is a correctness-first interpreter foundation: architectural state, register banking, flags, and an initial ARM/Thumb instruction subset. It has no cycle timing, data memory, exception model, CP15/TCM/cache behavior, or machine scheduler, so there are no meaningful emulator performance numbers to report yet. The benchmark format below is a target for the first benchmark tool, not an implemented feature. Any later interpreter optimization or JIT backend must pass the same instruction tests and conformance scenes as this reference path.
+The CPU core is a correctness-first interpreter foundation: architectural state, register banking, flags, ARM/Thumb data-processing and load/store instructions, and a first shared memory bus covering main RAM, shared WRAM, and ARM7 private WRAM. It has no cycle timing, MMIO peripherals, exception model, CP15/TCM/cache behavior, or machine scheduler, so there are no meaningful emulator performance numbers to report yet. The benchmark format below is a target for the first benchmark tool, not an implemented feature. Any later interpreter optimization or JIT backend must pass the same instruction tests and conformance scenes as this reference path.
 
 ## Metrics
 
