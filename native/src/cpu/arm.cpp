@@ -1,5 +1,6 @@
 #include "duet/cpu/cpu.h"
 
+#include "arm9.h"
 #include "internal.h"
 
 namespace duet::cpu {
@@ -12,7 +13,8 @@ StepResult Cpu::executeArm(Bus& bus, std::uint32_t instruction) {
         // milestone. Its top seven bits are 1111101; bit 24 is the H bit.
         if ((instruction & 0xFE000000u) == 0xFA000000u) {
             if (model_ != CpuModel::Arm946eS) {
-                return StepResult::Unimplemented;
+                // BLX (immediate) is UNDEFINED on the ARM7TDMI.
+                return raiseUndefinedInstruction();
             }
 
             const std::uint32_t h = (instruction >> 24) & 1u;
@@ -30,6 +32,13 @@ StepResult Cpu::executeArm(Bus& bus, std::uint32_t instruction) {
     if (!detail::conditionPassed(condition, cpsr_)) {
         pc_ += 4u;
         return StepResult::Ok;
+    }
+
+    // Permanently undefined (UDF): bits 27:20 == 0111 1111 and bits 7:4 ==
+    // 1111. It shares the register-offset single data transfer space, so it
+    // must be recognised before that decoder runs.
+    if ((instruction & 0x0FF000F0u) == 0x07F000F0u) {
+        return raiseUndefinedInstruction();
     }
 
     const std::uint32_t group = (instruction >> 25) & 7u;
@@ -56,10 +65,17 @@ StepResult Cpu::executeArm(Bus& bus, std::uint32_t instruction) {
     if (group == 7u) {  // Coprocessor and SWI space.
         if (((instruction >> 24) & 1u) != 0u) {
             // SWI: the 24-bit comment field is ignored by the processor.
-            enterSwiException(pc_ + 4u);
+            takeException(ExceptionKind::SoftwareInterrupt, pc_ + 4u);
             return StepResult::Ok;
         }
-        return StepResult::Unimplemented;  // Coprocessor instructions
+        return executeArmCoprocessor(bus, instruction);
+    }
+
+    if (group == 6u) {
+        // LDC/STC (coprocessor load/store) and MCRR/MRRC space. No
+        // coprocessor other than CP15 exists and CP15 has no load/store, so
+        // every encoding here is UNDEFINED on both CPU models.
+        return raiseUndefinedInstruction();
     }
 
     if (group < 2u) {  // Data processing, multiply, PSR transfer, control extension.
@@ -114,6 +130,11 @@ StepResult Cpu::executeArm(Bus& bus, std::uint32_t instruction) {
 
             if ((instruction & 0x0FFFFFF0u) == 0x012FFF30u) {  // BLX Rm
                 if (model_ != CpuModel::Arm946eS) {
+                    // BLX (register) is UNDEFINED on the ARM7TDMI.
+                    return raiseUndefinedInstruction();
+                }
+                if (rm == 15u) {
+                    // BLX with Rm = R15 is UNPREDICTABLE on ARM946E-S.
                     return StepResult::Unimplemented;
                 }
                 const std::uint32_t target = readReg(rm);
@@ -129,7 +150,8 @@ StepResult Cpu::executeArm(Bus& bus, std::uint32_t instruction) {
 
             if ((instruction & 0x0FFF0FF0u) == 0x016F0F10u) {  // CLZ Rd, Rm
                 if (model_ != CpuModel::Arm946eS) {
-                    return StepResult::Unimplemented;
+                    // CLZ is UNDEFINED on the ARM7TDMI.
+                    return raiseUndefinedInstruction();
                 }
                 const std::uint8_t rd =
                     static_cast<std::uint8_t>((instruction >> 12) & 0x0Fu);
@@ -142,7 +164,12 @@ StepResult Cpu::executeArm(Bus& bus, std::uint32_t instruction) {
             }
 
             // BKPT, DSP instructions, and other unallocated control-space
-            // encodings.
+            // encodings. None exist on the ARM7TDMI, where they are
+            // UNDEFINED; the ARM946E-S recognises the space as valid-but-
+            // unimplemented instructions and refuses them.
+            if (model_ != CpuModel::Arm946eS) {
+                return raiseUndefinedInstruction();
+            }
             return StepResult::Unimplemented;
         }
 
@@ -150,6 +177,77 @@ StepResult Cpu::executeArm(Bus& bus, std::uint32_t instruction) {
     }
 
     return StepResult::Unimplemented;
+}
+
+StepResult Cpu::executeArmCoprocessor(Bus& bus, std::uint32_t instruction) {
+    // Coprocessor space after a passed condition with cond != 0xF. Only the
+    // ARM946E-S has a coprocessor (CP15); every other encoding here traps as
+    // Undefined Instruction on both models.
+    //
+    //   bits 27:24 == 1110 and bit 4 == 1   MRC/MCR space
+    //   anything else (CDP, LDC, STC, ...) undefined
+    if ((instruction & 0x0F000000u) != 0x0E000000u || (instruction & 0x10u) == 0u) {
+        return raiseUndefinedInstruction();
+    }
+    if (((instruction >> 8) & 0xFu) != 15u) {
+        return raiseUndefinedInstruction();  // No coprocessor other than CP15 exists.
+    }
+    if ((instruction >> 28) != 0xEu) {
+        // CP15 accessible only with the always (0b1110) condition; other
+        // conditions are refused before any state changes.
+        return StepResult::Unimplemented;
+    }
+    if (model_ != CpuModel::Arm946eS) {
+        return raiseUndefinedInstruction();  // The ARM7TDMI has no CP15.
+    }
+    if (mode_ == ProcessorMode::User) {
+        // CP15 is privileged-only: a User-mode access is UNDEFINED. This is
+        // checked before the rd == 15 UNPREDICTABLE refusal so that every
+        // User-mode CP15 access traps the same way.
+        return raiseUndefinedInstruction();
+    }
+
+    const bool readFromCoprocessor = ((instruction >> 20) & 1u) != 0u;
+    const std::uint32_t opcode1 = (instruction >> 21) & 7u;
+    const std::uint32_t crn = (instruction >> 16) & 0xFu;
+    const std::uint8_t rd = static_cast<std::uint8_t>((instruction >> 12) & 0xFu);
+    const std::uint32_t opcode2 = (instruction >> 5) & 7u;
+    const std::uint32_t crm = instruction & 0xFu;
+    const bool privileged = true;
+
+    if (rd == 15u) {
+        // Using the PC as the CP15 transfer register is UNPREDICTABLE.
+        return StepResult::Unimplemented;
+    }
+
+    if (readFromCoprocessor) {
+        std::uint32_t value = 0u;
+        const Arm9System::Cp15Result result =
+            arm9_->cp15Read(crn, crm, opcode1, opcode2, privileged, value);
+        if (result == Arm9System::Cp15Result::UndefinedInstruction) {
+            return raiseUndefinedInstruction();
+        }
+        if (result == Arm9System::Cp15Result::Unimplemented) {
+            return StepResult::Unimplemented;
+        }
+        bankedReg(rd) = value;
+        pc_ += 4u;
+        return StepResult::Ok;
+    }
+
+    // MCR: cache maintenance operations reach the caller's bus directly, not
+    // the TCM/cache adapter.
+    const std::uint32_t value = readReg(rd);
+    const Arm9System::Cp15Result result =
+        arm9_->cp15Write(crn, crm, opcode1, opcode2, privileged, value, outerBus(bus));
+    if (result == Arm9System::Cp15Result::UndefinedInstruction) {
+        return raiseUndefinedInstruction();
+    }
+    if (result == Arm9System::Cp15Result::Unimplemented) {
+        return StepResult::Unimplemented;
+    }
+    pc_ += 4u;
+    return StepResult::Ok;
 }
 
 StepResult Cpu::executeArmSingleDataTransfer(Bus& bus, std::uint32_t instruction) {
@@ -218,7 +316,7 @@ StepResult Cpu::executeArmSingleDataTransfer(Bus& bus, std::uint32_t instruction
                                              static_cast<std::uint8_t>(value & 0xFFu))
                                 : bus.write32(model_, address & ~3u, value);
         if (!stored) {
-            return StepResult::DataFault;
+            return raiseDataAbort();
         }
         if (writeBack) {
             bankedReg(rn) = index;
@@ -230,7 +328,7 @@ StepResult Cpu::executeArmSingleDataTransfer(Bus& bus, std::uint32_t instruction
     if (isByte) {
         std::uint8_t value = 0u;
         if (!bus.read8(model_, address, value)) {
-            return StepResult::DataFault;
+            return raiseDataAbort();
         }
         if (writeBack) {
             bankedReg(rn) = index;
@@ -249,12 +347,22 @@ StepResult Cpu::executeArmSingleDataTransfer(Bus& bus, std::uint32_t instruction
     // 8 * address[1:0] (CP15 A=0, U=0 assumed for this milestone).
     std::uint32_t value = 0u;
     if (!bus.read32(model_, address & ~3u, value)) {
-        return StepResult::DataFault;
+        return raiseDataAbort();
     }
     value = detail::rotateRight(value, (address & 3u) * 8u);
 
     if (rd == 15u) {
         if (model_ == CpuModel::Arm946eS) {
+            if (arm9_->disableLoadTbit()) {
+                // c1 bit 15: loading the PC does not switch the instruction
+                // set. The current state (ARM here) is kept and the loaded
+                // value is simply aligned to it.
+                if (writeBack) {
+                    bankedReg(rn) = index;
+                }
+                branchTo(value);
+                return StepResult::Ok;
+            }
             // ARMv5T: bit 0 selects ARM or Thumb state, and bits[1:0] == 0b10
             // is not a valid target.
             if ((value & 3u) == 2u) {
@@ -349,14 +457,14 @@ StepResult Cpu::executeArmHalfwordTransfer(Bus& bus, std::uint32_t instruction) 
         if (isHalfword) {
             std::uint16_t half = 0u;
             if (!bus.read16(model_, address, half)) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
             value = isSigned ? detail::signExtend(half, 16u)
                              : static_cast<std::uint32_t>(half);
         } else {
             std::uint8_t byte = 0u;
             if (!bus.read8(model_, address, byte)) {
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
             value = detail::signExtend(byte, 8u);
         }
@@ -371,7 +479,7 @@ StepResult Cpu::executeArmHalfwordTransfer(Bus& bus, std::uint32_t instruction) 
 
     // Only STRH reaches this point with a store.
     if (!bus.write16(model_, address, static_cast<std::uint16_t>(readReg(rd) & 0xFFFFu))) {
-        return StepResult::DataFault;
+        return raiseDataAbort();
     }
     if (writeBack) {
         bankedReg(rn) = index;
@@ -530,7 +638,7 @@ StepResult Cpu::executeArmBlockTransfer(Bus& bus, std::uint32_t instruction) {
         for (std::uint8_t index = 0u; index < 16u; ++index) {
             if ((list & (1u << index)) != 0u) {
                 if (!bus.read32(model_, address, loaded[index])) {
-                    return StepResult::DataFault;
+                    return raiseDataAbort();
                 }
                 address += 4u;
             }
@@ -544,7 +652,8 @@ StepResult Cpu::executeArmBlockTransfer(Bus& bus, std::uint32_t instruction) {
                     // An ARM-state return needs a word-aligned target.
                     return StepResult::Unimplemented;
                 }
-            } else if (model_ == CpuModel::Arm946eS && (loaded[15] & 3u) == 2u) {
+            } else if (model_ == CpuModel::Arm946eS && !arm9_->disableLoadTbit() &&
+                       (loaded[15] & 3u) == 2u) {
                 // ARMv5T: bits[1:0] == 0b10 is not a valid interworking target.
                 return StepResult::Unimplemented;
             }
@@ -577,6 +686,11 @@ StepResult Cpu::executeArmBlockTransfer(Bus& bus, std::uint32_t instruction) {
         }
 
         if (model_ == CpuModel::Arm946eS) {
+            if (arm9_->disableLoadTbit()) {
+                // c1 bit 15: no instruction set switch; stay in ARM state.
+                branchTo(loaded[15]);
+                return StepResult::Ok;
+            }
             // ARMv5T: bit 0 selects the instruction set and bits[1:0] == 0b10
             // was rejected above.
             if ((loaded[15] & 1u) != 0u) {
@@ -615,7 +729,7 @@ StepResult Cpu::executeArmBlockTransfer(Bus& bus, std::uint32_t instruction) {
                 // Words stored before the fault remain in memory. Later
                 // words are not attempted and CPU state (write-back and PC
                 // included) is left unchanged.
-                return StepResult::DataFault;
+                return raiseDataAbort();
             }
             address += 4u;
         }
@@ -686,6 +800,11 @@ StepResult Cpu::executeArmPsrTransfer(std::uint32_t instruction) {
     const std::uint32_t userMask = arm9 ? 0xF8000000u : 0xF0000000u;
     constexpr std::uint32_t kPrivMask = 0x0000000Fu;
     constexpr std::uint32_t kStateMask = 0x00000020u;
+    // The I and F interrupt-disable bits are privileged bits in the control
+    // byte: privileged MSR writes to CPSR_c and SPSR_c write them, User-mode
+    // CPSR writes ignore them. Writes that try to set T are refused above /
+    // below, so the state mask is only ever applied to SPSR.
+    constexpr std::uint32_t kInterruptMask = 0x000000C0u;
 
     // The unallocated-bit check applies to the whole operand, regardless of
     // which fields the instruction selects, and happens before any change.
@@ -697,7 +816,8 @@ StepResult Cpu::executeArmPsrTransfer(std::uint32_t instruction) {
         if (!hasSpsr) {
             return StepResult::Unimplemented;
         }
-        const std::uint32_t mask = byteMask & (userMask | kPrivMask | kStateMask);
+        const std::uint32_t mask =
+            byteMask & (userMask | kPrivMask | kInterruptMask | kStateMask);
         const std::uint32_t oldSpsr = spsr();
         if ((mask & kPrivMask) != 0u) {
             // Writing the mode field (bit 4 is not writable here) must leave
@@ -718,7 +838,7 @@ StepResult Cpu::executeArmPsrTransfer(std::uint32_t instruction) {
         if ((operand & kStateMask) != 0u) {
             return StepResult::Unimplemented;
         }
-        const std::uint32_t mask = byteMask & (userMask | kPrivMask);
+        const std::uint32_t mask = byteMask & (userMask | kPrivMask | kInterruptMask);
         if ((mask & kPrivMask) != 0u) {
             const std::uint32_t newMode = (cpsr_ & 0x10u) | (operand & 0x0Fu);
             if (!isValidModeField(newMode)) {

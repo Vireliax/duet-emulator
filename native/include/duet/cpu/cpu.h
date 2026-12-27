@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace duet::cpu {
 
@@ -22,18 +23,18 @@ enum class ProcessorMode : std::uint32_t {
 };
 
 enum class StepResult {
+    // The instruction at the current PC executed (including a condition-failed
+    // instruction acting as a NOP) or an exception was taken. Taking an
+    // exception means the processor entered the exception mode (LR/SPSR in
+    // that bank, CPSR masks, PC at the vector) and the exception is complete;
+    // the vector fetch happens on the next call to step().
     Ok,
-    // The encoding is not implemented, or it is an architecturally
-    // UNPREDICTABLE form that this interpreter refuses to execute. No
-    // architectural state changes.
+    // The encoding is not implemented by this interpreter, or it is an
+    // architecturally UNPREDICTABLE form that the interpreter refuses to
+    // execute. No architectural state changes, including the PC. Architecturally
+    // UNDEFINED encodings (with a passing condition) do not return this value:
+    // they take the Undefined Instruction exception and return Ok.
     Unimplemented,
-    // The bus rejected an instruction fetch or data access (for example an
-    // unmapped address or a misaligned bus primitive). No architectural CPU
-    // state changes, so a fault is atomic from the CPU's point of view. One
-    // exception crosses this boundary: a fault during a multi-word store
-    // (LDM/STM, Thumb PUSH/POP, Thumb LDMIA/STMIA) stops at the failing word,
-    // so words stored earlier by that same instruction remain in memory.
-    DataFault,
 };
 
 inline constexpr std::uint32_t kCpsrN = 1u << 31;
@@ -72,27 +73,60 @@ public:
     virtual bool write32(CpuModel cpu, std::uint32_t address, std::uint32_t value) = 0;
 };
 
+class Arm9System;
+
 class Cpu {
 public:
-    explicit Cpu(CpuModel model) noexcept;
+    explicit Cpu(CpuModel model);
+
+    Cpu(const Cpu&) = delete;
+    Cpu& operator=(const Cpu&) = delete;
+    Cpu(Cpu&& other) noexcept;
+    Cpu& operator=(Cpu&& other) noexcept;
+    ~Cpu();
 
     CpuModel model() const noexcept { return model_; }
 
-    // Resets to Supervisor mode, ARM state, IRQ/FIQ masked, PC at zero, and
-    // all general-purpose and saved status registers cleared. Real silicon
-    // leaves the general-purpose and saved status registers undefined.
+    // Resets to Supervisor mode, ARM state, IRQ/FIQ masked, and all
+    // general-purpose and saved status registers cleared. ARM7TDMI starts at
+    // PC 0x00000000 with low vectors. ARM946E-S starts at PC 0xFFFF0000 with
+    // its CP15 control register at the DS reset value (high vectors, V=1),
+    // caches invalidated and TCM empty and disabled. Real silicon leaves the
+    // general-purpose and saved status registers undefined. Interrupt lines
+    // are cleared.
     void reset() noexcept;
 
     // Fetches and executes one ARM or Thumb instruction at the current PC.
-    // Unimplemented encodings and bus faults leave all CPU state, including
-    // the PC, unchanged. A multi-word store (STM, Thumb PUSH, Thumb STMIA)
-    // that faults partway through leaves the words it already stored in
-    // memory, does not attempt later words, and leaves CPU state unchanged.
-    // Unaligned word/byte ARM data transfers use the pre-ARMv6
-    // rotation/alignment behavior described in docs/architecture.md;
-    // unaligned halfword and Thumb word/halfword transfers, and LDR PC from
-    // an unaligned source address, are rejected as UNPREDICTABLE.
+    //
+    // Exceptions are taken inside step() and return Ok: Undefined Instruction
+    // and SWI when executed, Data Abort when a data access is rejected, and
+    // Prefetch Abort when the instruction fetch is rejected. IRQ and FIQ are
+    // sampled at the start of step() (level-triggered) when unmasked; FIQ has
+    // priority over IRQ. At most one exception is taken per call, and no
+    // exception is nested inside another inside a single call: a failing
+    // vector fetch raises a Prefetch Abort on the next step() instead.
+    //
+    // Unimplemented encodings and UNPREDICTABLE forms leave all CPU state
+    // unchanged. A faulting instruction leaves the general-purpose registers,
+    // flags and writeback unchanged on both models, with one exception: a
+    // multi-word store (STM, Thumb PUSH, Thumb STMIA) that faults partway
+    // through leaves the words it already stored in memory and does not
+    // attempt later words. (ARM7TDMI silicon updates the base register even on
+    // a data abort; this interpreter deliberately does not.) Unaligned
+    // word/byte ARM data transfers use the pre-ARMv6 rotation/alignment
+    // behavior described in docs/architecture.md; unaligned halfword and
+    // Thumb word/halfword transfers, and LDR PC from an unaligned source
+    // address, are rejected as UNPREDICTABLE.
     StepResult step(Bus& bus);
+
+    // Level-triggered interrupt inputs, sampled at the start of step() after
+    // the previous instruction has fully completed. IRQ is taken when the
+    // line is high and CPSR.I is clear; FIQ when its line is high and CPSR.F
+    // is clear. FIQ is checked first when both are pending.
+    void setIrqLine(bool level) noexcept { irqLine_ = level; }
+    void setFiqLine(bool level) noexcept { fiqLine_ = level; }
+    bool irqLine() const noexcept { return irqLine_; }
+    bool fiqLine() const noexcept { return fiqLine_; }
 
     // Architectural register access, including R15 operand-read semantics
     // (+8 in ARM state, +4 with bit 0 clear in Thumb state).
@@ -119,7 +153,21 @@ public:
 private:
     static constexpr std::size_t kNumModeSlots = 6;
 
+    enum class ExceptionKind : std::uint8_t {
+        UndefinedInstruction,
+        SoftwareInterrupt,
+        PrefetchAbort,
+        DataAbort,
+        Irq,
+        Fiq,
+    };
+
+    // Returns the caller's bus underneath the ARM946E-S TCM/cache adapter,
+    // so CP15 cache-maintenance operations reach physical memory directly.
+    Bus& outerBus(Bus& bus) noexcept;
+
     StepResult executeArm(Bus& bus, std::uint32_t instruction);
+    StepResult executeArmCoprocessor(Bus& bus, std::uint32_t instruction);
     StepResult executeArmDataProcessing(std::uint32_t instruction);
     StepResult executeArmSingleDataTransfer(Bus& bus, std::uint32_t instruction);
     StepResult executeArmHalfwordTransfer(Bus& bus, std::uint32_t instruction);
@@ -142,10 +190,17 @@ private:
     std::uint32_t readUserReg(std::uint8_t index) const noexcept;
     void writeUserReg(std::uint8_t index, std::uint32_t value) noexcept;
 
-    // Enters Supervisor mode through the SWI vector: LR_svc and SPSR_svc
-    // capture the return address and old CPSR, T is cleared, I is set, F is
-    // preserved, and the PC is loaded with the model's SWI vector.
-    void enterSwiException(std::uint32_t returnAddress) noexcept;
+    // Exception entry: SPSR_<mode> = old CPSR, CPSR.T = 0, CPSR.I = 1, CPSR.F
+    // set only for FIQ (preserved otherwise), mode switched, PC loaded from
+    // the vector table selected by the ARM946E-S V bit (ARM7TDMI: low
+    // vectors). Nothing else changes.
+    void takeException(ExceptionKind kind, std::uint32_t returnAddress) noexcept;
+    // Data abort with LR_abt = instruction address + 8; returns Ok.
+    StepResult raiseDataAbort() noexcept;
+    // Undefined Instruction with LR_und = instruction address + 4 (ARM) or
+    // + 2 (Thumb); returns Ok.
+    StepResult raiseUndefinedInstruction() noexcept;
+    std::uint32_t vectorBase() const noexcept;
 
     int modeSlot(ProcessorMode mode) const noexcept;
     std::uint32_t cpsrMask() const noexcept;
@@ -167,6 +222,12 @@ private:
     // Slot 0: User/System, 1: FIQ, 2: IRQ, 3: Supervisor, 4: Abort, 5: Undefined.
     std::array<std::array<std::uint32_t, 2>, kNumModeSlots> r13R14_{};
     std::array<std::uint32_t, kNumModeSlots> spsr_{};
+
+    // ARM946E-S system control, TCM and caches. Null on ARM7TDMI.
+    std::unique_ptr<Arm9System> arm9_;
+
+    bool irqLine_ = false;
+    bool fiqLine_ = false;
 };
 
 }  // namespace duet::cpu

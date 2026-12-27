@@ -16,6 +16,7 @@ option(DUET_BUILD_TESTS "Build the host native test executables" OFF)
 add_library(duet_cpu STATIC
     src/cpu/alu.cpp
     src/cpu/arm.cpp
+    src/cpu/arm9.cpp
     src/cpu/cpu.cpp
     src/cpu/thumb.cpp
 )

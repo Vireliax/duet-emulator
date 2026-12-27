@@ -1,5 +1,7 @@
 #include "duet/memory/memory_bus.h"
 
+#include <cstring>
+
 namespace duet::memory {
 
 MemoryBus::MemoryBus()
@@ -9,6 +11,24 @@ MemoryBus::MemoryBus()
 
 void MemoryBus::setWramControl(std::uint8_t value) noexcept {
     wramControl_ = static_cast<std::uint8_t>(value & 0x03u);
+}
+
+bool MemoryBus::loadArm7Bios(const std::uint8_t* data, std::size_t size) noexcept {
+    if (data == nullptr || size != kArm7BiosSize) {
+        return false;
+    }
+    std::memcpy(arm7Bios_.data(), data, kArm7BiosSize);
+    arm7BiosLoaded_ = true;
+    return true;
+}
+
+bool MemoryBus::loadArm9Bios(const std::uint8_t* data, std::size_t size) noexcept {
+    if (data == nullptr || size != kArm9BiosSize) {
+        return false;
+    }
+    std::memcpy(arm9Bios_.data(), data, kArm9BiosSize);
+    arm9BiosLoaded_ = true;
+    return true;
 }
 
 MemoryBus::SharedAllocation MemoryBus::arm9SharedAllocation() const noexcept {
@@ -46,6 +66,27 @@ bool MemoryBus::locate(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t w
             return false;
         }
         location = {Buffer::MainRam, offset};
+        return true;
+    }
+
+    // BIOS regions. Each image is visible only to its own CPU and only when
+    // the host has uploaded one; without an image the region stays unmapped.
+    // The ARM9 image is 4 KiB mirrored across the top 64 KiB of the address
+    // space. The ARM7 image is 16 KiB at address zero and is not mirrored.
+    if (cpu == cpu::CpuModel::Arm946eS) {
+        if (arm9BiosLoaded_ && address >= kArm9BiosBase) {
+            const std::uint32_t offset = address & (kArm9BiosSize - 1u);
+            if (offset + width > kArm9BiosSize) {
+                return false;
+            }
+            location = {Buffer::Arm9Bios, offset};
+            return true;
+        }
+    } else if (arm7BiosLoaded_ && address < kArm7BiosSize) {
+        if (address + width > kArm7BiosSize) {
+            return false;
+        }
+        location = {Buffer::Arm7Bios, address};
         return true;
     }
 
@@ -113,6 +154,10 @@ const std::uint8_t* MemoryBus::bytesAt(const Location& location) const noexcept 
         return sharedWram_.data() + location.index;
     case Buffer::Arm7Wram:
         return arm7Wram_.data() + location.index;
+    case Buffer::Arm7Bios:
+        return arm7Bios_.data() + location.index;
+    case Buffer::Arm9Bios:
+        return arm9Bios_.data() + location.index;
     }
     return nullptr;
 }
@@ -125,6 +170,10 @@ std::uint8_t* MemoryBus::bytesAt(const Location& location) noexcept {
         return sharedWram_.data() + location.index;
     case Buffer::Arm7Wram:
         return arm7Wram_.data() + location.index;
+    case Buffer::Arm7Bios:
+        return arm7Bios_.data() + location.index;
+    case Buffer::Arm9Bios:
+        return arm9Bios_.data() + location.index;
     }
     return nullptr;
 }
@@ -194,6 +243,9 @@ bool MemoryBus::write8(cpu::CpuModel cpu, std::uint32_t address, std::uint8_t va
     if (!locate(cpu, address, 1u, location)) {
         return false;
     }
+    if (location.buffer == Buffer::Arm7Bios || location.buffer == Buffer::Arm9Bios) {
+        return true;  // BIOS memory is read-only; guest writes are ignored.
+    }
     *bytesAt(location) = value;
     return true;
 }
@@ -206,6 +258,9 @@ bool MemoryBus::write16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t 
     Location location;
     if (!locate(cpu, address, 2u, location)) {
         return false;
+    }
+    if (location.buffer == Buffer::Arm7Bios || location.buffer == Buffer::Arm9Bios) {
+        return true;  // BIOS memory is read-only; guest writes are ignored.
     }
     std::uint8_t* bytes = bytesAt(location);
     bytes[0] = static_cast<std::uint8_t>(value & 0xFFu);
@@ -221,6 +276,9 @@ bool MemoryBus::write32(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t 
     Location location;
     if (!locate(cpu, address, 4u, location)) {
         return false;
+    }
+    if (location.buffer == Buffer::Arm7Bios || location.buffer == Buffer::Arm9Bios) {
+        return true;  // BIOS memory is read-only; guest writes are ignored.
     }
     std::uint8_t* bytes = bytesAt(location);
     bytes[0] = static_cast<std::uint8_t>(value & 0xFFu);
