@@ -133,6 +133,10 @@ StepResult Cpu::executeArm(Bus& bus, std::uint32_t instruction) {
                     // BLX (register) is UNDEFINED on the ARM7TDMI.
                     return raiseUndefinedInstruction();
                 }
+                if (rm == 15u) {
+                    // BLX with Rm = R15 is UNPREDICTABLE on ARM946E-S.
+                    return StepResult::Unimplemented;
+                }
                 const std::uint32_t target = readReg(rm);
                 bankedReg(14u) = pc_ + 4u;
                 if ((target & 1u) != 0u) {
@@ -196,6 +200,12 @@ StepResult Cpu::executeArmCoprocessor(Bus& bus, std::uint32_t instruction) {
     if (model_ != CpuModel::Arm946eS) {
         return raiseUndefinedInstruction();  // The ARM7TDMI has no CP15.
     }
+    if (mode_ == ProcessorMode::User) {
+        // CP15 is privileged-only: a User-mode access is UNDEFINED. This is
+        // checked before the rd == 15 UNPREDICTABLE refusal so that every
+        // User-mode CP15 access traps the same way.
+        return raiseUndefinedInstruction();
+    }
 
     const bool readFromCoprocessor = ((instruction >> 20) & 1u) != 0u;
     const std::uint32_t opcode1 = (instruction >> 21) & 7u;
@@ -203,7 +213,7 @@ StepResult Cpu::executeArmCoprocessor(Bus& bus, std::uint32_t instruction) {
     const std::uint8_t rd = static_cast<std::uint8_t>((instruction >> 12) & 0xFu);
     const std::uint32_t opcode2 = (instruction >> 5) & 7u;
     const std::uint32_t crm = instruction & 0xFu;
-    const bool privileged = mode_ != ProcessorMode::User;
+    const bool privileged = true;
 
     if (rd == 15u) {
         // Using the PC as the CP15 transfer register is UNPREDICTABLE.

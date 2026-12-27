@@ -948,6 +948,21 @@ void testArmBxBlxClz() {
     }
 
     {
+        // BLX Rm with Rm = R15 is UNPREDICTABLE on ARM946E-S and is refused
+        // without changing state.
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        setArmState(cpu, kArmPc);
+        cpu.setReg(14u, 0xAAAA5555u);
+        const std::uint32_t cpsrBefore = cpu.cpsr();
+        bus.write32(kArmPc, armBlxReg(0xEu, 15u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.reg(14u) == 0xAAAA5555u);
+        DUET_CHECK(cpu.cpsr() == cpsrBefore);
+    }
+
+    {
         // ARM7TDMI does not implement BLX register or CLZ: both encodings
         // are UNDEFINED and take the Undefined Instruction trap (low vector
         // 0x00000004, LR_und = instruction + 4, SPSR_und = old CPSR).
@@ -3573,6 +3588,8 @@ void testCp15ConditionAndUserMode() {
         duet::test::mcrP15(1u, 13u, 0u, 1u),
         duet::test::mcrP15(2u, 7u, 6u, 0u),
         duet::test::mrcP15(4u, 2u, 0u, 0u),
+        duet::test::mrcP15(15u, 0u, 0u, 0u),  // rd = 15: UNDEFINED precedes the refusal.
+        duet::test::mcrP15(15u, 1u, 0u, 0u),
     };
 
     for (const bool fiqMasked : {false, true}) {
@@ -3601,6 +3618,21 @@ void testCp15ConditionAndUserMode() {
             setMode(cpu, ProcessorMode::User);
             DUET_CHECK(cpu.reg(14u) == 0x11111111u);
         }
+    }
+
+    // Precedence in User mode: a passing non-AL condition on a CP15 MRC/MCR is
+    // refused as Unimplemented before the ARM7TDMI check and the privilege
+    // check. With condition AL, User-mode CP15 (including rd = 15, covered
+    // above) is UNDEFINED.
+    {
+        Cpu cpu(CpuModel::Arm946eS);
+        TestBus bus;
+        cpu.setCpsr(allFlags | modeBits(0x10u));  // User, ARM; Z set so EQ passes.
+        cpu.setPc(kArmPc);
+        bus.write32(kArmPc, duet::test::mrcP15(0u, 0u, 0u, 0u, 0x0u));  // MRCEQ p15
+        const PureSnapshot before = capture(cpu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+        expectPureUnchanged(cpu, before);
     }
 
     // A User-mode CP15 MCR that would be accepted in a privileged mode must
@@ -4005,8 +4037,8 @@ void testCp15RegisterMasks() {
     DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 0u) == 0x0Au);
     DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 1u) == 0x0Cu);
 
-    // DTCM: 4 KiB at 0x02000000 (N = 11); low address bits below bit 12
-    // and other reserved bits are not stored.
+    // DTCM: 1 MiB at 0x02000000 (N = 11, size = 512 << 11); low address bits
+    // below bit 12 and other reserved bits are not stored.
     writeCp15(cpu, bus, 0u, 9u, 1u, 0u, 0x02000FD6u);
     DUET_CHECK(readCp15(cpu, bus, 1u, 9u, 1u, 0u) == 0x02000016u);
     // DTCM: 1 GiB at 0xC0000000 (N = 21) ends exactly at 4 GiB.
@@ -4046,7 +4078,7 @@ void testCp15RegisterMasks() {
     const TcmBad badBases[] = {
         {1u, 0x02000016u},  // ITCM with non-zero base.
         {1u, 0x00010016u},  // ITCM base in the low address bits above 0.
-        {0u, 0x02001018u},  // DTCM 8 KiB area not aligned to 8 KiB.
+        {0u, 0x02001018u},  // DTCM 2 MiB area (N = 12) not aligned to 2 MiB.
         {0u, 0x8000102Au},  // DTCM 1 GiB area not aligned to 1 GiB.
         {0u, 0x0000102Eu},  // DTCM 4 GiB area with non-zero base.
         {0u, 0xC000102Au},  // DTCM 1 GiB at 0xC0001000: misaligned.
@@ -4224,6 +4256,7 @@ void testUndefinedInstructionEntry() {
         0xFA000000u,  // BLX (immediate)
         0xFA000001u,  // BLX (immediate), H = 1
         0xE12FFF30u,  // BLX Rm
+        0xE12FFF3Fu,  // BLX Rm with Rm = R15 (still UNDEFINED on ARM7TDMI)
         0xE16F0F10u,  // CLZ R0, R0
         0xE1200070u,  // BKPT
         0xEE100F10u,  // MRC p15 (no CP15 on ARM7TDMI)
@@ -4232,7 +4265,7 @@ void testUndefinedInstructionEntry() {
 
     for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
         const std::uint32_t* extra = model == CpuModel::Arm7Tdmi ? arm7Undefined : nullptr;
-        const std::size_t extraCount = model == CpuModel::Arm7Tdmi ? 7u : 0u;
+        const std::size_t extraCount = model == CpuModel::Arm7Tdmi ? 8u : 0u;
         for (std::size_t index = 0u; index < 9u + extraCount; ++index) {
             const std::uint32_t instruction =
                 index < 9u ? commonUndefined[index] : extra[index - 9u];
