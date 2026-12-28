@@ -56,9 +56,9 @@ The order is deliberate:
 5. Optional GPU-accelerated 3D behind the same conformance tests.
 6. A separate x86-64 JIT only if/when Windows x64 becomes a target.
 
-## Current implementation state (Milestones 1-4)
+## Current implementation state (Milestones 1-5)
 
-Two core modules are in place: a platform-neutral CPU interpreter foundation shared by both processors, and the shared memory bus. They implement a focused instruction subset, the complete exception foundation (reset, Undefined Instruction, `SWI`, Prefetch Abort, Data Abort, IRQ, and FIQ), the ARM946E-S system-control block (CP15 registers, TCMs, and initial instruction/data caches), BIOS vector mapping driven by user-supplied images, and the initial DS memory map. They are not a complete CPU or machine, and no game can run yet.
+The platform-neutral core now has a focused CPU interpreter shared by both processors, the shared memory bus, and the first DS system infrastructure: a deterministic master clock and scheduler, a validated MMIO register bus, per-CPU interrupt controllers, hardware timers, keypad registers with a host input interface, and machine-level reset. The CPUs implement a focused instruction subset, the complete exception foundation (reset, Undefined Instruction, `SWI`, Prefetch Abort, Data Abort, IRQ, and FIQ), the ARM946E-S system-control block (CP15 registers, TCMs, and initial instruction/data caches), and BIOS vector mapping driven by user-supplied images. This is still not a complete machine: there is no video, audio, DMA, IPC, game-card emulation, or bootable firmware, and no game can run yet.
 
 | Path | Responsibility |
 |---|---|
@@ -68,15 +68,22 @@ Two core modules are in place: a platform-neutral CPU interpreter foundation sha
 | `native/src/cpu/thumb.cpp` | Thumb-state decode and execute for formats 1-17 (including `MUL`, `PUSH`/`POP`, `LDMIA`/`STMIA`, and `SWI`), 18, and 19, with ARM/Thumb interworking and ARM946E-S `BLX`. |
 | `native/src/cpu/alu.cpp` | Interpreter helpers: shifts and `RRX`, add-with-carry and overflow, condition evaluation, and `CLZ`. |
 | `native/src/cpu/arm9.h`, `native/src/cpu/arm9.cpp` | `Arm9System` (owned by `Cpu` for ARM946E-S only): CP15 register state, TCM storage and address matching, the I-cache and D-cache arrays, and the ARM9 bus adapter that places TCMs and caches in front of the caller's `Bus`. |
-| `native/include/duet/memory/memory_bus.h`, `native/src/memory/memory_bus.cpp` | `duet::memory::MemoryBus`: main RAM, shared WRAM with `WRAMCNT`, ARM7 private WRAM, and host-uploaded ARM7/ARM9 BIOS images with their vector mappings. |
-| `native/tests/` | Host-side unit tests for state, banking, flags, ARM/Thumb instructions, interworking, unsupported encodings, exceptions, CP15, TCMs, caches, the memory map, and CPU data accesses. |
+| `native/include/duet/memory/memory_bus.h`, `native/src/memory/memory_bus.cpp` | `duet::memory::MemoryBus`: main RAM, shared WRAM with `WRAMCNT`, ARM7 private WRAM, and host-uploaded ARM7/ARM9 BIOS images with their vector mappings. `reset()` clears `WRAMCNT` to 0 while retaining RAM/WRAM contents and BIOS images. |
+| `native/include/duet/system/mmio_bus.h`, `native/src/system/mmio_bus.cpp` | `MmioBus`/`MmioRegister`: validated table of memory-mapped registers keyed by exact (address, width, CPU), with per-CPU ownership, handlers that cannot fail, and width masking of read results and write values. |
+| `native/include/duet/system/interrupt_controller.h`, `native/src/system/interrupt_controller.cpp` | Per-CPU `InterruptController`: `IME`, `IE`, `IF` (write-1-to-clear), implemented-bit masks, and the level-triggered IRQ line `IME[0] && (IE & IF) != 0` driven into the attached CPU. |
+| `native/include/duet/system/timers.h`, `native/src/system/timers.cpp` | Per-CPU `TimerBank`: four 16-bit reload/down-counter timers at `0x04000100`, prescalers 1/64/256/1024, cascade chaining, IRQ enable, start/stop, and exact chunked ticking without drift. |
+| `native/include/duet/system/keypad.h`, `native/src/system/keypad.cpp` | Shared `Keypad`: active-low `KEYINPUT`, per-CPU `KEYCNT`, host button interface, and keypad IRQ evaluation into each CPU's `IF` bit 12. |
+| `native/include/duet/system/system_bus.h`, `native/src/system/system_bus.cpp` | `SystemBus` (`cpu::Bus`): MMIO registers first, then `MemoryBus`; wires the interrupt, timer, and keypad registers to their backing objects. |
+| `native/include/duet/system/machine.h`, `native/src/system/machine.cpp` | `Machine`: owns both CPUs, `MemoryBus`, interrupt controllers, timer banks, keypad, and `SystemBus`; `reset()`; deterministic master-clock scheduling via `stepMasterCycle()`/`runMasterCycles()`. |
+| `native/tests/` | Host-side unit tests for state, banking, flags, ARM/Thumb instructions, interworking, unsupported encodings, exceptions, CP15, TCMs, caches, the memory map, CPU data accesses, MMIO validation, interrupts, timers, keypad, scheduler determinism, and reset behavior. |
 
 Build layout in `native/CMakeLists.txt`:
 
 - `duet_cpu` (static library) contains only the CPU sources and public headers. It does not include Android, JNI, or OS headers, and can be built on any host with a C++17 compiler.
 - `duet_memory` (static library) contains `MemoryBus` and depends only on the `duet_cpu` public headers. It has no Android, JNI, or OS dependencies either.
-- `duet_core` (shared library) is defined only for Android builds. It keeps `jni.cpp` and `version.cpp`, links `duet_cpu`, `duet_memory`, and `log`, and remains the only JNI entry point. The app does not execute guest code yet.
-- `duet_cpu_tests`, `duet_memory_tests`, and `duet_cpu_memory_tests` are built only when `-DDUET_BUILD_TESTS=ON` and not for Android. CI runs all three in the `cpu-tests` job.
+- `duet_system` (static library) contains the MMIO bus, interrupt controllers, timers, keypad, system bus, and machine scheduler. It depends on `duet_cpu` and `duet_memory` and has no Android, JNI, or OS dependencies.
+- `duet_core` (shared library) is defined only for Android builds. It keeps `jni.cpp` and `version.cpp`, links `duet_cpu`, `duet_memory`, `duet_system`, and `log`, and remains the only JNI entry point. The app does not execute guest code yet.
+- `duet_cpu_tests`, `duet_memory_tests`, `duet_cpu_memory_tests`, and `duet_system_tests` are built only when `-DDUET_BUILD_TESTS=ON` and not for Android. CI runs all four in the `cpu-tests` job.
 
 ### Bus interface
 
@@ -114,7 +121,7 @@ All regions start zeroed. That is an emulator choice for determinism, not a hard
 
 On ARM9, `0x03800000–0x03FFFFFF` is part of the mirrored shared-WRAM window (it fails when ARM9 has 0 KiB allocated); on ARM7 the same addresses are private WRAM. `WRAMCNT` reads return the stored 2-bit value; bits 7:2 are ignored and read as zero. Only an 8-bit access at exactly `0x04000247` from ARM9 reaches it; 16/32-bit accesses at that address and every ARM7 access fail. The register resets to 0, which is an emulator choice because hardware power-up state is not treated as fixed here. Host code can also use `MemoryBus::setWramControl()` and `wramControl()`.
 
-Everything else is unmapped and every access fails: palette RAM, VRAM, OAM, the GBA slot, game-card ROM, and all other I/O registers. This is an explicit emulator boundary, not a claim that the hardware ignores those addresses. The ARM9 TCMs and caches are not part of `MemoryBus`: they sit inside the ARM9 CPU in front of the bus and never appear to other bus users (see below).
+In `MemoryBus` alone, everything else is unmapped and every access fails: palette RAM, VRAM, OAM, the GBA slot, game-card ROM, and all other I/O registers. This is an explicit emulator boundary, not a claim that the hardware ignores those addresses. In a `Machine`, the `SystemBus` places the Milestone 5 MMIO registers in front of `MemoryBus`; `WRAMCNT` stays in `MemoryBus` and is reached when the MMIO lookup misses (see "DS system infrastructure"). The ARM9 TCMs and caches are not part of `MemoryBus`: they sit inside the ARM9 CPU in front of the bus and never appear to other bus users (see below).
 
 ### BIOS memory and vectors
 
@@ -122,7 +129,7 @@ Duet bundles no BIOS, firmware, or ROM. BIOS regions are backed only by images t
 
 - `MemoryBus::loadArm7Bios(const std::uint8_t*, std::size_t)` accepts exactly `kArm7BiosSize` (16 KiB, `0x4000`) bytes and maps them at `0x00000000–0x00003FFF` for ARM7 only, not mirrored.
 - `MemoryBus::loadArm9Bios(const std::uint8_t*, std::size_t)` accepts exactly `kArm9BiosSize` (4 KiB, `0x1000`) bytes and maps them at `0xFFFF0000–0xFFFFFFFF` for ARM9 only. The image is mirrored every 4 KiB across the entire top 64 KiB window (addresses decode with `address & 0xFFF`).
-- A null pointer or wrong-sized image is rejected and leaves the bus unchanged: an under-sized buffer is never silently zero-padded, and an over-sized one is never truncated. A loaded image persists for the lifetime of the `MemoryBus` (the bus has no reset); uploading again replaces it. `hasArm7Bios()` and `hasArm9Bios()` report whether an image is present.
+- A null pointer or wrong-sized image is rejected and leaves the bus unchanged: an under-sized buffer is never silently zero-padded, and an over-sized one is never truncated. A loaded image persists until another upload replaces it, including across `MemoryBus::reset()` (which only clears `WRAMCNT` to 0; RAM and WRAM contents are retained too). `hasArm7Bios()` and `hasArm9Bios()` report whether an image is present.
 - Until an image is loaded, every access (fetch or data read) to that CPU's BIOS region fails, which surfaces in the CPU as a Prefetch or Data Abort. BIOS is never zero-filled or fabricated.
 - Loaded BIOS memory is readable and fetchable byte by byte, as halfwords, and as words. Every naturally aligned access at an address inside the window succeeds, including the last word of the ARM7 image (`0x00003FFC`) and any word of the mirrored ARM9 image (`0xFFFF0FFC`, `0xFFFF8000`); misaligned requests are rejected at the bus-primitive level.
 - Writes to loaded BIOS memory are accepted and ignored, both from guest code (ARM or Thumb, any width) and through the host `MemoryBus::write*` methods: the bus returns success and the content is unchanged. There is no partial byte update and no `BIOSPROT` register. This "ignore the write" policy is a documented emulator choice.
@@ -133,6 +140,7 @@ Duet bundles no BIOS, firmware, or ROM. BIOS regions are backed only by images t
 
 - **ARM7TDMI:** PC `0x00000000`, CPSR `0xD3` (Supervisor, ARM state, `I` and `F` set), all general-purpose and saved status registers cleared.
 - **ARM946E-S:** PC `0xFFFF0000` (high vectors, matching the CP15 `V` reset state), CPSR `0xD3`, CP15 control `0x00002078` (`V = 1`, little-endian/round-robin bits as stored), data/instruction cacheable and bufferable bitmaps 0, protection regions 0, D-cache/instruction cache invalidated, both TCMs empty and disabled, process IDs 0, interrupt lines cleared. Real silicon leaves the general-purpose and saved status registers undefined; zeroing is a deterministic emulator choice. `Cpu::reset()` does not reset the bus or any host-uploaded BIOS.
+- **Machine (`Machine::reset()`):** resets both CPUs, both interrupt controllers (`IME`, `IE`, and `IF` cleared; CPU IRQ lines deasserted), both timer banks (reload, counter, control, and prescaler phase cleared; all timers stopped), the keypad (held buttons and both `KEYCNT` copies cleared), and `MemoryBus` `WRAMCNT` to 0, and sets the master-cycle counter to 0. Main RAM, WRAM backing contents, uploaded BIOS images, and all internal attachments remain in place, so a timer or keypad IRQ raised after reset still reaches its CPU.
 
 ### CPU data access rules
 
@@ -273,9 +281,85 @@ Every `Unimplemented` result leaves all state unchanged, including the PC.
 - **Maintenance:** `invalidateAll` clears valid and dirty bits without write-back. Invalidate-line/clean-line-by-MVA operate on the line matching the address. Clean-by-MVA writes back a dirty line (a failed write-back leaves it dirty and valid; with the clean-and-invalidate form, invalidation is skipped on failure). Set/way clean takes the way from `(operand >> 30) & 3` and the set index from `(operand >> 5) & (setCount - 1)`; an absent line is a no-op, and a failed write-back leaves the line valid and dirty rather than invalidating it.
 - **Uncertainties / emulator choices:** the write-back failure outcome above, the no-allocate-on-write-miss rule, the absence of snooping between ARM7/main-bus writes and ARM9 caches, and the fact that cache and TCM operations are immediate (no timing) are documented policies, not cycle-accurate hardware models. Whether a data abort on a store inside a cached line is precise in the same way on silicon is not claimed. The `c1` endianness bit (`B`, bit 7) is stored only (the model is little-endian); the ARM946E-S `U` (unaligned access) and `XP` bits are not implemented, read as zero, and have no effect.
 
+### DS system infrastructure (Milestone 5)
+
+`duet::system` adds the first machine-level devices on top of the CPU and memory modules. `Machine` owns both `Cpu` instances, one `MemoryBus`, per-CPU `InterruptController` and `TimerBank` objects, one shared `Keypad`, and a `SystemBus` that both CPUs use. Existing CPU, CP15, cache, TCM, and `MemoryBus` behavior is unchanged.
+
+#### Master clock and scheduler
+
+- `Machine::kMasterClockHz = 33513982` is the shared 33.513982 MHz master clock (bus and timer clock for both CPUs).
+- `Machine::stepMasterCycle()` executes exactly one master tick: it ticks both timer banks by one cycle, then gives the CPUs instruction slots in the fixed order **ARM9, ARM7, ARM9** (two ARM9 slots and one ARM7 slot per tick, matching the 2:1 core-clock ratio when each instruction gets one core-clock slot), then increments `masterCycles()`. `runMasterCycles(n)` is exactly `n` calls to `stepMasterCycle()`; zero cycles are a no-op.
+- Timers advance before the CPU slots, so an overflow on a tick is already visible in `IF` and on the IRQ line when the first CPU slot of that tick is sampled. Each slot is one `Cpu::step(bus)` call; an unmasked pending interrupt is taken at the start of the next slot for that CPU.
+- This is a deterministic interleave, not a cycle-accurate timing model: instructions do not consume wait states or variable latencies, and no other device claims time. A run split into arbitrary `runMasterCycles()` chunks produces the same CPU, timer, and interrupt state as one call with the same total (covered by tests).
+
+#### MMIO bus and system bus
+
+- `MmioBus` stores `MmioRegister` entries: `{address, width (Byte/Halfword/Word), cpus (kCpuArm9/kCpuArm7/kCpuBoth), readable, writable, read handler, write handler, context}`.
+- `add()` rejects a misaligned address for its width, an empty or unknown CPU mask, an entry with neither direction, a missing handler for an enabled direction, and any other entry with the same `(address, width)` that shares a CPU bit. The same `(address, width)` may be registered for disjoint CPUs (how per-CPU registers share an address), and different widths may overlap the same bytes (for example a 16-bit timer lane and the 32-bit combined word), because lookup matches `(address, width, cpu)` exactly.
+- `read()`/`write()` return `false` without calling a handler or changing the output when no entry matches the address, width, and CPU or when the direction is disabled. Handlers run only after all checks pass, cannot fail, receive a write value masked to the register width, and return a read value that the bus masks to the register width. Failed reads leave the caller's output untouched.
+- `SystemBus` implements `cpu::Bus`. Fetches go directly to `MemoryBus`. Data accesses try `MmioBus` first with the exact access width; on a miss or a disabled direction the same access falls back to `MemoryBus`. Widths or CPUs that a register does not accept therefore reach `MemoryBus`, which rejects the unmapped system-register addresses; the combined result is `false` with no state or output change. `WRAMCNT` (`0x04000247`) is not in `MmioBus`: it is still the ARM9-only 8-bit register in `MemoryBus`, reached through the fallback path.
+
+| Address | Register | Accepted widths | CPUs | Behavior |
+|---|---|---|---|---|
+| `0x04000100 + 4n` | `TMnCNT_L` (n = 0..3) | 16-bit | per CPU | Read: current counter. Write: reload register only (running counter unchanged). |
+| `0x04000102 + 4n` | `TMnCNT_H` (n = 0..3) | 16-bit | per CPU | Read/write control; implemented mask `0x00C7`; unused bits read 0 and ignore writes. |
+| `0x04000100 + 4n` | `TMnCNT` combined | 32-bit | per CPU | Read: counter in bits 15:0, control in bits 31:16. Write: L (reload) then H (control), so a start edge uses the new reload. |
+| `0x04000130` | `KEYINPUT` | 16-bit | both | Read: active-low buttons in bits 9:0, bits 15:10 zero (`0x03FF` with nothing held). Write: accepted and ignored. |
+| `0x04000132` | `KEYCNT` | 16-bit | per CPU | Read/write; implemented mask `0xC3FF` (buttons 9:0, IRQ enable bit 14, AND/OR condition bit 15); bits 13:10 read 0. |
+| `0x04000208` | `IME` | 16-bit and 32-bit | per CPU | Read/write; only bit 0 exists, upper bits read 0 and ignore writes. |
+| `0x04000210` | `IE` | 32-bit | per CPU | Read/write; stores only the implemented bits for that CPU. |
+| `0x04000214` | `IF` | 32-bit | per CPU | Read: pending bits. Write: write-1-to-clear (bits written 1 are acknowledged; writing 0 leaves them set; cannot set bits). |
+| `0x04000247` | `WRAMCNT` | 8-bit | ARM9 only | Handled by `MemoryBus`, not `MmioBus` (see the memory map). |
+
+8-bit accesses to the `duet::system` registers are rejected (they fall through to `MemoryBus` and fail). Per-CPU registers are separate copies at the same address: a write by ARM9 never changes ARM7's `IME`, `IE`, `IF`, timers, or `KEYCNT`, and vice versa. `KEYINPUT` is shared. There are no `IE2`/`IF2` registers: those exist only in DSi mode on ARM7 (`0x04000218`/`0x0400021C`), so on the original-DS machine those addresses stay unmapped and rejected.
+
+#### Interrupt controller
+
+- Each CPU has `IME` (`0x04000208`), `IE` (`0x04000210`), and `IF` (`0x04000214`).
+- Implemented `IE`/`IF` bits: ARM9 `0x003F3F7F` (display 0-2, timers 3-6, DMA 8-11, keypad 12, GBA-slot IRQ 13, IPC/game-card 16-20, geometry FIFO 21); ARM7 `0x01DF3FFF` (adds ARM7 SIO/RTC 7, hinge/SPI/Wi-Fi 22-24). Unused bits read 0 and ignore writes; this read-as-zero/ignore-write behavior is an inferred emulator choice because documentation only marks them "not used". Only timer bits 3-6 and keypad bit 12 have sources in this milestone; other implemented bits can still be set/cleared through `IF` writes only by clearing (software cannot set pending bits by writing `IF`).
+- `IF` is write-1-to-clear. `IME` uses bit 0 only. `IE` and `IF` reset to 0, `IME` to 0.
+- The CPU IRQ input is level-triggered: `line = IME[0] && ((IE & IF) != 0)`. It is recomputed on every `IME`, `IE`, or `IF` change and whenever the controller is attached to a CPU. The line stays asserted while a pending, enabled bit remains and `IME` is set, so the CPU (which samples IRQ at the start of `Cpu::step()`) re-enters the handler after returning unless software clears the source's `IF` bit. DS peripherals never drive FIQ; the CPU FIQ input is left untouched.
+- Timer 0-3 overflows raise ARM9/ARM7 `IF` bits 3-6; keypad conditions raise `IF` bit 12.
+
+#### Hardware timers
+
+- Each CPU has four private timers, Timer 0-3, at `0x04000100-0x0400010F`, driven at the 33.513982 MHz master clock. All four timers in a bank are independent of the other CPU's bank.
+- `TMnCNT_H` bits: 0-1 prescaler (`00` = F/1, `01` = F/64, `10` = F/256, `11` = F/1024), bit 2 cascade, bit 6 IRQ enable, bit 7 start; bits 3-5 and 8-15 are unused and masked out.
+- Reading `TMnCNT_L` returns the current 16-bit down-counter; writing it sets only the reload value and never changes the current counter. The reload value is copied into the counter on a start bit 0 -> 1 edge and after every overflow. A 32-bit write applies L then H, so starting in the same write uses the newly written reload. Stopping (start 1 -> 0 or 0) freezes the counter without reloading; writing the control register again with start already 1 does not reload the counter.
+- A timer at counter value `C` overflows on its `(C + 1)`-th decrement, then reloads to the reload value; the period in decrements is `reload + 1` (reload `0xFFFF` -> 65536 decrements; reload 0 -> every decrement).
+- A non-cascaded timer decrements once every 1/64/256/1024 clock ticks according to its prescaler. The prescaler phase is kept as an exact remainder, so arbitrary `tick()` chunk sizes produce the same counter and overflow count as single ticks with no drift.
+- Cascade: Timer `n > 0` with the cascade bit set ignores its own prescaler and decrements once for every overflow of Timer `n - 1`, regardless of whether the upstream timer's IRQ is enabled. Timers are evaluated in order 0..3 within a tick call, so a cascade overflow propagates through a chain (0 -> 1 -> 2 -> 3) within the same master tick. Timer 0's cascade bit is stored and readable but has no previous timer, so Timer 0 always counts at its own prescaler.
+- On each overflow with IRQ enable set, the timer ORs `1 << (3 + n)` into its CPU's `IF`; overflows with IRQ disabled still reload and cascade but set no flag.
+- Prescaler phase on configuration changes is not specified by hardware documentation. Duet's documented choice: the phase resets to 0 on a start 0 -> 1 edge, on stop, and whenever the prescaler or cascade bits change while the timer remains running. A timer already running across a control rewrite that only changes the IRQ-enable bit keeps its phase.
+- Register semantics are cumulative for chunked `tick(n)`: `interrupts_->raise()` is called once per overflowing timer in a call, so a chunk containing many overflows still results in the same single pending `IF` bit.
+
+#### Keypad
+
+- The ten DS buttons (A, B, Select, Start, Right, Left, Up, Down, R, L) are shared by both CPUs. `KEYINPUT` bits 0-9 are active-low (0 = pressed), bits 15:10 read 0, so with nothing held it reads `0x03FF`. Host input enters through `Keypad::setButton(Button, bool)` and `Keypad::setPressedMask(uint16_t)` (bit `i` = button `i` held; only bits 9:0 are used). This is the interface a future Android input adapter will drive.
+- Each CPU has a private `KEYCNT` at `0x04000132`: bits 9:0 select buttons, bit 14 enables the keypad IRQ, bit 15 selects the condition (0 = any selected button pressed, 1 = all selected buttons pressed); bits 13:10 read 0. `KEYCNT` resets to 0.
+- Keypad IRQ policy (edge versus level timing is not pinned down by hardware documentation; this is Duet's documented choice): the condition is evaluated whenever the held-button set actually changes (for both CPUs) and whenever a CPU writes its own `KEYCNT` (for that CPU only, even if the written value is unchanged). If `KEYCNT` is enabled and the condition holds, `IF` bit 12 is raised for that CPU. Holding a still-satisfied condition after software clears `IF` does not re-raise it; any real button-state change while the condition holds (including pressing or releasing an unselected button) re-raises it. Enabling `KEYCNT` while the condition already holds raises it. An empty selection (bits 9:0 all zero) never raises, including in AND mode where it would otherwise be vacuously true.
+- `KEYINPUT` writes from either CPU are accepted and ignored (read-only register), consistent with the BIOS write-ignore policy rather than taking a Data Abort.
+
+#### Reset and persistence
+
+`Machine::reset()` is described under "Reset state". In short, it clears the CPUs, interrupt controllers, timers, keypad state/KEYCNT, `WRAMCNT`, and the master-cycle counter, while keeping main RAM, WRAM contents, uploaded BIOS images, and the internal wiring between components. A reset machine has no stale pending interrupts or running timers, and enabling `IME`/`IE` after reset cannot observe an interrupt from before the reset.
+
+#### Hardware uncertainties and deliberate choices (Milestone 5)
+
+- Original DS has only `IME`/`IE`/`IF` per CPU; DSi-only `IE2`/`IF2` are intentionally absent.
+- `IME` accepts 16-bit and 32-bit accesses on both CPUs (sources differ on the documented width and libnds uses 32-bit); only bit 0 is implemented.
+- Unused `IE`/`IF` bits read as zero and ignore writes.
+- Timer prescaler phase resets on start, stop, and prescaler/cascade changes while running (hardware phase is undocumented).
+- Timer control mask `0x00C7`; reads of `TMnCNT_L` return the current counter; writes change only reload; 32-bit combined access is L then H.
+- Cascade chains propagate within one tick call; Timer 0's cascade bit is stored but ignored.
+- Keypad IRQ is evaluated on real button-set changes and on that CPU's `KEYCNT` writes; empty selections never trigger; writes to `KEYINPUT` are accepted and ignored.
+- Scheduler order is the deterministic fixed interleave ARM9, ARM7, ARM9 per master tick with timers first, not a cycle-accurate timing model.
+- `WRAMCNT` remains in `MemoryBus`; MMIO width/CPU mismatches fall back to `MemoryBus` and fail there with the output untouched.
+- Not yet implemented in this layer: DMA channels, IPC/FIFO, game-card IRQ, display/VBlank IRQs, RTC/SIO/Wi-Fi/hinge IRQs, and timer-derived LAN/audio clocking. Their `IE`/`IF` bits exist in the masks but have no sources.
+
 ### Deliberate boundaries
 
 - `Cpu` selects ARM7TDMI or ARM946E-S behavior through `CpuModel`. Model differences implemented so far: `BLX`, `CLZ`, the Q flag, `LDR PC`/`LDM`/`POP {PC}` interworking, ARM7TDMI multiply-overlap refusals, `MSR` writable-Q and unallocated-bit masks, CP15 presence (ARM9 only; ARM7 CP15 encodings are Undefined Instructions), TCMs and caches (ARM9 only), and the reset vector.
 - Unsupported encodings return `StepResult::Unimplemented` without mutating state or advancing the PC (after the reads, for the post-read interworking checks listed under "Multi-word faults"). Architecturally UNDEFINED encodings take the Undefined Instruction exception instead. Multi-word load faults are atomic; multi-word store faults keep earlier writes as described above.
 - Known hardware uncertainties intentionally left open in this milestone: the exact ARM9 BIOS window decode (32 KiB per GBATEK versus the 4 KiB image mirrored here over 64 KiB), whether `c6` writes with `opcode_2 = 1` exist on real silicon (refused here), the `c15,c8,2` wait-for-interrupt alias (accepted as a no-op for compatibility with BIOS code), `c1` bit 7 endianness (stored only; the emulator is little-endian) and the `U`/`XP` control bits (not modeled), the relative priority when an abort and an interrupt is recognized in the same cycle (Duet lets the abort win), ARM7TDMI abort base-register writeback (Duet rolls back on both models), whether `M` is required alongside `C`/`I` for cacheability (Duet requires it), the `RR` bit (no effect), write-miss allocation (none), ITCM load-mode read fallback to a covering and non-load-mode DTCM, DTCM never serving fetches, and acceptance of a 4 GiB TCM at base 0.
-- Deferred to later milestones: `SWP`/`SWPB`, saturation/DSP/media instructions, coprocessors other than CP15, cycle timing, MMIO peripherals (interrupt control, timers, DMA, IPC), `BIOSPROT`, the game-card interface, palette/VRAM/OAM, and the machine/scheduler layer. They will be added behind these interfaces rather than inside the instruction decoders.
+- Deferred to later milestones: `SWP`/`SWPB`, saturation/DSP/media instructions, coprocessors other than CP15, cycle-accurate timing, the remaining MMIO peripherals (DMA, IPC/FIFO, game-card IRQ, display/audio/wireless events), `BIOSPROT`, the game-card interface, and palette/VRAM/OAM. They will be added behind these interfaces rather than inside the instruction decoders.
