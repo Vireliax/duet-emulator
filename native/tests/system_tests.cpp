@@ -1962,6 +1962,7 @@ void testDmaRepeatTriggersAndPriorities() {
     DUET_CHECK(!m.arm9Dma().busy());  // Event-triggered channel waits armed.
 
     std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
     m.runMasterCycles(1536u);  // Cycles 0..1535: no HBlank yet.
     DUET_CHECK(m.masterCycles() == 1536u);
     DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
@@ -2033,14 +2034,32 @@ void testDmaRepeatTriggersAndPriorities() {
                                2u | kDmaArm9DisplayStart | kDmaIrq | kDmaEnable));
     DUET_CHECK(!m.arm9Dma().busy());  // Both armed for display-start.
 
-    m.stepMasterCycle();  // Cycle 0: display-start edge; DMA0 unit 1 only.
+    // No display-start edge on scanlines 0-1; the first edge is on line 2 at
+    // cycle 2 * 2130 = 4260.
+    const std::uint64_t displayStartCycle =
+        2u * static_cast<std::uint64_t>(Machine::kDisplayCyclesPerLine);
+    DUET_CHECK(displayStartCycle == 4260u);
+    m.runMasterCycles(Machine::kDisplayCyclesPerLine);  // Line 0.
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK(m.arm9Dma().enabled(0u));
+    DUET_CHECK(m.arm9Dma().enabled(1u));
+    m.runMasterCycles(Machine::kDisplayCyclesPerLine);  // Line 1.
+    DUET_CHECK(m.masterCycles() == displayStartCycle);
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000610u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+
+    m.stepMasterCycle();  // Cycle 4260: display-start edge; DMA0 unit 1 only.
     DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
     DUET_CHECK(half == 0x1111u);
     DUET_CHECK(m.bus().read16(kArm9, 0x02000610u, half));
     DUET_CHECK(half == 0u);
     DUET_CHECK(m.arm9Dma().busy());
 
-    m.runMasterCycles(2u);  // Cycles 1-2: DMA0 unit 2 finishes at cycle 2.
+    m.runMasterCycles(2u);  // Cycles 4261-4262: DMA0 unit 2 finishes.
     DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
     DUET_CHECK(half == 0x2222u);
     DUET_CHECK(m.bus().read16(kArm9, 0x02000610u, half));
@@ -2052,7 +2071,7 @@ void testDmaRepeatTriggersAndPriorities() {
     DUET_CHECK((m.arm9Interrupts().pending() & (1u << 9)) == 0u);
     DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 8));
 
-    m.runMasterCycles(3u);  // Cycles 3-5: DMA1 runs at cycles 3 and 5.
+    m.runMasterCycles(3u);  // DMA1 runs two ticks later (cycles 4263, 4265).
     DUET_CHECK(m.bus().read16(kArm9, 0x02000610u, half));
     DUET_CHECK(half == 0x3333u);
     DUET_CHECK(m.bus().read16(kArm9, 0x02000612u, half));
@@ -2060,6 +2079,108 @@ void testDmaRepeatTriggersAndPriorities() {
     DUET_CHECK(!m.arm9Dma().enabled(1u));
     DUET_CHECK(!m.arm9Dma().busy());
     DUET_CHECK((m.arm9Interrupts().pending() & (1u << 9)) != 0u);
+
+    // --- Mid-pass higher-priority preemption: a later-triggered DMA0 pauses
+    // an active DMA2 until DMA0's pass completes ---
+    m.reset();
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+    for (unsigned i = 0u; i < 4u; ++i) {
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000500u + i * 2u, src[i]));
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000600u + i * 2u, 0u));
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000610u + i * 2u, 0u));
+    }
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 8u), 4u | kDmaIrq | kDmaEnable));
+    m.runMasterCycles(3u);  // Cycles 0-2: DMA2 starts and moves unit 1.
+    DUET_CHECK(m.masterCycles() == 3u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
+    DUET_CHECK(half == 0x1111u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Dma().channelActive(2u));
+
+    // Arm DMA0 now; its first unit is due at cycle 4.
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 0u), 0x02000502u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 4u), 0x02000610u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u), 2u | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.arm9Dma().busy());
+    m.stepMasterCycle();  // Cycle 3: neither channel moves a unit.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0u);
+    m.stepMasterCycle();  // Cycle 4: DMA0 unit 1; DMA2 stays paused.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000610u, half));
+    DUET_CHECK(half == 0x2222u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Dma().channelActive(0u));
+    DUET_CHECK(m.arm9Dma().channelActive(2u));
+    m.stepMasterCycle();  // Cycle 5: DMA0 waiting; DMA2 still paused.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0u);
+    m.stepMasterCycle();  // Cycle 6: DMA0 unit 2 completes.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000612u, half));
+    DUET_CHECK(half == 0x3333u);
+    DUET_CHECK(!m.arm9Dma().enabled(0u));
+    DUET_CHECK(!m.arm9Dma().channelActive(0u));
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 8)) != 0u);
+    // DMA2 did not run in cycle 6 (one unit per tick, lower priority).
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Dma().channelActive(2u));
+
+    // DMA2 resumes: unit 2 at cycle 7, unit 3 at 9, unit 4 at 11.
+    m.stepMasterCycle();  // Cycle 7.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0x2222u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000604u, half));
+    DUET_CHECK(half == 0u);
+    m.runMasterCycles(3u);  // Cycles 8-10: unit 3 at cycle 9.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000604u, half));
+    DUET_CHECK(half == 0x3333u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000606u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Dma().channelActive(2u));
+    m.stepMasterCycle();  // Cycle 11: unit 4 completes DMA2.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000606u, half));
+    DUET_CHECK(half == 0x4444u);
+    DUET_CHECK(!m.arm9Dma().enabled(2u));
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 10)) != 0u);
+
+    // --- Self-disable re-entrancy: an active channel's own write clears its
+    // CNT enable bit, cancelling the pass with no further unit or IRQ ---
+    m.reset();
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000700u, 0u));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000704u, 0x03001234u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 0u), 0u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 0u), 0x02000700u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 4u), dmaReg(0u, 8u)));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u),
+                               2u | kDmaUnit32 | kDmaIrq | kDmaEnable));
+    m.runMasterCycles(2u);  // Immediate start delay (cycles 0-1).
+    DUET_CHECK(m.arm9Dma().busy());
+    DUET_CHECK(m.arm9Dma().enabled(0u));
+    m.stepMasterCycle();  // Cycle 2: unit 1 writes 0 to DMA0CNT.
+    DUET_CHECK(!m.arm9Dma().enabled(0u));
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK(!m.arm9Dma().channelActive(0u));
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 8)) == 0u);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 8u), word));
+    DUET_CHECK(word == 0u);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(1u, 0u), word));
+    DUET_CHECK(word == 0u);
+    m.runMasterCycles(8u);
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK(!m.arm9Dma().enabled(0u));
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 8)) == 0u);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 8u), word));
+    DUET_CHECK(word == 0u);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(1u, 0u), word));
+    DUET_CHECK(word == 0u);  // Would hold the 2nd word if unit 2 ran.
 
     // --- VBlank trigger at the start of line 192 ---
     m.reset();
@@ -2304,6 +2425,8 @@ void testIpcRegistersSyncAndFifos() {
     DUET_CHECK(ipc.readFifoRecv(kArm7) == 0x10Fu);
     DUET_CHECK(ipc.readFifoControl(kArm7) == 0xC101u);
     DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8101u);
+    ipc.writeFifoControl(kArm7, 0x8000u);  // Bit 14 = 0 leaves the error set.
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0xC101u);
     ipc.writeFifoControl(kArm7, 0xC000u);  // W1C error, keep FIFO enabled.
     DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8101u);
 
@@ -2347,6 +2470,18 @@ void testIpcRegistersSyncAndFifos() {
     ipc.writeFifoSend(kArm9, 0x111u);  // Condition goes false.
     DUET_CHECK(irq9.pending() == 0u);
     DUET_CHECK(ipc.readFifoRecv(kArm7) == 0x111u);  // Becomes empty: rises again.
+    DUET_CHECK(irq9.pending() == (1u << 17));
+    irq9.writeIf(1u << 17);
+    ipc.writeFifoControl(kArm9, 0x8000u);  // Disable send-empty IRQ after test.
+
+    // Flushing a non-empty send queue raises the send-empty IF edge.
+    ipc.writeFifoControl(kArm9, 0x8004u);  // Enable + send-empty IRQ enable.
+    DUET_CHECK(irq9.pending() == (1u << 17));  // Queue is empty: rises.
+    irq9.writeIf(1u << 17);
+    ipc.writeFifoSend(kArm9, 0x555u);  // Condition goes false.
+    DUET_CHECK(irq9.pending() == 0u);
+    ipc.writeFifoControl(kArm9, 0x800Cu);  // Enable + IRQ enable + flush.
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8105u);  // Bit 2 reads back.
     DUET_CHECK(irq9.pending() == (1u << 17));
     irq9.writeIf(1u << 17);
     ipc.writeFifoControl(kArm9, 0x8000u);  // Disable send-empty IRQ after test.

@@ -47,11 +47,12 @@ void Machine::serviceDisplayTriggers(std::uint64_t cycle) noexcept {
     const std::uint32_t line = frameCycle / kDisplayCyclesPerLine;
     const std::uint32_t lineCycle = frameCycle % kDisplayCyclesPerLine;
 
+    if (line >= kDisplayStartFirstLine && line < kDisplayStartEndLine &&
+        lineCycle == 0u) {
+        arm9Dma_.trigger(DmaController::Trigger::DisplayStart, cycle);
+        arm7Dma_.trigger(DmaController::Trigger::DisplayStart, cycle);
+    }
     if (line < kDisplayVisibleLines) {
-        if (lineCycle == 0u) {
-            arm9Dma_.trigger(DmaController::Trigger::DisplayStart, cycle);
-            arm7Dma_.trigger(DmaController::Trigger::DisplayStart, cycle);
-        }
         if (lineCycle == kDisplayVisibleCycles) {
             arm9Dma_.trigger(DmaController::Trigger::HBlank, cycle);
             arm7Dma_.trigger(DmaController::Trigger::HBlank, cycle);

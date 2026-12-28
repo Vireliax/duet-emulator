@@ -31,10 +31,10 @@ namespace duet::system {
 // The minimal display timing exists only to generate DMA trigger edges, not
 // to draw anything: 355 dots per line at 6 master cycles per dot (2130
 // cycles/line), 192 visible lines followed by 71 blank lines (263 lines,
-// 560190 cycles per frame). HBlank triggers at dot 256 of visible lines,
-// display-start at dot 0 of visible lines, and VBlank at the start of line
-// 192. These are edges, so a channel armed just after an edge waits for the
-// next one.
+// 560190 cycles per frame). HBlank triggers at dot 256 of visible lines
+// (0-191), display-start at dot 0 of scanlines 2-193 inclusive, and VBlank at
+// the start of line 192. These are edges, so a channel armed just after an
+// edge waits for the next one.
 class Machine {
 public:
     static constexpr std::uint32_t kMasterClockHz = 33513982u;
@@ -47,6 +47,8 @@ public:
     static constexpr std::uint32_t kDisplayVisibleCycles =
         kDisplayVisibleDots * kMasterCyclesPerDot;
     static constexpr std::uint32_t kDisplayVisibleLines = 192u;
+    static constexpr std::uint32_t kDisplayStartFirstLine = 2u;
+    static constexpr std::uint32_t kDisplayStartEndLine = 194u;
     static constexpr std::uint32_t kDisplayTotalLines = 263u;
     static constexpr std::uint32_t kDisplayFrameCycles =
         kDisplayCyclesPerLine * kDisplayTotalLines;
