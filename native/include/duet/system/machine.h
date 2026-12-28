@@ -28,6 +28,10 @@ public:
     static constexpr std::uint32_t kMasterClockHz = 33513982u;
 
     Machine();
+    Machine(const Machine&) = delete;
+    Machine& operator=(const Machine&) = delete;
+    Machine(Machine&&) = delete;
+    Machine& operator=(Machine&&) = delete;
 
     // Resets both CPUs, interrupt controllers, timer banks, keypad input and
     // KEYCNT, WRAMCNT, and the master clock. Main RAM, WRAM backing contents

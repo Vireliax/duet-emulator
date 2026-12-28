@@ -18,25 +18,27 @@ void TimerBank::reset() noexcept {
     }
 }
 
-std::uint64_t TimerBank::applyDecrements(Timer& timer, std::uint64_t decrements) noexcept {
-    if (decrements == 0u) {
+std::uint64_t TimerBank::applyIncrements(Timer& timer, std::uint64_t increments) noexcept {
+    if (increments == 0u) {
         return 0u;
     }
 
-    // A timer at counter value C overflows on its (C + 1)-th decrement.
-    const std::uint64_t untilFirstOverflow = static_cast<std::uint64_t>(timer.counter) + 1u;
-    if (decrements < untilFirstOverflow) {
+    // A timer at counter value C overflows after 0x10000 - C increments
+    // (when it wraps past 0xFFFF and reloads).
+    const std::uint64_t untilFirstOverflow =
+        0x10000u - static_cast<std::uint64_t>(timer.counter);
+    if (increments < untilFirstOverflow) {
         timer.counter = static_cast<std::uint16_t>(
-            static_cast<std::uint64_t>(timer.counter) - decrements);
+            static_cast<std::uint64_t>(timer.counter) + increments);
         return 0u;
     }
 
-    const std::uint64_t afterFirst = decrements - untilFirstOverflow;
-    const std::uint64_t period = static_cast<std::uint64_t>(timer.reload) + 1u;
+    const std::uint64_t afterFirst = increments - untilFirstOverflow;
+    const std::uint64_t period = 0x10000u - static_cast<std::uint64_t>(timer.reload);
     const std::uint64_t overflows = 1u + afterFirst / period;
     const std::uint64_t leftover = afterFirst % period;
     timer.counter = static_cast<std::uint16_t>(
-        static_cast<std::uint64_t>(timer.reload) - leftover);
+        static_cast<std::uint64_t>(timer.reload) + leftover);
     return overflows;
 }
 
@@ -53,20 +55,20 @@ void TimerBank::tick(std::uint64_t ticks) noexcept {
             continue;
         }
 
-        std::uint64_t decrements = 0u;
+        std::uint64_t increments = 0u;
         if (i > 0u && (timer.control & kControlCascade) != 0u) {
             // Cascade mode ignores this timer's prescaler (and phase).
-            decrements = overflows;
+            increments = overflows;
         } else {
             const std::uint64_t divisor = kPrescalers[timer.control & kPrescalerMask];
             const std::uint64_t whole = ticks / divisor;
             const std::uint64_t remainder = ticks % divisor;
             const std::uint64_t phase = static_cast<std::uint64_t>(timer.phase) + remainder;
-            decrements = whole + (phase >= divisor ? 1u : 0u);
+            increments = whole + (phase >= divisor ? 1u : 0u);
             timer.phase = static_cast<std::uint32_t>(phase % divisor);
         }
 
-        overflows = applyDecrements(timer, decrements);
+        overflows = applyIncrements(timer, increments);
         if (overflows != 0u && (timer.control & kControlIrqEnable) != 0u &&
             interrupts_ != nullptr) {
             interrupts_->raise(1u << (InterruptController::kTimer0Bit + i));
@@ -100,7 +102,9 @@ void TimerBank::writeControl(unsigned index, std::uint16_t value) noexcept {
 
     Timer& timer = timers_[index];
     const std::uint16_t previous = timer.control;
-    const std::uint16_t next = static_cast<std::uint16_t>(value & kControlImplementedMask);
+    const std::uint16_t mask =
+        index == 0u ? kTimer0ControlImplementedMask : kControlImplementedMask;
+    const std::uint16_t next = static_cast<std::uint16_t>(value & mask);
     const bool wasRunning = (previous & kControlStart) != 0u;
     const bool nowRunning = (next & kControlStart) != 0u;
 

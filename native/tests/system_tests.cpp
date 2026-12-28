@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <type_traits>
 #include <vector>
 
 #include "duet/system/interrupt_controller.h"
@@ -30,6 +31,17 @@ constexpr std::uint32_t kWramCnt = 0x04000247u;
 
 const std::uint32_t kMainCountArm9 = 0x02000000u;
 const std::uint32_t kMainCountArm7 = 0x02000004u;
+
+// Machine and SystemBus hold self-referential attachment pointers; moving or
+// copying them would leave those pointers targeting the old object.
+static_assert(!std::is_copy_constructible<Machine>::value, "Machine must not be copyable");
+static_assert(!std::is_copy_assignable<Machine>::value, "Machine must not be copy-assignable");
+static_assert(!std::is_move_constructible<Machine>::value, "Machine must not be movable");
+static_assert(!std::is_move_assignable<Machine>::value, "Machine must not be move-assignable");
+static_assert(!std::is_copy_constructible<SystemBus>::value, "SystemBus must not be copyable");
+static_assert(!std::is_copy_assignable<SystemBus>::value, "SystemBus must not be copy-assignable");
+static_assert(!std::is_move_constructible<SystemBus>::value, "SystemBus must not be movable");
+static_assert(!std::is_move_assignable<SystemBus>::value, "SystemBus must not be move-assignable");
 
 // ---------------------------------------------------------------------------
 // Small instruction encoders (independent of the CPU implementation).
@@ -212,9 +224,9 @@ void testSchedulerCadenceAndChunking() {
     for (Machine* m : {&d, &e}) {
         DUET_CHECK(m->memory().loadArm9Bios(arm9Image.data(), arm9Image.size()));
         DUET_CHECK(m->memory().loadArm7Bios(arm7Image.data(), arm7Image.size()));
-        DUET_CHECK(m->bus().write16(kArm9, kTimerBase, 7u));
+        DUET_CHECK(m->bus().write16(kArm9, kTimerBase, 0xFFF8u));  // period 8
         DUET_CHECK(m->bus().write16(kArm9, kTimerBase + 2u, 0x00C0u));
-        DUET_CHECK(m->bus().write16(kArm7, kTimerBase + 4u, 31u));
+        DUET_CHECK(m->bus().write16(kArm7, kTimerBase + 4u, 0xFFE0u));  // period 32
         DUET_CHECK(m->bus().write16(kArm7, kTimerBase + 6u, 0x0080u));  // IRQ off
     }
     const std::uint64_t total = 12345u;
@@ -236,11 +248,12 @@ void testSchedulerCadenceAndChunking() {
     DUET_CHECK(d.arm9Timers().counter(0u) == e.arm9Timers().counter(0u));
     DUET_CHECK(d.arm7Timers().counter(1u) == e.arm7Timers().counter(1u));
     // Explicit final state after 12345 master ticks (chunking-independent):
-    // ARM9 timer 0: reload 7, period 8, overflow on tick 8; the remaining
-    // 12337 ticks leave (12337 % 8) = 1 decrement after the last reload -> 6.
-    DUET_CHECK(d.arm9Timers().counter(0u) == 6u);
-    // ARM7 timer 1: reload 31, period 32; (12345 - 32) % 32 = 25 -> 31 - 25 = 6.
-    DUET_CHECK(d.arm7Timers().counter(1u) == 6u);
+    // ARM9 timer 0: reload 0xFFF8, period 8; 12345 = 1543 * 8 + 1, so the
+    // final counter is 0xFFF8 + 1 = 0xFFF9.
+    DUET_CHECK(d.arm9Timers().counter(0u) == 0xFFF9u);
+    // ARM7 timer 1: reload 0xFFE0, period 32; 12345 = 385 * 32 + 25, so the
+    // final counter is 0xFFE0 + 25 = 0xFFF9.
+    DUET_CHECK(d.arm7Timers().counter(1u) == 0xFFF9u);
     // Only ARM9 timer 0 has IRQ enabled, so only ARM9 IF bit 3 is pending.
     DUET_CHECK(d.arm9Interrupts().pending() == (1u << 3));
     DUET_CHECK(d.arm7Interrupts().pending() == 0u);
@@ -255,17 +268,17 @@ void testTimersRunAlongsideCpuExecution() {
     DUET_CHECK(m.memory().loadArm7Bios(arm7Image.data(), arm7Image.size()));
 
     // Start both timer 0 banks through the guest bus before running.
-    DUET_CHECK(m.bus().write16(kArm9, kTimerBase, 9u));
+    DUET_CHECK(m.bus().write16(kArm9, kTimerBase, 0xFFF6u));  // period 10
     DUET_CHECK(m.bus().write16(kArm9, kTimerBase + 2u, 0x00C0u));
-    DUET_CHECK(m.bus().write16(kArm7, kTimerBase, 4u));
+    DUET_CHECK(m.bus().write16(kArm7, kTimerBase, 0xFFFBu));  // period 5
     DUET_CHECK(m.bus().write16(kArm7, kTimerBase + 2u, 0x00C0u));
 
     m.runMasterCycles(12u);
 
-    // ARM9 counter: reload 9 -> overflow at tick 10 -> 2 more decrements = 7.
-    DUET_CHECK(m.arm9Timers().counter(0u) == 7u);
-    // ARM7 counter: reload 4 -> overflow at ticks 5 and 10 -> 2 decrements = 2.
-    DUET_CHECK(m.arm7Timers().counter(0u) == 2u);
+    // ARM9 counter: reload 0xFFF6 -> overflow at tick 10 -> 2 increments = 0xFFF8.
+    DUET_CHECK(m.arm9Timers().counter(0u) == 0xFFF8u);
+    // ARM7 counter: reload 0xFFFB -> overflows at ticks 5 and 10 -> 2 increments = 0xFFFD.
+    DUET_CHECK(m.arm7Timers().counter(0u) == 0xFFFDu);
     DUET_CHECK(m.arm9Interrupts().pending() == (1u << 3));
     DUET_CHECK(m.arm7Interrupts().pending() == (1u << 3));
 
@@ -280,12 +293,12 @@ void testTimersRunAlongsideCpuExecution() {
     // Reads through the bus return the current counter; control round-trips.
     std::uint16_t value = 0u;
     DUET_CHECK(m.bus().read16(kArm9, kTimerBase, value));
-    DUET_CHECK(value == 7u);
+    DUET_CHECK(value == 0xFFF8u);
     DUET_CHECK(m.bus().read16(kArm9, kTimerBase + 2u, value));
     DUET_CHECK(value == 0x00C0u);
     std::uint32_t word = 0u;
     DUET_CHECK(m.bus().read32(kArm9, kTimerBase, word));
-    DUET_CHECK(word == (0x00C0u << 16 | 7u));
+    DUET_CHECK(word == (0x00C0u << 16 | 0xFFF8u));
 }
 
 // ---------------------------------------------------------------------------
@@ -693,6 +706,21 @@ void testInterruptMaskingAndWriteOneToClear() {
     DUET_CHECK(irq9.pending() == (1u << 12));
     DUET_CHECK(m.bus().write32(kArm7, kIme, 0u));
     irq9.setIme(false);
+
+    // Reattaching a controller to another CPU drops the old CPU's line.
+    InterruptController reattach(kArm9);
+    Cpu cpuA(kArm9);
+    Cpu cpuB(kArm9);
+    reattach.attach(&cpuA);
+    reattach.setIme(true);
+    reattach.setIe(1u << 5);
+    reattach.raise(1u << 5);
+    DUET_CHECK(cpuA.irqLine());
+    reattach.attach(&cpuB);
+    DUET_CHECK(!cpuA.irqLine());
+    DUET_CHECK(cpuB.irqLine());
+    reattach.acknowledge(1u << 5);
+    DUET_CHECK(!cpuB.irqLine());
 }
 
 void testIrqEntryAtInstructionBoundaryAndHandlerAck() {
@@ -703,9 +731,10 @@ void testIrqEntryAtInstructionBoundaryAndHandlerAck() {
     DUET_CHECK(m.memory().loadArm9Bios(bios.image.data(), bios.image.size()));
     DUET_CHECK(m.memory().loadArm7Bios(arm7Image.data(), arm7Image.size()));
 
-    // Timer 0: reload 1, prescaler 1, IRQ enabled, started. Overflows after
-    // 2 ticks and every 2 ticks after that.
-    DUET_CHECK(m.bus().write16(kArm9, kTimerBase, 1u));
+    // Timer 0: reload 0xFFFE, prescaler 1, IRQ enabled, started. Period is
+    // 0x10000 - 0xFFFE = 2 ticks: the counter goes 0xFFFE -> 0xFFFF on tick 1
+    // and overflows on ticks 2, 4, 6, ...
+    DUET_CHECK(m.bus().write16(kArm9, kTimerBase, 0xFFFEu));
     DUET_CHECK(m.bus().write16(kArm9, kTimerBase + 2u, 0x00C0u));
     DUET_CHECK(m.bus().write32(kArm9, kIe, 1u << 3));
     DUET_CHECK(m.bus().write32(kArm9, kIme, 1u));
@@ -715,7 +744,7 @@ void testIrqEntryAtInstructionBoundaryAndHandlerAck() {
     const std::uint32_t oldCpsr = m.arm9().cpsr();
     DUET_CHECK((oldCpsr & kCpsrI) != 0u);  // IRQ masked at reset
 
-    // Tick 1: timers tick (no overflow: counter 1 -> 0), ARM9 executes B to
+    // Tick 1: timers tick (no overflow: counter 0xFFFE -> 0xFFFF), ARM9 executes B to
     // 0x40, ARM7 spins, ARM9 executes MSR CPSR_c, #0x13 (unmasks IRQ). The
     // IRQ flag is still clear after the tick, and the next ARM9 slot is the
     // spin instruction.
@@ -739,7 +768,7 @@ void testIrqEntryAtInstructionBoundaryAndHandlerAck() {
     DUET_CHECK((m.arm9().cpsr() & kCpsrI) != 0u);
     DUET_CHECK(m.arm9().reg(14u) == 0xFFFF0048u);
 
-    // Tick 3: no timer overflow (counter 1 -> 0), but IRQ is masked inside the
+    // Tick 3: no timer overflow (counter 0xFFFE -> 0xFFFF), but IRQ is masked inside the
     // handler. ARM9 runs two handler slots: LDR R0 (IF address) -> PC
     // 0xFFFF0064, then MOV R1, #8 -> PC 0xFFFF0068. IF stays pending.
     m.stepMasterCycle();
@@ -818,38 +847,40 @@ void testTimerPrescalersExact() {
     for (unsigned prescaler = 0u; prescaler < 4u; ++prescaler) {
         const std::uint32_t d = divisors[prescaler];
 
-        // Reload 1: first overflow at (1 + 1) * D ticks.
+        // Reload 0xFFFE: period is 2 increments, so the first overflow is at
+        // 2 * D ticks.
         {
             TimerBank bank;
             InterruptController irq(kArm9);
             bank.attach(&irq);
-            bank.writeReload(0u, 1u);
+            bank.writeReload(0u, 0xFFFEu);
             bank.writeControl(0u, static_cast<std::uint16_t>(0x00C0u | prescaler));
-            DUET_CHECK(bank.counter(0u) == 1u);
+            DUET_CHECK(bank.counter(0u) == 0xFFFEu);
             bank.tick(2u * d - 1u);
-            DUET_CHECK(bank.counter(0u) == 0u);
+            DUET_CHECK(bank.counter(0u) == 0xFFFFu);
             DUET_CHECK(irq.pending() == 0u);
             bank.tick(1u);
             DUET_CHECK(irq.pending() == (1u << 3));
-            DUET_CHECK(bank.counter(0u) == 1u);  // reloaded
+            DUET_CHECK(bank.counter(0u) == 0xFFFEu);  // reloaded
             irq.acknowledge(0xFFFFFFFFu);
             bank.tick(2u * d);
             DUET_CHECK(irq.pending() == (1u << 3));
-            DUET_CHECK(bank.counter(0u) == 1u);
+            DUET_CHECK(bank.counter(0u) == 0xFFFEu);
         }
 
-        // Reload 0: overflow every D ticks, counter stays 0.
+        // Reload 0xFFFF: period is 1 increment, so the timer overflows every D
+        // ticks and the counter stays at 0xFFFF.
         {
             TimerBank bank;
             InterruptController irq(kArm9);
             bank.attach(&irq);
-            bank.writeReload(0u, 0u);
+            bank.writeReload(1u, 0xFFFFu);
             bank.writeControl(1u, static_cast<std::uint16_t>(0x00C0u | prescaler));
             bank.tick(d - 1u);
-            DUET_CHECK(bank.counter(1u) == 0u);
+            DUET_CHECK(bank.counter(1u) == 0xFFFFu);
             DUET_CHECK(irq.pending() == 0u);
             bank.tick(1u);
-            DUET_CHECK(bank.counter(1u) == 0u);
+            DUET_CHECK(bank.counter(1u) == 0xFFFFu);
             DUET_CHECK(irq.pending() == (1u << 4));  // timer 1 -> bit 4
         }
     }
@@ -878,38 +909,38 @@ void testTimerReloadStartStopAndReads() {
     DUET_CHECK(bank.irqEnabled(2u));
 
     bank.tick(1u);
-    DUET_CHECK(bank.counter(2u) == 0x1233u);
+    DUET_CHECK(bank.counter(2u) == 0x1235u);
     DUET_CHECK(irq.pending() == 0u);
 
     // Reading does not disturb the counter or prescaler.
-    DUET_CHECK(bank.counter(2u) == 0x1233u);
+    DUET_CHECK(bank.counter(2u) == 0x1235u);
 
     // Writing L while running only changes the reload value; the current
     // counter is unchanged.
     bank.writeReload(2u, 0x0100u);
     DUET_CHECK(bank.reload(2u) == 0x0100u);
-    DUET_CHECK(bank.counter(2u) == 0x1233u);
+    DUET_CHECK(bank.counter(2u) == 0x1235u);
 
     // Stop freezes the counter and does not reload.
     bank.writeControl(2u, 0x0040u);
     DUET_CHECK(!bank.running(2u));
-    DUET_CHECK(bank.counter(2u) == 0x1233u);
+    DUET_CHECK(bank.counter(2u) == 0x1235u);
     bank.tick(1000u);
-    DUET_CHECK(bank.counter(2u) == 0x1233u);
+    DUET_CHECK(bank.counter(2u) == 0x1235u);
     DUET_CHECK(irq.pending() == 0u);
 
     // Restart: 0 -> 1 copies the latest reload (0x0100).
     bank.writeControl(2u, 0x00C0u);
     DUET_CHECK(bank.counter(2u) == 0x0100u);
     bank.tick(1u);
-    DUET_CHECK(bank.counter(2u) == 0x00FFu);
+    DUET_CHECK(bank.counter(2u) == 0x0101u);
 
     // Writing control again with start already 1 does not reload the counter
     // and does not reset the running count.
     bank.writeControl(2u, 0x00C0u);
-    DUET_CHECK(bank.counter(2u) == 0x00FFu);
+    DUET_CHECK(bank.counter(2u) == 0x0101u);
     bank.tick(1u);
-    DUET_CHECK(bank.counter(2u) == 0x00FEu);
+    DUET_CHECK(bank.counter(2u) == 0x0102u);
 
     // IRQ enable/disable and unused control bits.
     bank.writeControl(2u, 0xFFFFu);
@@ -919,34 +950,40 @@ void testTimerReloadStartStopAndReads() {
     DUET_CHECK(bank.control(2u) == 0x0080u);
     DUET_CHECK(!bank.irqEnabled(2u));
 
-    // Unused bits (0x38) read zero. Timer 0 stores its cascade bit but,
-    // having no previous timer, still counts at its own prescaler (F/1 here).
+    // Unused bits (0x38) read zero. Timer 0 does not implement the cascade bit
+    // (hardware marks it not used in TM0CNT_H), so bit 2 is also masked out.
     bank.writeReload(0u, 5u);
-    // All bits set except prescaler bits 0-1 (kept at F/1); only 0x00C4 remains.
+    // All bits set except prescaler bits 0-1 (kept at F/1); only 0x00C0 remains.
     bank.writeControl(0u, 0xFFF4u);
-    DUET_CHECK(bank.control(0u) == 0x00C4u);
-    DUET_CHECK(bank.cascaded(0u) == true);
+    DUET_CHECK(bank.control(0u) == 0x00C0u);
+    DUET_CHECK(!bank.cascaded(0u));
     DUET_CHECK(bank.counter(0u) == 5u);  // 0 -> 1 start edge copies reload
-    bank.tick(1u);  // 5 -> 4 as a normal timer at F/1
-    DUET_CHECK(bank.counter(0u) == 4u);
-    bank.tick(5u);  // 4 -> overflow on the 5th decrement, reload 5
-    DUET_CHECK(bank.counter(0u) == 5u);
+    bank.tick(1u);  // up-counter at F/1: 5 -> 6
+    DUET_CHECK(bank.counter(0u) == 6u);
+
+    // Reload 0xFFFF gives a period of one increment.
+    bank.writeReload(0u, 0xFFFFu);
+    bank.writeControl(0u, 0x0000u);
+    bank.writeControl(0u, 0x00C0u);
+    bank.tick(1u);
+    DUET_CHECK(bank.counter(0u) == 0xFFFFu);
     DUET_CHECK(irq.pending() == (1u << 3));
 }
 
 void testTimerOverflowBoundariesAndLargeChunks() {
-    // reload = 0xFFFF: period is 65536 ticks, not 65535.
+    // reload = 0: period is 65536 increments (the counter wraps past 0xFFFF).
     {
         TimerBank bank;
         InterruptController irq(kArm9);
         bank.attach(&irq);
-        bank.writeReload(0u, 0xFFFFu);
+        bank.writeReload(0u, 0u);
         bank.writeControl(0u, 0x00C0u);
-        bank.tick(65535u);
         DUET_CHECK(bank.counter(0u) == 0u);
+        bank.tick(65535u);
+        DUET_CHECK(bank.counter(0u) == 0xFFFFu);
         DUET_CHECK(irq.pending() == 0u);
         bank.tick(1u);
-        DUET_CHECK(bank.counter(0u) == 0xFFFFu);
+        DUET_CHECK(bank.counter(0u) == 0u);
         DUET_CHECK(irq.pending() == (1u << 3));
     }
 
@@ -955,15 +992,15 @@ void testTimerOverflowBoundariesAndLargeChunks() {
         TimerBank bank;
         InterruptController irq(kArm9);
         bank.attach(&irq);
-        bank.writeReload(0u, 0xFFFFu);
+        bank.writeReload(0u, 0u);
         bank.writeControl(0u, 0x00C0u);
         bank.tick(100u);
-        DUET_CHECK(bank.counter(0u) == 0xFF9Bu);
+        DUET_CHECK(bank.counter(0u) == 0x0064u);
         DUET_CHECK(irq.pending() == 0u);
         bank.tick(100u);
-        DUET_CHECK(bank.counter(0u) == 0xFF37u);
+        DUET_CHECK(bank.counter(0u) == 0x00C8u);
         bank.tick(65536u - 200u);
-        DUET_CHECK(bank.counter(0u) == 0xFFFFu);
+        DUET_CHECK(bank.counter(0u) == 0u);
         DUET_CHECK(irq.pending() == (1u << 3));
     }
 
@@ -972,50 +1009,52 @@ void testTimerOverflowBoundariesAndLargeChunks() {
         TimerBank bank;
         InterruptController irq(kArm7);
         bank.attach(&irq);
-        bank.writeReload(3u, 0u);  // reload 0: overflow every 64 ticks
+        bank.writeReload(3u, 0xFFFFu);  // period 1 increment -> overflow every 64 ticks
         bank.writeControl(3u, static_cast<std::uint16_t>(0x00C1u));
         bank.tick(63u);
         DUET_CHECK(irq.pending() == 0u);
+        DUET_CHECK(bank.counter(3u) == 0xFFFFu);
         bank.tick(1u);
         DUET_CHECK(irq.pending() == (1u << 6));
+        DUET_CHECK(bank.counter(3u) == 0xFFFFu);
         irq.acknowledge(0xFFFFFFFFu);
-        bank.tick(63u);  // 63 / 64 ticks after the overflow: no new decrement
+        bank.tick(63u);  // 63 / 64 ticks after the overflow: no new increment
         DUET_CHECK(irq.pending() == 0u);
-        DUET_CHECK(bank.counter(3u) == 0u);
+        DUET_CHECK(bank.counter(3u) == 0xFFFFu);
         bank.tick(1u);
         DUET_CHECK(irq.pending() == (1u << 6));
-        DUET_CHECK(bank.counter(3u) == 0u);
+        DUET_CHECK(bank.counter(3u) == 0xFFFFu);
 
         // Many overflow periods in one call report one pending bit with the
-        // exact final counter (reload - leftover decrements).
+        // exact final counter (reload + leftover increments).
         irq.acknowledge(0xFFFFFFFFu);
-        bank.writeReload(3u, 9u);
+        bank.writeReload(3u, 0xFFF6u);  // period 10 increments
         bank.writeControl(3u, 0x0001u);  // stop: freezes counter and phase
-        bank.writeControl(3u, 0x00C1u);  // 0 -> 1 restart: counter = 9, phase 0
-        DUET_CHECK(bank.counter(3u) == 9u);
-        bank.tick(64u * 10u + 64u * 3u);  // 10 periods + 3 decrements
+        bank.writeControl(3u, 0x00C1u);  // 0 -> 1 restart: counter = 0xFFF6, phase 0
+        DUET_CHECK(bank.counter(3u) == 0xFFF6u);
+        bank.tick(64u * 10u + 64u * 3u);  // 10 increments (1 overflow) + 3
         DUET_CHECK(irq.pending() == (1u << 6));
-        DUET_CHECK(bank.counter(3u) == 6u);
+        DUET_CHECK(bank.counter(3u) == 0xFFF9u);
     }
 
     // Write 32-bit word while running: start already 1 does not reload.
     {
         TimerBank bank;
-        bank.writeWord(1u, 0x00C00005u);
-        DUET_CHECK(bank.counter(1u) == 5u);
-        DUET_CHECK(bank.reload(1u) == 5u);
+        bank.writeWord(1u, 0x00C0FFF8u);
+        DUET_CHECK(bank.counter(1u) == 0xFFF8u);
+        DUET_CHECK(bank.reload(1u) == 0xFFF8u);
         DUET_CHECK(bank.control(1u) == 0x00C0u);
         bank.tick(2u);
-        DUET_CHECK(bank.counter(1u) == 3u);
-        bank.writeWord(1u, 0x00C00010u);
-        DUET_CHECK(bank.reload(1u) == 0x10u);
-        DUET_CHECK(bank.counter(1u) == 3u);
+        DUET_CHECK(bank.counter(1u) == 0xFFFAu);
+        bank.writeWord(1u, 0x00C0FFF0u);
+        DUET_CHECK(bank.reload(1u) == 0xFFF0u);
+        DUET_CHECK(bank.counter(1u) == 0xFFFAu);
         DUET_CHECK(bank.control(1u) == 0x00C0u);
-        DUET_CHECK(bank.readWord(1u) == 0x00C00003u);
-        bank.tick(3u);  // counter 3 -> 0 without overflow
-        DUET_CHECK(bank.counter(1u) == 0u);
-        bank.tick(1u);  // overflow, reload 0x10
-        DUET_CHECK(bank.counter(1u) == 0x10u);
+        DUET_CHECK(bank.readWord(1u) == 0x00C0FFFAu);
+        bank.tick(5u);  // 0xFFFA + 5 = 0xFFFF without overflow
+        DUET_CHECK(bank.counter(1u) == 0xFFFFu);
+        bank.tick(1u);  // overflow, reload 0xFFF0
+        DUET_CHECK(bank.counter(1u) == 0xFFF0u);
     }
 
     // Changing prescaler mid-run resets the phase deterministically.
@@ -1029,7 +1068,7 @@ void testTimerOverflowBoundariesAndLargeChunks() {
         DUET_CHECK(bank.counter(0u) == 0x100u);
         bank.writeControl(0u, 0x0080u);  // switch to /1, still running
         bank.tick(1u);
-        DUET_CHECK(bank.counter(0u) == 0xFFu);
+        DUET_CHECK(bank.counter(0u) == 0x0101u);
     }
 
     // Cascade timer ignores its own prescaler bits and phase.
@@ -1037,20 +1076,20 @@ void testTimerOverflowBoundariesAndLargeChunks() {
         TimerBank bank;
         InterruptController irq(kArm9);
         bank.attach(&irq);
-        bank.writeReload(0u, 0u);
-        bank.writeControl(0u, 0x0080u);  // timer 0 overflow every tick, IRQ off
-        bank.writeReload(1u, 3u);
+        bank.writeReload(0u, 0xFFFFu);
+        bank.writeControl(0u, 0x0080u);  // timer 0 period 1, IRQ off
+        bank.writeReload(1u, 0xFFFCu);   // cascade period 4 increments
         bank.writeControl(1u, 0x00C7u);  // cascade + prescaler 3, IRQ on
-        bank.tick(1u);                   // T0 overflows; T1 3 -> 2
-        DUET_CHECK(bank.counter(1u) == 2u);
+        bank.tick(1u);                   // T0 overflows; T1 0xFFFC -> 0xFFFD
+        DUET_CHECK(bank.counter(1u) == 0xFFFDu);
         DUET_CHECK(irq.pending() == 0u);
-        bank.tick(1u);                   // T1 2 -> 1
-        DUET_CHECK(bank.counter(1u) == 1u);
-        bank.tick(1u);                   // T1 1 -> 0
-        DUET_CHECK(bank.counter(1u) == 0u);
+        bank.tick(1u);                   // T1 0xFFFD -> 0xFFFE
+        DUET_CHECK(bank.counter(1u) == 0xFFFEu);
+        bank.tick(1u);                   // T1 0xFFFE -> 0xFFFF
+        DUET_CHECK(bank.counter(1u) == 0xFFFFu);
         DUET_CHECK(irq.pending() == 0u);
-        bank.tick(1u);                   // T1 0 -> overflow, reload 3
-        DUET_CHECK(bank.counter(1u) == 3u);
+        bank.tick(1u);                   // T1 0xFFFF -> overflow, reload 0xFFFC
+        DUET_CHECK(bank.counter(1u) == 0xFFFCu);
         DUET_CHECK(irq.pending() == (1u << 4));
         DUET_CHECK((irq.pending() & (1u << 3)) == 0u);  // T0 IRQ disabled
 
@@ -1058,7 +1097,7 @@ void testTimerOverflowBoundariesAndLargeChunks() {
         irq.acknowledge(0xFFFFFFFFu);
         bank.writeControl(0u, 0x0000u);
         bank.tick(100u);
-        DUET_CHECK(bank.counter(1u) == 3u);
+        DUET_CHECK(bank.counter(1u) == 0xFFFCu);
         DUET_CHECK(irq.pending() == 0u);
     }
 
@@ -1067,10 +1106,10 @@ void testTimerOverflowBoundariesAndLargeChunks() {
         TimerBank bank;
         InterruptController irq(kArm9);
         bank.attach(&irq);
-        bank.writeReload(1u, 0u);
+        bank.writeReload(1u, 0x1234u);
         bank.writeControl(1u, 0x00C4u);  // cascade, start, IRQ on
         bank.tick(1000u);
-        DUET_CHECK(bank.counter(1u) == 0u);
+        DUET_CHECK(bank.counter(1u) == 0x1234u);
         DUET_CHECK(irq.pending() == 0u);
     }
 
@@ -1079,113 +1118,121 @@ void testTimerOverflowBoundariesAndLargeChunks() {
         TimerBank bank;
         InterruptController irq(kArm9);
         bank.attach(&irq);
-        bank.writeReload(0u, 0u);
-        bank.writeControl(0u, 0x00C0u);
-        bank.writeReload(1u, 1u);
-        bank.writeControl(1u, 0x00C4u);
-        bank.writeReload(2u, 0u);
-        bank.writeControl(2u, 0x00C4u);
-        bank.writeReload(3u, 0u);
-        bank.writeControl(3u, 0x00C4u);
+        bank.writeReload(0u, 0xFFFFu);
+        bank.writeControl(0u, 0x00C0u);  // T0 period 1
+        bank.writeReload(1u, 0xFFFEu);
+        bank.writeControl(1u, 0x00C4u);  // T1 period 2
+        bank.writeReload(2u, 0xFFFFu);
+        bank.writeControl(2u, 0x00C4u);  // T2 period 1
+        bank.writeReload(3u, 0xFFFFu);
+        bank.writeControl(3u, 0x00C4u);  // T3 period 1
 
-        // Tick 1: T0 overflows (bit 3); T1 1 -> 0; T2/T3 do not decrement.
+        // Tick 1: T0 overflows (bit 3); T1 0xFFFE -> 0xFFFF; T2/T3 get no
+        // increment.
         bank.tick(1u);
         DUET_CHECK(irq.pending() == (1u << 3));
-        DUET_CHECK(bank.counter(1u) == 0u);
-        DUET_CHECK(bank.counter(2u) == 0u);
-        DUET_CHECK(bank.counter(3u) == 0u);
+        DUET_CHECK(bank.counter(1u) == 0xFFFFu);
+        DUET_CHECK(bank.counter(2u) == 0xFFFFu);
+        DUET_CHECK(bank.counter(3u) == 0xFFFFu);
 
-        // Tick 2: T0 overflows (bit 3); T1 0 -> overflow (bit 4), reload 1;
-        // T2 0 -> overflow (bit 5), reload 0; T3 0 -> overflow (bit 6).
+        // Tick 2: T0 overflows (bit 3); T1 0xFFFF -> overflow (bit 4), reload
+        // 0xFFFE; T2 0xFFFF -> overflow (bit 5), reload 0xFFFF; T3 0xFFFF ->
+        // overflow (bit 6), reload 0xFFFF.
         bank.tick(1u);
         DUET_CHECK(irq.pending() == 0x78u);
-        DUET_CHECK(bank.counter(1u) == 1u);
-        DUET_CHECK(bank.counter(2u) == 0u);
-        DUET_CHECK(bank.counter(3u) == 0u);
+        DUET_CHECK(bank.counter(1u) == 0xFFFEu);
+        DUET_CHECK(bank.counter(2u) == 0xFFFFu);
+        DUET_CHECK(bank.counter(3u) == 0xFFFFu);
     }
 
-    // Cascade with reload 0xFFFF / upstream reload 0xFFFF boundaries.
+    // Cascade boundaries with reload 0 / 0xFFFF.
     {
+        // Upstream period 1; cascade timer reload 0 has period 65536.
         TimerBank bank;
         InterruptController irq(kArm9);
         bank.attach(&irq);
         bank.writeReload(0u, 0xFFFFu);
-        bank.writeControl(0u, 0x00C0u);
+        bank.writeControl(0u, 0x0080u);  // T0 overflow every tick, IRQ off
         bank.writeReload(1u, 0u);
-        bank.writeControl(1u, 0x00C4u);
-
+        bank.writeControl(1u, 0x00C4u);  // cascade, IRQ on, counter = 0
         bank.tick(65535u);
         DUET_CHECK(irq.pending() == 0u);
-        DUET_CHECK(bank.counter(0u) == 0u);
-        DUET_CHECK(bank.counter(1u) == 0u);
-        bank.tick(1u);  // T0 overflows once; T1 0 -> overflow, reload 0
-        DUET_CHECK(irq.pending() == ((1u << 3) | (1u << 4)));
+        DUET_CHECK(bank.counter(0u) == 0xFFFFu);
+        DUET_CHECK(bank.counter(1u) == 0xFFFFu);
+        bank.tick(1u);  // T0 overflows once more; T1 wraps and reloads 0
+        DUET_CHECK(irq.pending() == (1u << 4));
         DUET_CHECK(bank.counter(0u) == 0xFFFFu);
         DUET_CHECK(bank.counter(1u) == 0u);
 
-        // T1 reload 0xFFFF needs 65536 upstream overflows to overflow.
+        // Upstream reload 0 has period 65536; cascade timer reload 0xFFFF has
+        // period 1 and overflows on the first upstream overflow.
         irq.acknowledge(0xFFFFFFFFu);
-        bank.writeReload(1u, 0xFFFFu);
-        bank.writeControl(1u, 0x00C4u);  // start already 1: no reload of counter
-        // Restart both cleanly so T1 counter = 0xFFFF.
         bank.writeControl(0u, 0x0000u);
         bank.writeControl(1u, 0x0000u);
         bank.writeReload(0u, 0u);
-        bank.writeControl(0u, 0x0080u);  // T0 overflow every tick, IRQ off
-        bank.writeControl(1u, 0x00C4u);  // T1 cascade starts with reload 0xFFFF
+        bank.writeControl(0u, 0x0080u);  // T0 period 65536, IRQ off
+        bank.writeReload(1u, 0xFFFFu);
+        bank.writeControl(1u, 0x00C4u);  // T1 period 1, IRQ on
         DUET_CHECK(bank.counter(1u) == 0xFFFFu);
-
+        bank.tick(65535u);
+        DUET_CHECK(irq.pending() == 0u);
+        DUET_CHECK(bank.counter(0u) == 0xFFFFu);
+        DUET_CHECK(bank.counter(1u) == 0xFFFFu);
         bank.tick(1u);
-        DUET_CHECK(bank.counter(1u) == 0xFFFEu);
-        DUET_CHECK((irq.pending() & (1u << 4)) == 0u);
-        bank.tick(65534u);  // total 65535 decrements: counter 0, no overflow yet
-        DUET_CHECK(bank.counter(1u) == 0u);
-        DUET_CHECK((irq.pending() & (1u << 4)) == 0u);
-        bank.tick(1u);  // 65536th decrement: overflow, reload 0xFFFF
+        DUET_CHECK(irq.pending() == (1u << 4));
+        DUET_CHECK(bank.counter(0u) == 0u);
         DUET_CHECK(bank.counter(1u) == 0xFFFFu);
-        DUET_CHECK((irq.pending() & (1u << 4)) != 0u);
     }
 }
 
 void testTimerPerCpuIndependenceAndNoDrift() {
     Machine m;
-    // ARM9 timer 0 reload 10, ARM7 timer 0 reload 20; both /1, IRQ on, start.
-    DUET_CHECK(m.bus().write16(kArm9, kTimerBase, 10u));
+    // ARM9 timer 0 reload 0xFFFE (period 2); ARM7 timer 0 reload 0xFFFD
+    // (period 3); both /1, IRQ on, started.
+    DUET_CHECK(m.bus().write16(kArm9, kTimerBase, 0xFFFEu));
     DUET_CHECK(m.bus().write16(kArm9, kTimerBase + 2u, 0x00C0u));
-    DUET_CHECK(m.bus().write16(kArm7, kTimerBase, 20u));
+    DUET_CHECK(m.bus().write16(kArm7, kTimerBase, 0xFFFDu));
     DUET_CHECK(m.bus().write16(kArm7, kTimerBase + 2u, 0x00C0u));
 
     // No BIOS is loaded: CPUs will take aborts, but that does not affect the
     // timer banks.
     m.runMasterCycles(3u);
-    DUET_CHECK(m.arm9Timers().counter(0u) == 7u);
-    DUET_CHECK(m.arm7Timers().counter(0u) == 17u);
-    DUET_CHECK(m.arm9Interrupts().pending() == 0u);
-    DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+    // ARM9: 0xFFFE -> 0xFFFF -> overflow 0xFFFE -> 0xFFFF.
+    DUET_CHECK(m.arm9Timers().counter(0u) == 0xFFFFu);
+    // ARM7: 0xFFFD -> 0xFFFE -> 0xFFFF -> overflow 0xFFFD.
+    DUET_CHECK(m.arm7Timers().counter(0u) == 0xFFFDu);
+    DUET_CHECK(m.arm9Interrupts().pending() == (1u << 3));
+    DUET_CHECK(m.arm7Interrupts().pending() == (1u << 3));
 
-    // Stop the ARM7 timer; ARM9 keeps counting.
+    // Stop the ARM7 timer and clear pending bits; ARM9 keeps counting.
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 3));
+    DUET_CHECK(m.bus().write32(kArm7, kIf, 1u << 3));
     DUET_CHECK(m.bus().write16(kArm7, kTimerBase + 2u, 0x0040u));
     m.runMasterCycles(3u);
-    DUET_CHECK(m.arm9Timers().counter(0u) == 4u);
-    DUET_CHECK(m.arm7Timers().counter(0u) == 17u);
+    // ARM9: 0xFFFF -> overflow 0xFFFE -> 0xFFFF -> overflow 0xFFFE.
+    DUET_CHECK(m.arm9Timers().counter(0u) == 0xFFFEu);
+    DUET_CHECK(m.arm7Timers().counter(0u) == 0xFFFDu);
+    DUET_CHECK(m.arm9Interrupts().pending() == (1u << 3));
+    DUET_CHECK(m.arm7Interrupts().pending() == 0u);
 
     // ARM9 timer 2 overflow sets only ARM9 IF bit 5.
-    DUET_CHECK(m.bus().write16(kArm9, kTimerBase + 8u, 0u));
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 3));
+    DUET_CHECK(m.bus().write16(kArm9, kTimerBase + 8u, 0xFFFFu));
     DUET_CHECK(m.bus().write16(kArm9, kTimerBase + 10u, 0x00C0u));
     m.stepMasterCycle();
     DUET_CHECK(m.arm9Interrupts().pending() == (1u << 5));
     DUET_CHECK(m.arm7Interrupts().pending() == 0u);
-    DUET_CHECK((m.arm9().irqLine() == false));  // IME is 0
+    DUET_CHECK(!m.arm9().irqLine());  // IME is 0
 
     // No drift over repeated overflow boundaries in mixed chunks.
     TimerBank bank;
     InterruptController irq(kArm9);
     bank.attach(&irq);
-    bank.writeReload(0u, 0u);          // overflow every tick, IRQ off
+    bank.writeReload(0u, 0xFFFFu);     // T0 overflow every tick, IRQ off
     bank.writeControl(0u, 0x0080u);
-    bank.writeReload(1u, 0xFFFFu);
+    bank.writeReload(1u, 0u);          // cascade reload 0: period 65536 increments
     bank.writeControl(1u, 0x00C4u);    // cascade, IRQ on
-    DUET_CHECK(bank.counter(1u) == 0xFFFFu);
+    DUET_CHECK(bank.counter(1u) == 0u);
 
     const std::uint64_t chunkPattern[] = {1u, 999u, 65536u, 3u, 60000u, 535u, 65536u};
     std::uint64_t elapsed = 0u;
@@ -1205,9 +1252,9 @@ void testTimerPerCpuIndependenceAndNoDrift() {
             } else {
                 DUET_CHECK(irq.pending() == 0u);
             }
-            // After the last reload the counter is 0xFFFF minus the ticks since.
+            // Up-counter reloaded at 0 and increments once per elapsed tick.
             DUET_CHECK(bank.counter(1u) ==
-                       static_cast<std::uint16_t>(0xFFFFu - (elapsed % 65536u)));
+                       static_cast<std::uint16_t>(elapsed % 65536u));
         }
 
         // Advance to the next exact boundary and check the tick before it is
@@ -1217,25 +1264,25 @@ void testTimerPerCpuIndependenceAndNoDrift() {
             bank.tick(toBoundary - 1u);
             elapsed += toBoundary - 1u;
             DUET_CHECK(irq.pending() == 0u);
-            DUET_CHECK(bank.counter(1u) == 0u);
+            DUET_CHECK(bank.counter(1u) == 0xFFFFu);
             bank.tick(1u);
             ++elapsed;
             ++overflowsSeen;
             DUET_CHECK(irq.pending() == (1u << 4));
-            DUET_CHECK(bank.counter(1u) == 0xFFFFu);
+            DUET_CHECK(bank.counter(1u) == 0u);
             irq.acknowledge(0xFFFFFFFFu);
         } else if (toBoundary == 1u) {
             bank.tick(1u);
             ++elapsed;
             ++overflowsSeen;
             DUET_CHECK(irq.pending() == (1u << 4));
-            DUET_CHECK(bank.counter(1u) == 0xFFFFu);
+            DUET_CHECK(bank.counter(1u) == 0u);
             irq.acknowledge(0xFFFFFFFFu);
         }
     }
     DUET_CHECK(elapsed % 65536u == 0u);
     DUET_CHECK(overflowsSeen == elapsed / 65536u);
-    DUET_CHECK(bank.counter(1u) == 0xFFFFu);
+    DUET_CHECK(bank.counter(1u) == 0u);
 }
 
 // ---------------------------------------------------------------------------
@@ -1424,9 +1471,9 @@ void testMachineResetClearsNewComponents() {
 
     // Dirty everything: running timers with pending IRQs, IE/IF/IME,
     // KEYCNT, held keys, non-zero clock, and main RAM content.
-    DUET_CHECK(m.bus().write16(kArm9, kTimerBase, 0u));
+    DUET_CHECK(m.bus().write16(kArm9, kTimerBase, 0xFFFFu));      // period 1
     DUET_CHECK(m.bus().write16(kArm9, kTimerBase + 2u, 0x00C0u));
-    DUET_CHECK(m.bus().write16(kArm7, kTimerBase + 4u, 0u));
+    DUET_CHECK(m.bus().write16(kArm7, kTimerBase + 4u, 0xFFFFu));  // period 1
     DUET_CHECK(m.bus().write16(kArm7, kTimerBase + 6u, 0x00C0u));
     DUET_CHECK(m.bus().write32(kArm9, kIe, 0xFFFFFFFFu));
     DUET_CHECK(m.bus().write32(kArm9, kIme, 1u));
@@ -1517,7 +1564,7 @@ void testMachineResetClearsNewComponents() {
     // Existing attachments still work after reset: raise via timer again.
     // IME is already 1 from above; IE must be programmed again after reset.
     DUET_CHECK(m.bus().write32(kArm9, kIe, 1u << 3));
-    DUET_CHECK(m.bus().write16(kArm9, kTimerBase, 0u));
+    DUET_CHECK(m.bus().write16(kArm9, kTimerBase, 0xFFFFu));
     DUET_CHECK(m.bus().write16(kArm9, kTimerBase + 2u, 0x00C0u));
     m.stepMasterCycle();
     DUET_CHECK(m.arm9Interrupts().pending() == (1u << 3));

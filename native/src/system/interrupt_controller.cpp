@@ -8,6 +8,10 @@ InterruptController::InterruptController(cpu::CpuModel cpu) noexcept
                                                    : kArm7ImplementedBits) {}
 
 void InterruptController::attach(cpu::Cpu* cpu) noexcept {
+    if (attached_ != nullptr && attached_ != cpu) {
+        // Do not leave a stale level-triggered interrupt on the old CPU.
+        attached_->setIrqLine(false);
+    }
     attached_ = cpu;
     updateLine();
 }

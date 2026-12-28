@@ -35,6 +35,10 @@ public:
               TimerBank& arm9Timers,
               TimerBank& arm7Timers,
               Keypad& keypad);
+    SystemBus(const SystemBus&) = delete;
+    SystemBus& operator=(const SystemBus&) = delete;
+    SystemBus(SystemBus&&) = delete;
+    SystemBus& operator=(SystemBus&&) = delete;
 
     const MmioBus& mmio() const noexcept { return mmio_; }
     memory::MemoryBus& memory() noexcept { return memory_; }
