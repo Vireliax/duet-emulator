@@ -4,7 +4,9 @@
 
 #include "duet/cpu/cpu.h"
 #include "duet/memory/memory_bus.h"
+#include "duet/system/dma.h"
 #include "duet/system/interrupt_controller.h"
+#include "duet/system/ipc.h"
 #include "duet/system/keypad.h"
 #include "duet/system/system_bus.h"
 #include "duet/system/timers.h"
@@ -12,20 +14,44 @@
 namespace duet::system {
 
 // The original DS system so far: two CPUs, the memory/MMIO bus, both
-// interrupt controllers, both timer banks, the keypad, and a deterministic
-// shared master clock.
+// interrupt controllers, both timer banks, both DMA controllers, the shared
+// IPC block, the keypad, and a deterministic shared master clock.
 //
 // Clock model: one master tick is one 33.513982 MHz cycle (the bus clock and
 // the timer clock for both CPUs). On every tick both timer banks advance by
-// one cycle, then the CPUs receive instruction slots in the fixed order
-// ARM9, ARM7, ARM9: two ARM9 slots and one ARM7 slot per master tick, which
-// matches the 2:1 ARM9:ARM7 core clock ratio when each instruction is given
-// one core-clock slot. This is a deterministic interleaving, not a
-// cycle-accurate timing model: instructions do not consume memory wait states
-// or multi-cycle latencies.
+// one cycle, display-derived DMA trigger edges are evaluated, both DMA
+// controllers advance, then the CPUs receive instruction slots in the fixed
+// order ARM9, ARM7, ARM9: two ARM9 slots and one ARM7 slot per master tick,
+// which matches the 2:1 ARM9:ARM7 core clock ratio when each instruction is
+// given one core-clock slot. A CPU with a pending/active DMA pass is skipped
+// in that tick. This is a deterministic interleaving, not a cycle-accurate
+// timing model: instructions do not consume memory wait states or multi-cycle
+// latencies.
+//
+// The minimal display timing exists only to generate DMA trigger edges, not
+// to draw anything: 355 dots per line at 6 master cycles per dot (2130
+// cycles/line), 192 visible lines followed by 71 blank lines (263 lines,
+// 560190 cycles per frame). HBlank triggers at dot 256 of visible lines
+// (0-191), display-start at dot 0 of scanlines 2-193 inclusive, and VBlank at
+// the start of line 192. These are edges, so a channel armed just after an
+// edge waits for the next one.
 class Machine {
 public:
     static constexpr std::uint32_t kMasterClockHz = 33513982u;
+
+    static constexpr std::uint32_t kDisplayDotsPerLine = 355u;
+    static constexpr std::uint32_t kDisplayVisibleDots = 256u;
+    static constexpr std::uint32_t kMasterCyclesPerDot = 6u;
+    static constexpr std::uint32_t kDisplayCyclesPerLine =
+        kDisplayDotsPerLine * kMasterCyclesPerDot;
+    static constexpr std::uint32_t kDisplayVisibleCycles =
+        kDisplayVisibleDots * kMasterCyclesPerDot;
+    static constexpr std::uint32_t kDisplayVisibleLines = 192u;
+    static constexpr std::uint32_t kDisplayStartFirstLine = 2u;
+    static constexpr std::uint32_t kDisplayStartEndLine = 194u;
+    static constexpr std::uint32_t kDisplayTotalLines = 263u;
+    static constexpr std::uint32_t kDisplayFrameCycles =
+        kDisplayCyclesPerLine * kDisplayTotalLines;
 
     Machine();
     Machine(const Machine&) = delete;
@@ -33,9 +59,10 @@ public:
     Machine(Machine&&) = delete;
     Machine& operator=(Machine&&) = delete;
 
-    // Resets both CPUs, interrupt controllers, timer banks, keypad input and
-    // KEYCNT, WRAMCNT, and the master clock. Main RAM, WRAM backing contents
-    // and host-uploaded BIOS images are retained.
+    // Resets both CPUs, interrupt controllers, timer banks, DMA controllers,
+    // IPC state, keypad input and KEYCNT, WRAMCNT, and the master clock. Main
+    // RAM, WRAM backing contents, host-uploaded BIOS images, and attachments
+    // are retained.
     void reset();
 
     cpu::Cpu& arm9() noexcept { return arm9_; }
@@ -53,6 +80,14 @@ public:
     const TimerBank& arm9Timers() const noexcept { return arm9Timers_; }
     const TimerBank& arm7Timers() const noexcept { return arm7Timers_; }
 
+    DmaController& arm9Dma() noexcept { return arm9Dma_; }
+    DmaController& arm7Dma() noexcept { return arm7Dma_; }
+    const DmaController& arm9Dma() const noexcept { return arm9Dma_; }
+    const DmaController& arm7Dma() const noexcept { return arm7Dma_; }
+
+    Ipc& ipc() noexcept { return ipc_; }
+    const Ipc& ipc() const noexcept { return ipc_; }
+
     Keypad& keypad() noexcept { return keypad_; }
     const Keypad& keypad() const noexcept { return keypad_; }
 
@@ -65,15 +100,19 @@ public:
     // Number of master ticks executed since construction or the last reset().
     std::uint64_t masterCycles() const noexcept { return masterCycles_; }
 
-    // Advances the machine by exactly one master tick: timers tick once, then
-    // ARM9, ARM7, ARM9 each execute one instruction slot (or take a sampled
-    // exception) through the system bus.
+    // Advances the machine by exactly one master tick: timers tick once,
+    // display DMA trigger edges are evaluated, both DMA controllers advance,
+    // then ARM9, ARM7, ARM9 each execute one instruction slot (or take a
+    // sampled exception) through the system bus unless that CPU is halted by
+    // an active/pending DMA pass.
     void stepMasterCycle();
 
     // Repeats stepMasterCycle() `cycles` times.
     void runMasterCycles(std::uint64_t cycles);
 
 private:
+    void serviceDisplayTriggers(std::uint64_t cycle) noexcept;
+
     cpu::Cpu arm9_;
     cpu::Cpu arm7_;
     memory::MemoryBus memory_;
@@ -81,6 +120,9 @@ private:
     InterruptController arm7Interrupts_;
     TimerBank arm9Timers_;
     TimerBank arm7Timers_;
+    DmaController arm9Dma_;
+    DmaController arm7Dma_;
+    Ipc ipc_;
     Keypad keypad_;
     SystemBus bus_;
     std::uint64_t masterCycles_ = 0u;
