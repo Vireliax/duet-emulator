@@ -13,6 +13,10 @@ void MemoryBus::setWramControl(std::uint8_t value) noexcept {
     wramControl_ = static_cast<std::uint8_t>(value & 0x03u);
 }
 
+void MemoryBus::reset() noexcept {
+    wramControl_ = 0u;
+}
+
 bool MemoryBus::loadArm7Bios(const std::uint8_t* data, std::size_t size) noexcept {
     if (data == nullptr || size != kArm7BiosSize) {
         return false;

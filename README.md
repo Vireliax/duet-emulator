@@ -2,7 +2,7 @@
 
 Duet is an original, open-source Nintendo DS emulator, designed first for Android and built around a platform-independent C++17 core. Windows support is a future goal; it is not part of the current build scope.
 
-> **Status: early CPU and memory foundation (Milestone 4).** Duet cannot run games yet. The repository contains project documentation, a minimal Android shell, and a platform-independent C++17 core with an interpreter foundation for the ARM946E-S (ARM9) and ARM7TDMI (ARM7), all exception foundations (reset, undefined instruction, SWI, prefetch abort, data abort, IRQ, FIQ), ARM9 CP15 system control with TCMs and initial caches, BIOS vector mapping from user-supplied images, and a shared memory bus (main RAM and WRAM). There is no DMA, MMIO peripheral set, or bootable machine yet, and no game runs.
+> **Status: CPU, memory, and DS system foundation (Milestone 5).** Duet cannot run games yet. The repository contains project documentation, a minimal Android shell, and a platform-independent C++17 core with an interpreter foundation for the ARM946E-S (ARM9) and ARM7TDMI (ARM7), all exception foundations (reset, undefined instruction, SWI, prefetch abort, data abort, IRQ, FIQ), ARM9 CP15 system control with TCMs and initial caches, BIOS vector mapping from user-supplied images, a shared memory bus (main RAM and WRAM), and the first DS system infrastructure: a deterministic master clock/scheduler, a validated MMIO bus, per-CPU interrupt controllers, hardware timers, keypad registers with a host input interface, and machine reset. There is no video, audio, DMA, IPC, game-card emulation, or bootable firmware yet, and no game runs.
 
 ## Direction
 
@@ -15,8 +15,8 @@ Duet is an original, open-source Nintendo DS emulator, designed first for Androi
 ## Repository layout
 
 ```text
-app/                    Minimal Android shell (Kotlin)
-native/                 Platform-neutral C++17 CPU and memory core, Android JNI library, and host tests
+app/                    Minimal Android shell (Kotlin) with adaptive launcher icons
+native/                 Platform-neutral C++17 CPU, memory, and DS system core, Android JNI library, and host tests
 docs/                   Architecture and performance policies
 scripts/                Release-note extraction
 .github/workflows/      Android CI and tagged-release workflows
@@ -27,9 +27,9 @@ CHANGELOG.md            Release history and unreleased changes
 
 The planned emulator modules and dependency rules are described in [docs/architecture.md](docs/architecture.md).
 
-## CPU and memory foundation (Milestones 1-4)
+## Emulator core (Milestones 1-5)
 
-The emulator core starts with a correctness-first interpreter and shared-bus foundation used by both DS processors, selected with `CpuModel::Arm7Tdmi` or `CpuModel::Arm946eS`:
+The emulator core starts with a correctness-first interpreter, shared-bus, and system-infrastructure foundation used by both DS processors, selected with `CpuModel::Arm7Tdmi` or `CpuModel::Arm946eS`:
 
 - **Architectural state:** shared R0–R7 and non-FIQ R8–R12, FIQ R8–R14, banked R13/R14 and SPSRs for FIQ, IRQ, Supervisor, Abort, and Undefined modes, User/System sharing, and deterministic reset. ARM7TDMI resets to PC `0x00000000`, ARM946E-S to PC `0xFFFF0000` (high vectors) with its CP15 control register at the DS reset value. Both reset to Supervisor mode in ARM state with IRQ/FIQ masked and interrupt lines cleared. CPSR bits are masked per model (ARM9 keeps the Q flag).
 - **ARM state:** all 16 data-processing opcodes with immediate operands, immediate shifts, and register-specified shifts (`LSL`, `LSR`, `ASR`, `ROR`, `RRX`); `MUL`, `MLA`, `UMULL`, `UMLAL`, `SMULL`, and `SMLAL`; `MRS`/`MSR` with model-specific field and flag masks (privileged `MSR CPSR_c`/`SPSR_c` write `I` and `F`; `T` is writable in an SPSR but refused in CPSR); `B`, `BL`, and `BX`; all 15 condition codes; and `SWI`. ARM946E-S additionally implements `BLX` (immediate and register) and `CLZ`; ARM7TDMI takes Undefined Instruction for them.
@@ -42,8 +42,15 @@ The emulator core starts with a correctness-first interpreter and shared-bus fou
 - **ARM9 initial caches:** 8 KiB I-cache (4 ways × 64 sets) and 4 KiB D-cache (4 ways × 32 sets) with 32-byte lines, deterministic per-set round-robin replacement, write-back for bufferable regions, write-through otherwise, no allocate on write miss, and invalidate/clean operations by MVA or set/way. Cacheability requires the matching `c1`, `c2`, and `c6` region settings; cache and TCM contents are private to the ARM9 and are not snooped by ARM7 or host writes to main RAM.
 - **Shared memory bus:** `cpu::Bus` exposes instruction fetch, 8/16/32-bit data reads and writes, and names the initiating processor. `duet::memory::MemoryBus` maps 4 MiB main RAM (mirrored), the 32 KiB shared WRAM with `WRAMCNT` allocation, the 64 KiB ARM7 private WRAM, and host-uploaded ARM7 (16 KiB) and ARM9 (4 KiB, mirrored across the top 64 KiB) BIOS images that supply the vector memory. Duet bundles no BIOS or firmware; without an uploaded image the BIOS region fails every access.
 - **Step result:** `StepResult::Ok` means the instruction executed (including a condition-failed NOP) or an exception was taken. Unsupported encodings and refused UNPREDICTABLE forms return `StepResult::Unimplemented` without changing registers, flags, PC, or memory. A rejected fetch or data access no longer has its own result: it raises a Prefetch or Data Abort. Multi-word loads are atomic; multi-word stores keep the words already written before the fault, and both models roll back registers and writeback on an abort.
+- **DS system infrastructure (Milestone 5):** a platform-independent `duet::system` layer at `native/include/duet/system/` and `native/src/system/`:
+  - **Master clock and scheduler:** `Machine` runs a deterministic 33.513982 MHz master clock. Each `stepMasterCycle()` ticks both timer banks, then gives the CPUs one instruction slot each in the fixed order ARM9, ARM7, ARM9 (2:1), then advances the cycle counter. `runMasterCycles(n)` is exactly `n` ticks, and split runs match one long run. This is a deterministic interleave, not a cycle-accurate timing model.
+  - **MMIO and system bus:** `MmioBus` stores descriptors keyed by exact (address, width, CPU) and validates alignment, CPU masks, handlers, and per-CPU overlap before registering. `SystemBus` (`cpu::Bus`) sends instruction fetches straight to `MemoryBus`, tries MMIO first for data accesses, and falls back to `MemoryBus` on a miss (`WRAMCNT` still lives there). Unsupported widths, CPUs, or unmapped registers return `false` and change nothing.
+  - **Interrupt controllers:** each CPU has `IME` (16/32-bit, bit 0 only), `IE` (32-bit, implemented mask `0x003F3F7F` ARM9 / `0x01DF3FFF` ARM7), and write-1-to-clear `IF`. The level-triggered IRQ line is `IME[0] && (IE & IF) != 0` and drives the attached CPU; DSi-only `IE2`/`IF2` are deliberately absent.
+  - **Hardware timers:** four private up-counter timers per CPU at `0x04000100-0x0400010F` with 16-bit reload/control lanes and a 32-bit combined word, prescalers F/1, F/64, F/256, F/1024, cascade chaining (0→1→2→3 within a tick), start/stop, reload-on-overflow with period `0x10000 - reload`, exact chunked ticking without phase drift, and per-timer IRQ enable into `IF` bits 3-6 (Timer 0 masks the unused cascade bit).
+  - **Keypad:** shared active-low `KEYINPUT` (`0x04000130`, writes accepted and ignored), private per-CPU `KEYCNT` (`0x04000132`, mask `0xC3FF`), a host input API (`setButton`/`setPressedMask`), and keypad IRQ evaluation into each CPU's `IF` bit 12.
+  - **Reset:** `Machine::reset()` resets both CPUs, interrupt controllers, timer banks, keypad/KEYCNT, `WRAMCNT`, and the master-cycle counter while retaining RAM/WRAM contents, uploaded BIOS images, and internal attachments. `MemoryBus::reset()` clears only `WRAMCNT`.
 
-### Memory map (Milestone 4)
+### Memory map (Milestone 5)
 
 | Region | ARM9 | ARM7 | Notes |
 |---|---|---|---|
@@ -53,10 +60,14 @@ The emulator core starts with a correctness-first interpreter and shared-bus fou
 | ARM7 private WRAM | not visible (that range is shared WRAM) | `0x03800000–0x03FFFFFF` | 64 KiB, mirrored. |
 | `WRAMCNT` | `0x04000247` (8-bit) | not accessible | Shared-WRAM allocation register. |
 | ARM9 BIOS | `0xFFFF0000–0xFFFFFFFF` | not accessible | 4 KiB user-supplied image mirrored every 4 KiB; unmapped until uploaded. |
+| `TM0`-`TM3` | `0x04000100–0x0400010F` | same | Per-CPU copies via `SystemBus`; 16-bit L/H lanes and 32-bit combined word. |
+| `KEYINPUT` | `0x04000130` | same | Shared, 16-bit read (writes ignored); active-low buttons in bits 9:0. |
+| `KEYCNT` | `0x04000132` | same | Per-CPU copies, 16-bit; mask `0xC3FF`. |
+| `IME` / `IE` / `IF` | `0x04000208` / `0x04000210` / `0x04000214` | same | Per-CPU interrupt controller registers; `IME` 16/32-bit, `IE` and `IF` 32-bit; `IF` is write-1-to-clear. |
 
 `WRAMCNT` values `0–3` select ARM9 32 KiB / ARM7 0 KiB, ARM9 upper 16 KiB / ARM7 lower 16 KiB, ARM9 lower 16 KiB / ARM7 upper 16 KiB, or ARM9 0 KiB / ARM7 32 KiB. With 0 KiB the ARM7 shared window mirrors its private WRAM; on ARM9, `0x03800000–0x03FFFFFF` is part of the shared-WRAM window, not ARM7 private WRAM. The ARM9 TCMs and caches sit inside the ARM9 CPU in front of the bus and are not part of this map. Every other address is currently unmapped and produces a Prefetch or Data Abort; see [docs/architecture.md](docs/architecture.md) for the exact mapping, BIOS upload rules, and deliberate emulator choices.
 
-Not implemented yet: `SWP`/`SWPB`, saturation/DSP/media instructions, coprocessors other than CP15, cycle timing, `BIOSPROT`, palette/VRAM/OAM, MMIO peripherals (interrupt control, timers, DMA, IPC), the game-card interface, and any bootable machine. Those arrive in later milestones. With user-supplied BIOS images (or ITCM low vectors on ARM9) the exception vectors can be executed, but the APK still has no machine loop and cannot run games.
+Not implemented yet: `SWP`/`SWPB`, saturation/DSP/media instructions, coprocessors other than CP15, cycle-accurate timing, `BIOSPROT`, palette/VRAM/OAM, video, audio, DMA, IPC/FIFO, game-card and display IRQ sources, the game-card interface, and any bootable firmware. Those arrive in later milestones. With user-supplied BIOS images the exception vectors and the new timer/keypad/IRQ system can run, but the APK still has no machine loop and cannot run games.
 
 ## Running the host tests
 
@@ -68,7 +79,7 @@ cmake --build native/build/host --parallel
 ctest --test-dir native/build/host --output-on-failure
 ```
 
-This builds and runs the CPU, memory, and CPU-memory test executables. CI runs the same commands in the `cpu-tests` job on Linux before building the Android debug APK.
+This builds and runs the CPU, memory, CPU-memory, and system test executables (`duet_cpu_tests`, `duet_memory_tests`, `duet_cpu_memory_tests`, `duet_system_tests`). CI runs the same commands in the `cpu-tests` job on Linux before building the Android debug APK.
 
 ## Building the Android app
 
@@ -88,7 +99,7 @@ Requirements:
 gradlew.bat :app:assembleDebug
 ```
 
-The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. It is debug-signed by the Android toolchain and is suitable only for testing.
+The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`. It is debug-signed by the Android toolchain and is suitable only for testing. The launcher icon uses the supplied adaptive-icon resources (foreground, background, and monochrome layers, standard and round variants) on API 26+.
 
 Local SDK path configuration belongs in `local.properties` and is never committed.
 

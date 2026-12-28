@@ -76,12 +76,18 @@ public:
     // Host-side equivalent of an ARM9 8-bit write to 0x04000247.
     void setWramControl(std::uint8_t value) noexcept;
 
+    // Restores the WRAMCNT control value to 0. Main RAM, WRAM contents, and
+    // host-uploaded BIOS images are kept: this is a system-control reset, not
+    // a power cycle, and the bus itself still has no notion of clearing
+    // memory.
+    void reset() noexcept;
+
     // Host-side upload of user-supplied BIOS images. The ARM7 image must be
     // exactly kArm7BiosSize bytes and the ARM9 image exactly kArm9BiosSize
     // bytes; a null pointer or any other size is rejected and leaves the bus
-    // unchanged. An uploaded image remains in place until replaced (the bus
-    // has no reset). Without an image, accesses to that CPU's BIOS region
-    // fail.
+    // unchanged. An uploaded image remains in place until replaced;
+    // MemoryBus::reset() keeps it too. Without an image, accesses to that
+    // CPU's BIOS region fail.
     bool loadArm7Bios(const std::uint8_t* data, std::size_t size) noexcept;
     bool loadArm9Bios(const std::uint8_t* data, std::size_t size) noexcept;
     bool hasArm7Bios() const noexcept { return arm7BiosLoaded_; }
