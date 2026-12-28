@@ -29,6 +29,36 @@ constexpr std::uint32_t kIe = 0x04000210u;
 constexpr std::uint32_t kIf = 0x04000214u;
 constexpr std::uint32_t kWramCnt = 0x04000247u;
 
+constexpr std::uint32_t kDmaBase = 0x040000B0u;
+constexpr std::uint32_t kDmaFillBase = 0x040000E0u;
+constexpr std::uint32_t kIpcSync = 0x04000180u;
+constexpr std::uint32_t kIpcFifoControl = 0x04000184u;
+constexpr std::uint32_t kIpcFifoSend = 0x04000188u;
+constexpr std::uint32_t kIpcFifoRecv = 0x04100000u;
+
+constexpr std::uint32_t dmaReg(unsigned channel, std::uint32_t offset) {
+    return kDmaBase + channel * 0x0Cu + offset;
+}
+
+constexpr std::uint32_t kDmaDestDec = 1u << 21;
+constexpr std::uint32_t kDmaDestFixed = 2u << 21;
+constexpr std::uint32_t kDmaDestReload = 3u << 21;
+constexpr std::uint32_t kDmaSrcDec = 1u << 23;
+constexpr std::uint32_t kDmaSrcFixed = 2u << 23;
+constexpr std::uint32_t kDmaRepeat = 1u << 25;
+constexpr std::uint32_t kDmaUnit32 = 1u << 26;
+constexpr std::uint32_t kDmaArm9VBlank = 1u << 27;
+constexpr std::uint32_t kDmaArm9HBlank = 2u << 27;
+constexpr std::uint32_t kDmaArm9DisplayStart = 3u << 27;
+constexpr std::uint32_t kDmaArm9MainMemDisplay = 4u << 27;
+constexpr std::uint32_t kDmaArm9DsCart = 5u << 27;
+constexpr std::uint32_t kDmaArm9GbaCart = 6u << 27;
+constexpr std::uint32_t kDmaArm9Geometry = 7u << 27;
+constexpr std::uint32_t kDmaIrq = 1u << 30;
+constexpr std::uint32_t kDmaEnable = 1u << 31;
+constexpr std::uint32_t kDmaArm7DsCart = 2u << 28;
+constexpr std::uint32_t kDmaArm7WirelessOrGba = 3u << 28;
+
 const std::uint32_t kMainCountArm9 = 0x02000000u;
 const std::uint32_t kMainCountArm7 = 0x02000004u;
 
@@ -137,6 +167,16 @@ struct Arm9IrqBios {
 // A minimal ARM text that spins in place: B .
 std::array<std::uint8_t, duet::memory::MemoryBus::kArm7BiosSize> makeArm7SpinBios() {
     std::array<std::uint8_t, duet::memory::MemoryBus::kArm7BiosSize> image{};
+    const std::uint32_t spin = 0xEAFFFFFEu;
+    image[0] = static_cast<std::uint8_t>(spin & 0xFFu);
+    image[1] = static_cast<std::uint8_t>((spin >> 8) & 0xFFu);
+    image[2] = static_cast<std::uint8_t>((spin >> 16) & 0xFFu);
+    image[3] = static_cast<std::uint8_t>((spin >> 24) & 0xFFu);
+    return image;
+}
+
+std::array<std::uint8_t, duet::memory::MemoryBus::kArm9BiosSize> makeArm9SpinBios() {
+    std::array<std::uint8_t, duet::memory::MemoryBus::kArm9BiosSize> image{};
     const std::uint32_t spin = 0xEAFFFFFEu;
     image[0] = static_cast<std::uint8_t>(spin & 0xFFu);
     image[1] = static_cast<std::uint8_t>((spin >> 8) & 0xFFu);
@@ -1571,6 +1611,1083 @@ void testMachineResetClearsNewComponents() {
     DUET_CHECK(m.arm9().irqLine());
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 6: DMA and inter-processor communication
+// ---------------------------------------------------------------------------
+
+void testDmaRegistersAndOwnership() {
+    Machine m;
+    for (unsigned ch = 0u; ch < 4u; ++ch) {
+        std::uint32_t value = 0xFFFFFFFFu;
+        DUET_CHECK(m.bus().read32(kArm9, dmaReg(ch, 0u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm9, dmaReg(ch, 4u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm9, dmaReg(ch, 8u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm7, dmaReg(ch, 0u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm7, dmaReg(ch, 4u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm7, dmaReg(ch, 8u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm9, kDmaFillBase + ch * 4u, value));
+        DUET_CHECK(value == 0u);
+    }
+
+    std::uint32_t word = 0u;
+    std::uint16_t half = 0u;
+
+    // ARM9: 28-bit source/destination addresses; CNT uses all 32 bits.
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 0u), 0xFFFFFFFFu));
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 0u), word));
+    DUET_CHECK(word == 0x0FFFFFFFu);
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 4u), 0xFFFFFFFFu));
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 4u), word));
+    DUET_CHECK(word == 0x0FFFFFFFu);
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u), 0x7FFFFFFFu));
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 8u), word));
+    DUET_CHECK(word == 0x7FFFFFFFu);
+
+    // CNT_L / CNT_H lanes write only their own halves; CNT is the 32-bit word.
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u), 0u));
+    DUET_CHECK(m.bus().write16(kArm9, dmaReg(0u, 8u), 0xABCDu));
+    DUET_CHECK(m.bus().write16(kArm9, dmaReg(0u, 10u), 0x4123u));
+    DUET_CHECK(m.bus().read16(kArm9, dmaReg(0u, 8u), half));
+    DUET_CHECK(half == 0xABCDu);
+    DUET_CHECK(m.bus().read16(kArm9, dmaReg(0u, 10u), half));
+    DUET_CHECK(half == 0x4123u);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 8u), word));
+    DUET_CHECK(word == 0x4123ABCDu);
+    DUET_CHECK(m.bus().write16(kArm9, dmaReg(0u, 8u), 0x0005u));
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 8u), word));
+    DUET_CHECK(word == 0x41230005u);
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u), 0x001FFFFFu));
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 8u), word));
+    DUET_CHECK(word == 0x001FFFFFu);
+
+    // ARM7: inherited GBA count/address limits, bit 27 unused.
+    const std::uint32_t arm7SadMasks[4] = {0x07FFFFFFu, 0x0FFFFFFFu, 0x0FFFFFFFu, 0x0FFFFFFFu};
+    const std::uint32_t arm7DadMasks[4] = {0x07FFFFFFu, 0x07FFFFFFu, 0x07FFFFFFu, 0x0FFFFFFFu};
+    const std::uint32_t arm7CntMasks[4] = {0x77E03FFFu, 0x77E03FFFu, 0x77E03FFFu, 0x77E0FFFFu};
+    for (unsigned ch = 0u; ch < 4u; ++ch) {
+        DUET_CHECK(m.bus().write32(kArm7, dmaReg(ch, 0u), 0xFFFFFFFFu));
+        DUET_CHECK(m.bus().read32(kArm7, dmaReg(ch, 0u), word));
+        DUET_CHECK(word == arm7SadMasks[ch]);
+        DUET_CHECK(m.bus().write32(kArm7, dmaReg(ch, 4u), 0xFFFFFFFFu));
+        DUET_CHECK(m.bus().read32(kArm7, dmaReg(ch, 4u), word));
+        DUET_CHECK(word == arm7DadMasks[ch]);
+        DUET_CHECK(m.bus().write32(kArm7, dmaReg(ch, 8u), 0x7FFFFFFFu));
+        DUET_CHECK(m.bus().read32(kArm7, dmaReg(ch, 8u), word));
+        DUET_CHECK(word == arm7CntMasks[ch]);
+        DUET_CHECK(m.bus().write16(kArm7, dmaReg(ch, 8u), 0xFFFFu));
+        DUET_CHECK(m.bus().read16(kArm7, dmaReg(ch, 8u), half));
+        DUET_CHECK(half == (ch == 3u ? 0xFFFFu : 0x3FFFu));
+    }
+
+    // Per-CPU register banks are independent.
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 0u), 0x02000100u));
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 0u), word));
+    DUET_CHECK(word == 0x02000100u);
+    DUET_CHECK(m.bus().read32(kArm7, dmaReg(0u, 0u), word));
+    DUET_CHECK(word == 0x07FFFFFFu);
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(0u, 0u), 0x03000100u));
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 0u), word));
+    DUET_CHECK(word == 0x02000100u);
+    DUET_CHECK(m.bus().read32(kArm7, dmaReg(0u, 0u), word));
+    DUET_CHECK(word == 0x03000100u);
+
+    // ARM9-only FILL registers are 32-bit; ARM7 and other widths reject them.
+    DUET_CHECK(m.bus().write32(kArm9, kDmaFillBase, 0xDEADBEEFu));
+    DUET_CHECK(m.bus().write32(kArm9, kDmaFillBase + 12u, 0x12345678u));
+    DUET_CHECK(m.bus().read32(kArm9, kDmaFillBase, word));
+    DUET_CHECK(word == 0xDEADBEEFu);
+    DUET_CHECK(m.bus().read32(kArm9, kDmaFillBase + 12u, word));
+    DUET_CHECK(word == 0x12345678u);
+    DUET_CHECK(!m.bus().read32(kArm7, kDmaFillBase, word));
+    DUET_CHECK(!m.bus().write32(kArm7, kDmaFillBase, 0u));
+    DUET_CHECK(!m.bus().read16(kArm9, kDmaFillBase, half));
+    DUET_CHECK(!m.bus().write16(kArm9, kDmaFillBase, 0u));
+
+    // Unsupported widths and unaligned word addresses change nothing.
+    std::uint8_t byte = 0u;
+    DUET_CHECK(!m.bus().read8(kArm9, dmaReg(0u, 0u), byte));
+    DUET_CHECK(!m.bus().write8(kArm9, dmaReg(0u, 0u), 0u));
+    DUET_CHECK(!m.bus().read16(kArm9, dmaReg(0u, 0u), half));
+    DUET_CHECK(!m.bus().write16(kArm9, dmaReg(0u, 0u), 0u));
+    DUET_CHECK(!m.bus().read16(kArm9, dmaReg(0u, 4u), half));
+    DUET_CHECK(!m.bus().write16(kArm9, dmaReg(0u, 4u), 0u));
+    DUET_CHECK(!m.bus().read8(kArm9, dmaReg(0u, 8u), byte));
+    DUET_CHECK(!m.bus().write8(kArm9, dmaReg(0u, 8u), 0u));
+    DUET_CHECK(!m.bus().read32(kArm9, dmaReg(0u, 10u), word));
+    DUET_CHECK(!m.bus().read8(kArm7, kDmaFillBase, byte));
+    DUET_CHECK(m.arm9Dma().readSad(0u) == 0x02000100u);
+    DUET_CHECK(m.arm7Dma().readSad(0u) == 0x03000100u);
+    DUET_CHECK(m.arm9Dma().readFill(0u) == 0xDEADBEEFu);
+    DUET_CHECK(m.arm7Dma().readFill(0u) == 0u);
+}
+
+void testDmaImmediateTransferModes() {
+    auto arm9Image = makeCounterBios<duet::memory::MemoryBus::kArm9BiosSize>(kMainCountArm9);
+    auto arm7Image = makeCounterBios<duet::memory::MemoryBus::kArm7BiosSize>(kMainCountArm7);
+
+    Machine m;
+    DUET_CHECK(m.memory().loadArm9Bios(arm9Image.data(), arm9Image.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(arm7Image.data(), arm7Image.size()));
+
+    // --- ARM9 DMA0: 16-bit inc/inc, immediate, IRQ, CPU halted while busy ---
+    for (unsigned i = 0u; i < 4u; ++i) {
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000100u + i * 2u,
+                                   static_cast<std::uint16_t>(0x1000u + i)));
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000200u + i * 2u, 0u));
+    }
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 0u), 0x02000100u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 4u), 0x02000200u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u), 3u | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.arm9Dma().enabled(0u));
+    DUET_CHECK(m.arm9Dma().busy());
+    DUET_CHECK(m.arm9Dma().channelActive(0u));
+
+    m.runMasterCycles(2u);  // Immediate start delay (cycles 0-1).
+    std::uint16_t half = 0u;
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000200u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Dma().busy());
+    DUET_CHECK(m.arm9Dma().enabled(0u));
+    std::uint32_t count = 0u;
+    DUET_CHECK(m.bus().read32(kArm9, kMainCountArm9, count));
+    DUET_CHECK(count == 0u);  // CPU slots skipped while DMA was busy.
+
+    m.runMasterCycles(1u);  // First unit at cycle 2.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000200u, half));
+    DUET_CHECK(half == 0x1000u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000202u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Dma().busy());
+
+    m.runMasterCycles(2u);  // Second unit at cycle 4.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000202u, half));
+    DUET_CHECK(half == 0x1001u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000204u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Dma().busy());
+    DUET_CHECK(m.arm9Dma().enabled(0u));
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 8)) == 0u);
+
+    m.runMasterCycles(2u);  // Third unit at cycle 6; CPU resumes in cycle 6.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000204u, half));
+    DUET_CHECK(half == 0x1002u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000206u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(!m.arm9Dma().enabled(0u));
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 8)) != 0u);
+    DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+
+    // Programmed registers keep SAD/DAD/count/control; only enable clears.
+    std::uint32_t reg = 0u;
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 0u), reg));
+    DUET_CHECK(reg == 0x02000100u);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 4u), reg));
+    DUET_CHECK(reg == 0x02000200u);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 8u), reg));
+    DUET_CHECK(reg == (3u | kDmaIrq));
+
+    // CPU resumes once the pass completes.
+    DUET_CHECK(m.bus().read32(kArm9, kMainCountArm9, count));
+    DUET_CHECK(count == 0u);
+    m.runMasterCycles(2u);
+    DUET_CHECK(m.bus().read32(kArm9, kMainCountArm9, count));
+    DUET_CHECK(count == 1u);
+
+    // IRQ line gating through IME/IE/IF.
+    DUET_CHECK(m.bus().write32(kArm9, kIe, 1u << 8));
+    DUET_CHECK(!m.arm9().irqLine());
+    DUET_CHECK(m.bus().write32(kArm9, kIme, 1u));
+    DUET_CHECK(m.arm9().irqLine());
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 8));
+    DUET_CHECK(!m.arm9().irqLine());
+    DUET_CHECK(m.bus().write32(kArm9, kIe, 0u));
+    DUET_CHECK(m.bus().write32(kArm9, kIme, 0u));
+
+    // --- ARM7 DMA3: 32-bit inc/inc, immediate, IRQ bit 11 ---
+    m.reset();
+    DUET_CHECK(m.memory().loadArm9Bios(arm9Image.data(), arm9Image.size()));
+    DUET_CHECK(m.bus().write32(kArm7, 0x02000200u, 0x11223344u));
+    DUET_CHECK(m.bus().write32(kArm7, 0x02000204u, 0x55667788u));
+    DUET_CHECK(m.bus().write32(kArm7, 0x02000210u, 0u));
+    DUET_CHECK(m.bus().write32(kArm7, 0x02000214u, 0u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 0u), 0x02000200u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 4u), 0x02000210u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 8u), 2u | kDmaUnit32 | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.arm7Dma().busy());
+    m.runMasterCycles(5u);
+    std::uint32_t word = 0u;
+    DUET_CHECK(m.bus().read32(kArm7, 0x02000210u, word));
+    DUET_CHECK(word == 0x11223344u);
+    DUET_CHECK(m.bus().read32(kArm7, 0x02000214u, word));
+    DUET_CHECK(word == 0x55667788u);
+    DUET_CHECK(!m.arm7Dma().busy());
+    DUET_CHECK(!m.arm7Dma().enabled(3u));
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 11)) != 0u);
+    DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+    DUET_CHECK(m.bus().read32(kArm7, dmaReg(3u, 8u), word));
+    DUET_CHECK(word == (2u | kDmaUnit32 | kDmaIrq));
+
+    // --- Decrementing source and destination ---
+    m.reset();
+    DUET_CHECK(m.bus().write16(kArm9, 0x02000300u, 0xAAAAu));
+    DUET_CHECK(m.bus().write16(kArm9, 0x02000302u, 0xBBBBu));
+    DUET_CHECK(m.bus().write16(kArm9, 0x02000400u, 0u));
+    DUET_CHECK(m.bus().write16(kArm9, 0x02000402u, 0u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 0u), 0x02000302u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 4u), 0x02000402u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 8u),
+                               2u | kDmaDestDec | kDmaSrcDec | kDmaEnable));
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000402u, half));
+    DUET_CHECK(half == 0xBBBBu);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000400u, half));
+    DUET_CHECK(half == 0xAAAAu);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000404u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(1u, 0u), word));
+    DUET_CHECK(word == 0x02000302u);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(1u, 4u), word));
+    DUET_CHECK(word == 0x02000402u);
+
+    // --- Fixed source through ARM9 DMA FILL (32-bit) ---
+    m.reset();
+    DUET_CHECK(m.bus().write32(kArm9, kDmaFillBase, 0xCAFEBABEu));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000200u, 0u));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000204u, 0u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 0u), kDmaFillBase));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 4u), 0x02000200u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u),
+                               2u | kDmaUnit32 | kDmaSrcFixed | kDmaEnable));
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.bus().read32(kArm9, 0x02000200u, word));
+    DUET_CHECK(word == 0xCAFEBABEu);
+    DUET_CHECK(m.bus().read32(kArm9, 0x02000204u, word));
+    DUET_CHECK(word == 0xCAFEBABEu);
+    DUET_CHECK(m.bus().read32(kArm9, kDmaFillBase, word));
+    DUET_CHECK(word == 0xCAFEBABEu);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 0u), word));
+    DUET_CHECK(word == kDmaFillBase);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 4u), word));
+    DUET_CHECK(word == 0x02000200u);
+
+    // --- Fixed destination: last unit wins ---
+    m.reset();
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000300u, 0xAAAA0001u));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000304u, 0xBBBB0002u));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000310u, 0u));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000314u, 0u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 0u), 0x02000300u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 4u), 0x02000310u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u),
+                               2u | kDmaUnit32 | kDmaDestFixed | kDmaEnable));
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.bus().read32(kArm9, 0x02000310u, word));
+    DUET_CHECK(word == 0xBBBB0002u);
+    DUET_CHECK(m.bus().read32(kArm9, 0x02000314u, word));
+    DUET_CHECK(word == 0u);
+
+    // --- Repeat + immediate: one pass per 0 -> 1 enable, enable stays set ---
+    m.reset();
+    for (unsigned i = 0u; i < 4u; ++i) {
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000400u + i * 2u,
+                                   static_cast<std::uint16_t>(0x0101u * (i + 1u))));
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000420u + i * 2u, 0u));
+    }
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 0u), 0x02000400u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 4u), 0x02000420u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 8u),
+                               2u | kDmaRepeat | kDmaIrq | kDmaEnable));
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000420u, half));
+    DUET_CHECK(half == 0x0101u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000422u, half));
+    DUET_CHECK(half == 0x0202u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000424u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Dma().enabled(2u));
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 10)) != 0u);
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 10));
+
+    // No automatic second pass and no new IRQ while enable stays set.
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000424u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Dma().enabled(2u));
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 10)) == 0u);
+
+    // Toggle enable 0 -> 1 to start one more pass.
+    DUET_CHECK(m.bus().write16(kArm9, dmaReg(2u, 10u), 0x4200u));
+    DUET_CHECK(!m.arm9Dma().enabled(2u));
+    DUET_CHECK(m.bus().write16(kArm9, dmaReg(2u, 10u), 0xC200u));
+    DUET_CHECK(m.arm9Dma().enabled(2u));
+    DUET_CHECK(m.arm9Dma().busy());
+    m.runMasterCycles(4u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000420u, half));
+    DUET_CHECK(half == 0x0101u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000422u, half));
+    DUET_CHECK(half == 0x0202u);
+    DUET_CHECK(m.arm9Dma().enabled(2u));
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 10)) != 0u);
+}
+
+void testDmaRepeatTriggersAndPriorities() {
+    auto spin9 = makeArm9SpinBios();
+    auto spin7 = makeArm7SpinBios();
+    Machine m;
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+
+    // --- HBlank-triggered repeat, destination inc/reload, source continues ---
+    const std::uint16_t src[4] = {0x1111u, 0x2222u, 0x3333u, 0x4444u};
+    for (unsigned i = 0u; i < 4u; ++i) {
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000500u + i * 2u, src[i]));
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000600u + i * 2u, 0u));
+    }
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 8u),
+                               2u | kDmaDestReload | kDmaRepeat | kDmaIrq |
+                                   kDmaArm9HBlank | kDmaEnable));
+    DUET_CHECK(m.arm9Dma().enabled(1u));
+    DUET_CHECK(!m.arm9Dma().busy());  // Event-triggered channel waits armed.
+
+    std::uint16_t half = 0u;
+    m.runMasterCycles(1536u);  // Cycles 0..1535: no HBlank yet.
+    DUET_CHECK(m.masterCycles() == 1536u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 9)) == 0u);
+
+    m.stepMasterCycle();  // Cycle 1536: HBlank edge, first unit.
+    DUET_CHECK(m.masterCycles() == 1537u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
+    DUET_CHECK(half == 0x1111u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Dma().busy());
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 9)) == 0u);
+
+    m.stepMasterCycle();  // Cycle 1537: gap between units.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0u);
+
+    m.stepMasterCycle();  // Cycle 1538: second unit, pass ends (IRQ, repeat).
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
+    DUET_CHECK(half == 0x1111u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0x2222u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000604u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK(m.arm9Dma().enabled(1u));
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 9)) != 0u);
+    DUET_CHECK(m.masterCycles() == 1539u);
+    std::uint32_t reg = 0u;
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(1u, 4u), reg));
+    DUET_CHECK(reg == 0x02000600u);
+    DUET_CHECK(m.bus().read16(kArm9, dmaReg(1u, 8u), half));
+    DUET_CHECK(half == 2u);
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 9));
+
+    // Second HBlank is line 1 cycle 2130 + 1536 = 3666; units at 3666, 3668.
+    m.runMasterCycles(2130u);  // Cycles 1539..3668.
+    DUET_CHECK(m.masterCycles() == 3669u);
+    // Destination restarted at DAD (0x0600); source continued at 0x0504.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
+    DUET_CHECK(half == 0x3333u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0x4444u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000604u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK(m.arm9Dma().enabled(1u));
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 9)) != 0u);
+
+    // --- Priority: lower channel index wins; higher one stays paused ---
+    m.reset();
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+    for (unsigned i = 0u; i < 4u; ++i) {
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000500u + i * 2u, src[i]));
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000600u + i * 2u, 0u));
+        DUET_CHECK(m.bus().write16(kArm9, 0x02000610u + i * 2u, 0u));
+    }
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u),
+                               2u | kDmaArm9DisplayStart | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 0u), 0x02000504u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 4u), 0x02000610u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 8u),
+                               2u | kDmaArm9DisplayStart | kDmaIrq | kDmaEnable));
+    DUET_CHECK(!m.arm9Dma().busy());  // Both armed for display-start.
+
+    m.stepMasterCycle();  // Cycle 0: display-start edge; DMA0 unit 1 only.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
+    DUET_CHECK(half == 0x1111u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000610u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm9Dma().busy());
+
+    m.runMasterCycles(2u);  // Cycles 1-2: DMA0 unit 2 finishes at cycle 2.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0x2222u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000610u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(!m.arm9Dma().enabled(0u));
+    DUET_CHECK(m.arm9Dma().enabled(1u));
+    DUET_CHECK(m.arm9Dma().busy());  // DMA1 was paused, still pending.
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 8)) != 0u);
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 9)) == 0u);
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 8));
+
+    m.runMasterCycles(3u);  // Cycles 3-5: DMA1 runs at cycles 3 and 5.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000610u, half));
+    DUET_CHECK(half == 0x3333u);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000612u, half));
+    DUET_CHECK(half == 0x4444u);
+    DUET_CHECK(!m.arm9Dma().enabled(1u));
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 9)) != 0u);
+
+    // --- VBlank trigger at the start of line 192 ---
+    m.reset();
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+    DUET_CHECK(m.bus().write16(kArm9, 0x02000500u, 0xAAAAu));
+    DUET_CHECK(m.bus().write16(kArm9, 0x02000502u, 0xBBBBu));
+    DUET_CHECK(m.bus().write16(kArm9, 0x02000600u, 0u));
+    DUET_CHECK(m.bus().write16(kArm9, 0x02000602u, 0u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 8u),
+                               2u | kDmaArm9VBlank | kDmaIrq | kDmaEnable));
+    DUET_CHECK(!m.arm9Dma().busy());
+
+    const std::uint64_t vblankCycle =
+        static_cast<std::uint64_t>(Machine::kDisplayVisibleLines) *
+        Machine::kDisplayCyclesPerLine;
+    DUET_CHECK(vblankCycle == 408960u);
+    m.runMasterCycles(vblankCycle);  // Cycles 0..408959: still before VBlank.
+    DUET_CHECK(m.masterCycles() == vblankCycle);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK(m.arm9Dma().enabled(2u));
+    DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+
+    m.runMasterCycles(3u);  // 408960 edge+unit1, 408962 unit2 completes.
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
+    DUET_CHECK(half == 0xAAAAu);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000602u, half));
+    DUET_CHECK(half == 0xBBBBu);
+    DUET_CHECK(!m.arm9Dma().enabled(2u));
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 10)) != 0u);
+
+    // --- Unimplemented triggers stay armed and idle for a full frame ---
+    m.reset();
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+    DUET_CHECK(m.bus().write16(kArm9, 0x02000500u, 0x1111u));
+    DUET_CHECK(m.bus().write16(kArm9, 0x02000600u, 0x5A5Au));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u),
+                               2u | kDmaArm9MainMemDisplay | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 8u),
+                               2u | kDmaArm9DsCart | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(2u, 8u),
+                               2u | kDmaArm9GbaCart | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(3u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(3u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(3u, 8u),
+                               2u | kDmaArm9Geometry | kDmaIrq | kDmaEnable));
+
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(0u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(0u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(0u, 8u),
+                               2u | kDmaArm7WirelessOrGba | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(1u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(1u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(1u, 8u),
+                               2u | kDmaArm7WirelessOrGba | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(2u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(2u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(2u, 8u),
+                               2u | kDmaArm7DsCart | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 8u),
+                               2u | kDmaArm7WirelessOrGba | kDmaIrq | kDmaEnable));
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK(!m.arm7Dma().busy());
+
+    m.runMasterCycles(Machine::kDisplayFrameCycles);
+    DUET_CHECK(m.masterCycles() == Machine::kDisplayFrameCycles);
+    DUET_CHECK(m.bus().read16(kArm9, 0x02000600u, half));
+    DUET_CHECK(half == 0x5A5Au);
+    for (unsigned ch = 0u; ch < 4u; ++ch) {
+        DUET_CHECK(m.arm9Dma().enabled(ch));
+        DUET_CHECK(m.arm7Dma().enabled(ch));
+    }
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK(!m.arm7Dma().busy());
+    DUET_CHECK((m.arm9Interrupts().pending() & 0x0F00u) == 0u);
+    DUET_CHECK((m.arm7Interrupts().pending() & 0x0F00u) == 0u);
+
+    // --- ARM7 count 0 means 0x4000; disabling an active pass cancels it ---
+    m.reset();
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+    for (unsigned i = 0u; i < 4u; ++i) {
+        DUET_CHECK(m.bus().write16(kArm7, 0x02000500u + i * 2u, src[i]));
+        DUET_CHECK(m.bus().write16(kArm7, 0x02000600u + i * 2u, 0u));
+    }
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(0u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(0u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(0u, 8u), kDmaIrq | kDmaEnable));  // count 0
+    DUET_CHECK(m.arm7Dma().enabled(0u));
+    DUET_CHECK(m.arm7Dma().busy());
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.bus().read16(kArm7, 0x02000600u, half));
+    DUET_CHECK(half == 0x1111u);
+    DUET_CHECK(m.bus().read16(kArm7, 0x02000602u, half));
+    DUET_CHECK(half == 0x2222u);
+    DUET_CHECK(m.bus().read16(kArm7, 0x02000604u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.arm7Dma().busy());  // Count 0 is not a one-unit pass.
+    DUET_CHECK(m.arm7Dma().enabled(0u));
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 8)) == 0u);
+
+    DUET_CHECK(m.bus().write16(kArm7, dmaReg(0u, 10u), 0u));  // Disable mid-pass.
+    DUET_CHECK(!m.arm7Dma().enabled(0u));
+    DUET_CHECK(!m.arm7Dma().busy());
+    DUET_CHECK(!m.arm7Dma().channelActive(0u));
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.bus().read16(kArm7, 0x02000604u, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 8)) == 0u);
+
+    // Re-enabling restarts from SAD/DAD and delivers a full pass IRQ.
+    DUET_CHECK(m.bus().write16(kArm7, dmaReg(0u, 8u), 2u));  // Short count.
+    DUET_CHECK(m.bus().write16(kArm7, dmaReg(0u, 10u), 0xC000u));
+    DUET_CHECK(m.arm7Dma().enabled(0u));
+    DUET_CHECK(m.arm7Dma().busy());
+    m.runMasterCycles(4u);
+    DUET_CHECK(m.bus().read16(kArm7, 0x02000600u, half));
+    DUET_CHECK(half == 0x1111u);
+    DUET_CHECK(m.bus().read16(kArm7, 0x02000602u, half));
+    DUET_CHECK(half == 0x2222u);
+    DUET_CHECK(!m.arm7Dma().enabled(0u));
+    DUET_CHECK(!m.arm7Dma().busy());
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 8)) != 0u);
+}
+
+void testIpcRegistersSyncAndFifos() {
+    Ipc ipc;
+    InterruptController irq9(kArm9);
+    InterruptController irq7(kArm7);
+    ipc.attach(kArm9, &irq9);
+    ipc.attach(kArm7, &irq7);
+    ipc.reset();
+
+    DUET_CHECK(ipc.readSync(kArm9) == 0u);
+    DUET_CHECK(ipc.readSync(kArm7) == 0u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x0101u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x0101u);
+
+    // --- IPCSYNC cross-CPU nibble views and sync IRQ ---
+    ipc.writeSync(kArm9, 0x4A00u);  // output A, own IRQ enable
+    DUET_CHECK(ipc.readSync(kArm9) == 0x4A00u);
+    DUET_CHECK(ipc.readSync(kArm7) == 0x000Au);
+
+    ipc.writeSync(kArm7, 0x6500u);  // output 5, enable, send strobe
+    DUET_CHECK(ipc.readSync(kArm9) == 0x4A05u);
+    DUET_CHECK(ipc.readSync(kArm7) == 0x450Au);
+    DUET_CHECK(irq9.pending() == (1u << 16));
+    DUET_CHECK(irq7.pending() == 0u);
+
+    irq9.writeIf(1u << 16);
+    DUET_CHECK(irq9.pending() == 0u);
+    ipc.writeSync(kArm7, 0x4500u);  // No strobe: no re-raise.
+    DUET_CHECK(irq9.pending() == 0u);
+    ipc.writeSync(kArm7, 0x6500u);  // Strobe raises again.
+    DUET_CHECK(irq9.pending() == (1u << 16));
+    irq9.writeIf(1u << 16);
+
+    // With the receiver's enable clear, a strobe does not raise its IF.
+    ipc.writeSync(kArm9, 0x0A00u);
+    DUET_CHECK(ipc.readSync(kArm9) == 0x0A05u);
+    ipc.writeSync(kArm7, 0x6500u);
+    DUET_CHECK(irq9.pending() == 0u);
+    DUET_CHECK(irq7.pending() == 0u);
+
+    // Reserved bits read zero, bit 13 reads zero; writing all ones stores only
+    // the implemented fields (and strobes the peer whose enable is set).
+    ipc.writeSync(kArm9, 0xFFFFu);
+    DUET_CHECK(ipc.readSync(kArm9) == 0x4F05u);
+    DUET_CHECK(ipc.readSync(kArm7) == 0x450Fu);
+    DUET_CHECK(irq7.pending() == (1u << 16));
+    irq7.writeIf(1u << 16);
+
+    // --- FIFO reset state, disabled send, empty read and error W1C ---
+    ipc.reset();
+    irq9.reset();
+    irq7.reset();
+    ipc.writeFifoSend(kArm9, 0x12345678u);  // Disabled: ignored, no error.
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x0101u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x0101u);
+    DUET_CHECK(ipc.readFifoRecv(kArm7) == 0u);  // Empty read returns reset zero.
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x4101u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x0101u);
+    ipc.writeFifoControl(kArm7, 0x4000u);  // W1C error.
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x0101u);
+
+    ipc.writeFifoControl(kArm9, 0x8000u);
+    ipc.writeFifoControl(kArm7, 0x8000u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8101u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8101u);
+
+    // Ordering and status bits across the 16-word queue.
+    ipc.writeFifoSend(kArm9, 0x100u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8100u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8001u);
+    for (std::uint32_t i = 1u; i < Ipc::kFifoCapacity; ++i) {
+        ipc.writeFifoSend(kArm9, 0x100u + i);
+    }
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8102u);  // send full, recv empty
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8201u);  // send empty, recv full
+    ipc.writeFifoSend(kArm9, 0xDEADu);  // Full: dropped, local error set.
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0xC102u);
+    ipc.writeFifoControl(kArm9, 0xC000u);  // W1C error, keep FIFO enabled.
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8102u);
+
+    // Disabled receiver peeks the oldest word without popping.
+    ipc.writeFifoControl(kArm7, 0x0000u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x0201u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8102u);
+    DUET_CHECK(ipc.readFifoRecv(kArm7) == 0x100u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x0201u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8102u);
+    DUET_CHECK(ipc.readFifoRecv(kArm7) == 0x100u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x0201u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8102u);
+
+    // Enabled receiver pops in order.
+    ipc.writeFifoControl(kArm7, 0x8000u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8201u);
+    for (std::uint32_t i = 0u; i < Ipc::kFifoCapacity; ++i) {
+        DUET_CHECK(ipc.readFifoRecv(kArm7) == 0x100u + i);
+    }
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8101u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8101u);
+    DUET_CHECK(irq9.pending() == 0u);
+    DUET_CHECK(irq7.pending() == 0u);
+
+    // Empty enabled read returns the last popped word and sets error.
+    DUET_CHECK(ipc.readFifoRecv(kArm7) == 0x10Fu);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0xC101u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8101u);
+    ipc.writeFifoControl(kArm7, 0xC000u);  // W1C error, keep FIFO enabled.
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8101u);
+
+    // --- Flush clears only the local send queue and the peer latch ---
+    ipc.writeFifoSend(kArm9, 0xABCu);
+    ipc.writeFifoSend(kArm9, 0xDEFu);
+    DUET_CHECK(ipc.readFifoRecv(kArm7) == 0xABCu);  // lastReceived ARM7 = 0xABC
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8100u);  // send nonempty
+    ipc.writeFifoControl(kArm9, 0x8008u);  // Flush ARM9 send queue.
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8101u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8101u);
+    DUET_CHECK(ipc.readFifoRecv(kArm7) == 0u);  // Latch was cleared.
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0xC101u);
+    ipc.writeFifoControl(kArm7, 0xC000u);  // W1C error, keep FIFO enabled.
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8101u);
+
+    // ARM7 sends to ARM9; flushing ARM9's own (empty) send queue must not
+    // disturb ARM9's receive queue.
+    ipc.writeFifoSend(kArm7, 0x777u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8001u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8100u);
+    ipc.writeFifoControl(kArm9, 0x8008u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8001u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8100u);
+    DUET_CHECK(ipc.readFifoRecv(kArm9) == 0x777u);
+    DUET_CHECK(ipc.readFifoControl(kArm9) == 0x8101u);
+    DUET_CHECK(ipc.readFifoControl(kArm7) == 0x8101u);
+
+    // --- Edge-triggered FIFO IRQs ---
+    ipc.reset();
+    irq9.reset();
+    irq7.reset();
+    ipc.writeFifoControl(kArm9, 0x8004u);  // enable + send-empty IRQ enable
+    DUET_CHECK(irq9.pending() == (1u << 17));
+    DUET_CHECK(irq7.pending() == 0u);
+    irq9.writeIf(1u << 17);
+    ipc.writeFifoControl(kArm9, 0x8004u);  // Condition unchanged: no re-raise.
+    DUET_CHECK(irq9.pending() == 0u);
+
+    ipc.writeFifoControl(kArm7, 0x8000u);
+    ipc.writeFifoSend(kArm9, 0x111u);  // Condition goes false.
+    DUET_CHECK(irq9.pending() == 0u);
+    DUET_CHECK(ipc.readFifoRecv(kArm7) == 0x111u);  // Becomes empty: rises again.
+    DUET_CHECK(irq9.pending() == (1u << 17));
+    irq9.writeIf(1u << 17);
+    ipc.writeFifoControl(kArm9, 0x8000u);  // Disable send-empty IRQ after test.
+
+    ipc.writeFifoControl(kArm7, 0x8400u);  // enable + receive-not-empty enable
+    DUET_CHECK(irq7.pending() == 0u);
+    ipc.writeFifoSend(kArm9, 0x222u);
+    DUET_CHECK(irq7.pending() == (1u << 18));
+    irq7.writeIf(1u << 18);
+    ipc.writeFifoSend(kArm9, 0x333u);  // Still nonempty: no re-raise.
+    DUET_CHECK(irq7.pending() == 0u);
+    DUET_CHECK(ipc.readFifoRecv(kArm7) == 0x222u);
+    DUET_CHECK(irq7.pending() == 0u);
+    DUET_CHECK(ipc.readFifoRecv(kArm7) == 0x333u);  // Now empty.
+    ipc.writeFifoSend(kArm9, 0x444u);  // Empty -> nonempty again: raises.
+    DUET_CHECK(irq7.pending() == (1u << 18));
+    irq7.writeIf(1u << 18);
+    // Turning bit 10 back on while data is waiting raises on the new 0 -> 1
+    // control condition.
+    ipc.writeFifoControl(kArm7, 0x8000u);
+    DUET_CHECK(irq7.pending() == 0u);
+    ipc.writeFifoControl(kArm7, 0x8400u);
+    DUET_CHECK(irq7.pending() == (1u << 18));
+    irq7.writeIf(1u << 18);
+    DUET_CHECK(ipc.readFifoRecv(kArm7) == 0x444u);
+    DUET_CHECK(irq7.pending() == 0u);
+    DUET_CHECK(irq9.pending() == 0u);
+}
+
+void testIpcAndDmaThroughMachineBusAndReset() {
+    auto spin9 = makeArm9SpinBios();
+    auto spin7 = makeArm7SpinBios();
+    Machine m;
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+
+    // --- IPCSYNC and FIFO registers through SystemBus ---
+    DUET_CHECK(m.bus().write16(kArm9, kIpcSync, 0x4B00u));
+    DUET_CHECK(m.bus().read16(kArm9, kIpcSync, half));
+    DUET_CHECK(half == 0x4B00u);
+    DUET_CHECK(m.bus().read16(kArm7, kIpcSync, half));
+    DUET_CHECK(half == 0x000Bu);
+    DUET_CHECK(m.bus().write16(kArm7, kIpcSync, 0x0500u));
+    DUET_CHECK(m.bus().read16(kArm9, kIpcSync, half));
+    DUET_CHECK(half == 0x4B05u);
+    DUET_CHECK(m.bus().read16(kArm7, kIpcSync, half));
+    DUET_CHECK(half == 0x050Bu);
+
+    // Native widths only: SYNC/FIFOCNT halfword, SEND write-only 32-bit,
+    // RECV read-only 32-bit.
+    std::uint8_t byte = 0u;
+    DUET_CHECK(!m.bus().read8(kArm9, kIpcSync, byte));
+    DUET_CHECK(!m.bus().write8(kArm9, kIpcSync, 0u));
+    DUET_CHECK(!m.bus().read32(kArm9, kIpcSync, word));
+    DUET_CHECK(!m.bus().write32(kArm9, kIpcSync, 0u));
+    DUET_CHECK(!m.bus().read32(kArm9, kIpcFifoControl, word));
+    DUET_CHECK(!m.bus().write32(kArm9, kIpcFifoControl, 0u));
+    DUET_CHECK(!m.bus().read16(kArm9, kIpcFifoSend, half));
+    DUET_CHECK(!m.bus().write16(kArm9, kIpcFifoSend, 0u));
+    DUET_CHECK(!m.bus().read32(kArm9, kIpcFifoSend, word));
+    DUET_CHECK(!m.bus().write16(kArm9, kIpcFifoRecv, 0u));
+    DUET_CHECK(!m.bus().write32(kArm9, kIpcFifoRecv, 0u));
+    DUET_CHECK(!m.bus().read16(kArm9, kIpcFifoRecv, half));
+
+    DUET_CHECK(m.bus().write16(kArm9, kIpcFifoControl, 0x8000u));
+    DUET_CHECK(m.bus().write16(kArm7, kIpcFifoControl, 0x8000u));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000500u, 0x11223344u));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000504u, 0x55667788u));
+
+    // --- ARM9 DMA0 feeds ARM7's IPCFIFORECV via IPCFIFOSEND ---
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 4u), kIpcFifoSend));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u),
+                               2u | kDmaUnit32 | kDmaDestFixed | kDmaEnable));
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 0u), word));
+    DUET_CHECK(word == 0x02000500u);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 4u), word));
+    DUET_CHECK(word == kIpcFifoSend);
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(0u, 8u), word));
+    DUET_CHECK(word == (2u | kDmaUnit32 | kDmaDestFixed));
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK(m.bus().read16(kArm9, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x8100u);
+    DUET_CHECK(m.bus().read16(kArm7, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x8001u);
+    DUET_CHECK(m.bus().read32(kArm7, kIpcFifoRecv, word));
+    DUET_CHECK(word == 0x11223344u);
+    DUET_CHECK(m.bus().read32(kArm7, kIpcFifoRecv, word));
+    DUET_CHECK(word == 0x55667788u);
+    DUET_CHECK(m.bus().read16(kArm9, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x8101u);
+    DUET_CHECK(m.bus().read16(kArm7, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x8101u);
+
+    // Empty read through the bus returns the last popped word and sets error.
+    DUET_CHECK(m.bus().read32(kArm7, kIpcFifoRecv, word));
+    DUET_CHECK(word == 0x55667788u);
+    DUET_CHECK(m.bus().read16(kArm7, kIpcFifoControl, half));
+    DUET_CHECK(half == 0xC101u);
+    DUET_CHECK(m.bus().write16(kArm7, kIpcFifoControl, 0xC000u));
+    DUET_CHECK(m.bus().read16(kArm7, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x8101u);
+
+    // --- ARM7 DMA1 drains the FIFO by reading IPCFIFORECV ---
+    DUET_CHECK(m.bus().write32(kArm9, kIpcFifoSend, 0xA1B2C3D4u));
+    DUET_CHECK(m.bus().write32(kArm9, kIpcFifoSend, 0x01020304u));
+    DUET_CHECK(m.bus().write32(kArm7, 0x02000600u, 0u));
+    DUET_CHECK(m.bus().write32(kArm7, 0x02000604u, 0u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(1u, 0u), kIpcFifoRecv));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(1u, 4u), 0x02000600u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(1u, 8u),
+                               2u | kDmaUnit32 | kDmaSrcFixed | kDmaEnable));
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.bus().read32(kArm7, 0x02000600u, word));
+    DUET_CHECK(word == 0xA1B2C3D4u);
+    DUET_CHECK(m.bus().read32(kArm7, 0x02000604u, word));
+    DUET_CHECK(word == 0x01020304u);
+    DUET_CHECK(!m.arm7Dma().busy());
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 9)) == 0u);
+    DUET_CHECK(m.bus().read16(kArm9, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x8101u);
+    DUET_CHECK(m.bus().read16(kArm7, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x8101u);
+
+    // --- DMA uses the initiating CPU's bus permissions and address view ---
+    DUET_CHECK(m.bus().write32(kArm9, kDmaFillBase, 0xDEADBEEFu));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000700u, 0xFFFFFFFFu));
+    DUET_CHECK(!m.bus().read32(kArm7, kDmaFillBase, word));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 0u), kDmaFillBase));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 4u), 0x02000700u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 8u),
+                               1u | kDmaUnit32 | kDmaSrcFixed | kDmaEnable));
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.bus().read32(kArm7, 0x02000700u, word));
+    DUET_CHECK(word == 0u);  // ARM7 DMA cannot read the ARM9-only FILL register.
+    DUET_CHECK(m.bus().read32(kArm9, kDmaFillBase, word));
+    DUET_CHECK(word == 0xDEADBEEFu);
+
+    // Shared WRAM view depends on the initiating CPU.
+    DUET_CHECK(m.bus().write8(kArm9, kWramCnt, 1u));
+    DUET_CHECK(m.bus().write32(kArm9, 0x03000000u, 0x11223344u));
+    DUET_CHECK(m.bus().write32(kArm7, 0x03000000u, 0x55667788u));
+    DUET_CHECK(m.bus().write32(kArm7, 0x02000710u, 0xCAFEBABEu));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(2u, 0u), 0x02000710u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(2u, 4u), 0x03000000u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(2u, 8u), 1u | kDmaUnit32 | kDmaEnable));
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.bus().read32(kArm7, 0x03000000u, word));
+    DUET_CHECK(word == 0xCAFEBABEu);
+    DUET_CHECK(m.bus().read32(kArm9, 0x03000000u, word));
+    DUET_CHECK(word == 0x11223344u);
+
+    // --- IPC sync IRQ and FIFO edge IRQ through bus + line gating ---
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 0xFFFFFFFFu));
+    DUET_CHECK(m.bus().write32(kArm7, kIf, 0xFFFFFFFFu));
+    DUET_CHECK(m.bus().write16(kArm7, kIpcSync, 0x4500u));  // output 5 + enable
+    DUET_CHECK(m.bus().write32(kArm7, kIme, 1u));
+    DUET_CHECK(m.bus().write32(kArm7, kIe, 1u << 16));
+    DUET_CHECK(m.bus().write16(kArm9, kIpcSync, 0x2B00u));  // output B + strobe
+    DUET_CHECK(m.bus().read16(kArm9, kIpcSync, half));
+    DUET_CHECK(half == 0x0B05u);
+    DUET_CHECK(m.bus().read16(kArm7, kIpcSync, half));
+    DUET_CHECK(half == 0x450Bu);
+    DUET_CHECK(m.arm7Interrupts().pending() == (1u << 16));
+    DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+    DUET_CHECK(m.arm7().irqLine());
+    DUET_CHECK(!m.arm9().irqLine());
+    DUET_CHECK(m.bus().write32(kArm7, kIe, 0u));
+    DUET_CHECK(!m.arm7().irqLine());
+    DUET_CHECK(m.bus().write32(kArm7, kIe, 1u << 16));
+    DUET_CHECK(m.arm7().irqLine());
+    DUET_CHECK(m.bus().write16(kArm7, kIme, 0u));
+    DUET_CHECK(!m.arm7().irqLine());
+    DUET_CHECK(m.bus().write16(kArm7, kIme, 1u));
+    DUET_CHECK(m.arm7().irqLine());
+    DUET_CHECK(m.bus().write32(kArm7, kIf, 1u << 16));
+    DUET_CHECK(!m.arm7().irqLine());
+    DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+
+    // FIFO send-empty edge raises ARM9 IF17 and drives its line once enabled.
+    DUET_CHECK(m.bus().write16(kArm9, kIpcFifoControl, 0x8004u));
+    DUET_CHECK(m.arm9Interrupts().pending() == (1u << 17));
+    DUET_CHECK(m.bus().write32(kArm9, kIme, 1u));
+    DUET_CHECK(m.bus().write32(kArm9, kIe, 1u << 17));
+    DUET_CHECK(m.arm9().irqLine());
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 17));
+    DUET_CHECK(!m.arm9().irqLine());
+    DUET_CHECK(m.bus().write16(kArm9, kIpcFifoControl, 0x8000u));
+}
+
+void testMachineResetClearsDmaAndIpc() {
+    auto spin9 = makeArm9SpinBios();
+    auto spin7 = makeArm7SpinBios();
+    Machine m;
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+
+    // Dirty IPC: outputs, enables, FIFO data, flush, last-received latch,
+    // error bit and pending sync/FIFO IRQs.
+    DUET_CHECK(m.bus().write16(kArm9, kIpcSync, 0x4C00u));
+    DUET_CHECK(m.bus().write16(kArm7, kIpcSync, 0x4D00u));
+    DUET_CHECK(m.bus().write16(kArm9, kIpcFifoControl, 0x8000u));
+    DUET_CHECK(m.bus().write16(kArm7, kIpcFifoControl, 0x8000u));
+    DUET_CHECK(m.bus().write32(kArm9, kIpcFifoSend, 0x11111111u));
+    DUET_CHECK(m.bus().write32(kArm7, kIpcFifoSend, 0x22222222u));
+    DUET_CHECK(m.bus().write16(kArm9, kIpcFifoControl, 0x8008u));  // Flush ARM9 send.
+    DUET_CHECK(m.bus().write16(kArm9, kIpcFifoControl, 0x8004u));  // IF17 on ARM9.
+    DUET_CHECK(m.bus().read32(kArm9, kIpcFifoRecv, word));
+    DUET_CHECK(word == 0x22222222u);
+    DUET_CHECK(m.bus().read32(kArm9, kIpcFifoRecv, word));  // Empty: error + latch.
+    DUET_CHECK(word == 0x22222222u);
+    DUET_CHECK(m.bus().write16(kArm9, kIpcSync, 0x2C00u));  // Strobe -> ARM7 IF16.
+
+    // Dirty DMA: registers, FILL, and pending immediate starts on both CPUs.
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000500u, 0xDEADBEEFu));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000800u, 0x11111111u));
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000810u, 0x11111111u));
+    DUET_CHECK(m.bus().write32(kArm9, kDmaFillBase, 0xFACEB00Cu));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 4u), 0x02000800u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(0u, 8u),
+                               2u | kDmaUnit32 | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 4u), 0x02000810u));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(3u, 8u),
+                               2u | kDmaUnit32 | kDmaIrq | kDmaEnable));
+    DUET_CHECK(m.arm9Dma().busy());
+    DUET_CHECK(m.arm7Dma().busy());
+    DUET_CHECK(m.arm9Interrupts().pending() == (1u << 17));
+    DUET_CHECK(m.arm7Interrupts().pending() == (1u << 16));
+    DUET_CHECK(m.bus().read16(kArm9, kIpcFifoControl, half));
+    DUET_CHECK(half == 0xC105u);
+
+    m.runMasterCycles(2u);
+    DUET_CHECK(m.masterCycles() == 2u);
+    DUET_CHECK(m.arm9Dma().busy());
+    DUET_CHECK(m.arm7Dma().busy());
+    DUET_CHECK(m.bus().read32(kArm9, 0x02000800u, word));
+    DUET_CHECK(word == 0x11111111u);  // Still in the immediate start delay.
+    DUET_CHECK(m.bus().read32(kArm9, 0x02000810u, word));
+    DUET_CHECK(word == 0x11111111u);
+
+    m.reset();
+    DUET_CHECK(m.masterCycles() == 0u);
+    DUET_CHECK(m.memory().hasArm9Bios());
+    DUET_CHECK(m.memory().hasArm7Bios());
+    for (unsigned ch = 0u; ch < 4u; ++ch) {
+        std::uint32_t value = 0u;
+        DUET_CHECK(m.bus().read32(kArm9, dmaReg(ch, 0u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm9, dmaReg(ch, 4u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm9, dmaReg(ch, 8u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm9, kDmaFillBase + ch * 4u, value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm7, dmaReg(ch, 0u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm7, dmaReg(ch, 4u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(m.bus().read32(kArm7, dmaReg(ch, 8u), value));
+        DUET_CHECK(value == 0u);
+        DUET_CHECK(!m.arm9Dma().enabled(ch));
+        DUET_CHECK(!m.arm7Dma().enabled(ch));
+        DUET_CHECK(!m.arm9Dma().channelActive(ch));
+        DUET_CHECK(!m.arm7Dma().channelActive(ch));
+    }
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK(!m.arm7Dma().busy());
+    DUET_CHECK(m.bus().read16(kArm9, kIpcSync, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.bus().read16(kArm7, kIpcSync, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.bus().read16(kArm9, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x0101u);
+    DUET_CHECK(m.bus().read16(kArm7, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x0101u);
+    DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+    DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+    DUET_CHECK(!m.arm9Interrupts().ime());
+    DUET_CHECK(!m.arm7Interrupts().ime());
+    DUET_CHECK(m.arm9Interrupts().ie() == 0u);
+    DUET_CHECK(m.arm7Interrupts().ie() == 0u);
+    DUET_CHECK(!m.arm9().irqLine());
+    DUET_CHECK(!m.arm7().irqLine());
+
+    // Queues and last-received latches are empty/zero after reset.
+    DUET_CHECK(m.bus().read32(kArm7, kIpcFifoRecv, word));
+    DUET_CHECK(word == 0u);
+    DUET_CHECK(m.bus().read16(kArm7, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x4101u);
+    DUET_CHECK(m.bus().write16(kArm7, kIpcFifoControl, 0x4000u));
+    DUET_CHECK(m.bus().read16(kArm7, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x0101u);
+
+    // No stale pass resumes after reset; RAM is preserved.
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.masterCycles() == 5u);
+    DUET_CHECK(m.bus().read32(kArm9, 0x02000800u, word));
+    DUET_CHECK(word == 0x11111111u);
+    DUET_CHECK(m.bus().read32(kArm9, 0x02000810u, word));
+    DUET_CHECK(word == 0x11111111u);
+    DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+    DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+
+    // Attachments were preserved: FIFO, sync IRQ and DMA work after reset.
+    DUET_CHECK(m.bus().write16(kArm9, kIpcFifoControl, 0x8000u));
+    DUET_CHECK(m.bus().write16(kArm7, kIpcFifoControl, 0x8000u));
+    DUET_CHECK(m.bus().write32(kArm9, kIpcFifoSend, 0xABCD1234u));
+    DUET_CHECK(m.bus().read32(kArm7, kIpcFifoRecv, word));
+    DUET_CHECK(word == 0xABCD1234u);
+    DUET_CHECK(m.bus().read16(kArm7, kIpcFifoControl, half));
+    DUET_CHECK(half == 0x8101u);
+
+    DUET_CHECK(m.bus().write16(kArm7, kIpcSync, 0x4100u));
+    DUET_CHECK(m.bus().write32(kArm7, kIme, 1u));
+    DUET_CHECK(m.bus().write32(kArm7, kIe, 1u << 16));
+    DUET_CHECK(m.bus().write16(kArm9, kIpcSync, 0x2200u));
+    DUET_CHECK(m.arm7Interrupts().pending() == (1u << 16));
+    DUET_CHECK(m.arm7().irqLine());
+    DUET_CHECK(m.bus().write32(kArm7, kIf, 1u << 16));
+    DUET_CHECK(!m.arm7().irqLine());
+
+    DUET_CHECK(m.bus().write32(kArm9, 0x02000820u, 0u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 0u), 0x02000500u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 4u), 0x02000820u));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 8u),
+                               1u | kDmaUnit32 | kDmaEnable));
+    m.runMasterCycles(4u);
+    DUET_CHECK(m.bus().read32(kArm9, 0x02000820u, word));
+    DUET_CHECK(word == 0xDEADBEEFu);
+    DUET_CHECK(!m.arm9Dma().busy());
+}
+
 }  // namespace
 
 int main() {
@@ -1589,6 +2706,12 @@ int main() {
     testKeypadRegistersAndIrqConditions();
     testKeypadThroughSystemBus();
     testMachineResetClearsNewComponents();
+    testDmaRegistersAndOwnership();
+    testDmaImmediateTransferModes();
+    testDmaRepeatTriggersAndPriorities();
+    testIpcRegistersSyncAndFifos();
+    testIpcAndDmaThroughMachineBusAndReset();
+    testMachineResetClearsDmaAndIpc();
 
     std::printf("duet_system_tests: %d checks, %d failures\n",
                 duet::test::checks, duet::test::failures);

@@ -7,12 +7,18 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
                      InterruptController& arm7Interrupts,
                      TimerBank& arm9Timers,
                      TimerBank& arm7Timers,
-                     Keypad& keypad)
+                     Keypad& keypad,
+                     DmaController& arm9Dma,
+                     DmaController& arm7Dma,
+                     Ipc& ipc)
     : memory_(memory) {
     addInterruptRegisters(arm9Interrupts, cpu::CpuModel::Arm946eS);
     addInterruptRegisters(arm7Interrupts, cpu::CpuModel::Arm7Tdmi);
     addTimerRegisters(arm9Timers, cpu::CpuModel::Arm946eS);
     addTimerRegisters(arm7Timers, cpu::CpuModel::Arm7Tdmi);
+    addDmaRegisters(arm9Dma, cpu::CpuModel::Arm946eS);
+    addDmaRegisters(arm7Dma, cpu::CpuModel::Arm7Tdmi);
+    addIpcRegisters(ipc);
 
     MmioRegister keyInput;
     keyInput.address = Keypad::kKeyInputAddress;
@@ -127,6 +133,78 @@ void SystemBus::addTimerRegisters(TimerBank& bank, cpu::CpuModel cpu) {
     }
 }
 
+void SystemBus::addDmaRegisters(DmaController& controller, cpu::CpuModel cpu) {
+    const std::size_t cpuSlot = cpuIndex(cpu);
+    const std::uint8_t owner = cpuBit(cpu);
+    auto add = [this, owner](std::uint32_t address, MmioWidth width, bool readable,
+                             bool writable, MmioReadHandler read,
+                             MmioWriteHandler write, void* context) {
+        MmioRegister reg;
+        reg.address = address;
+        reg.width = width;
+        reg.cpus = owner;
+        reg.readable = readable;
+        reg.writable = writable;
+        reg.read = read;
+        reg.write = write;
+        reg.context = context;
+        mmio_.add(reg);
+    };
+
+    for (unsigned channel = 0u; channel < DmaController::kChannelCount; ++channel) {
+        DmaSlot& slot = dmaSlots_[cpuSlot][channel];
+        slot.controller = &controller;
+        slot.channel = channel;
+
+        const std::uint32_t base =
+            DmaController::kBaseAddress + channel * DmaController::kChannelStride;
+        add(base, MmioWidth::Word, true, true, &readDmaSad, &writeDmaSad, &slot);
+        add(base + 4u, MmioWidth::Word, true, true, &readDmaDad, &writeDmaDad, &slot);
+        add(base + 8u, MmioWidth::Halfword, true, true, &readDmaCount, &writeDmaCount, &slot);
+        add(base + 10u, MmioWidth::Halfword, true, true, &readDmaControl, &writeDmaControl, &slot);
+        add(base + 8u, MmioWidth::Word, true, true, &readDmaCnt, &writeDmaCnt, &slot);
+
+        if (cpu == cpu::CpuModel::Arm946eS) {
+            add(DmaController::kFillAddress + channel * 4u, MmioWidth::Word, true, true,
+                &readDmaFill, &writeDmaFill, &slot);
+        }
+    }
+}
+
+void SystemBus::addIpcRegisters(Ipc& ipc) {
+    const cpu::CpuModel models[2] = {cpu::CpuModel::Arm946eS, cpu::CpuModel::Arm7Tdmi};
+    for (std::size_t slotIndex = 0u; slotIndex < 2u; ++slotIndex) {
+        IpcSlot& slot = ipcSlots_[slotIndex];
+        slot.ipc = &ipc;
+        slot.cpu = models[slotIndex];
+        const std::uint8_t owner = cpuBit(models[slotIndex]);
+
+        auto add = [this, owner, &slot](std::uint32_t address, MmioWidth width,
+                                        bool readable, bool writable,
+                                        MmioReadHandler read, MmioWriteHandler write) {
+            MmioRegister reg;
+            reg.address = address;
+            reg.width = width;
+            reg.cpus = owner;
+            reg.readable = readable;
+            reg.writable = writable;
+            reg.read = read;
+            reg.write = write;
+            reg.context = &slot;
+            mmio_.add(reg);
+        };
+
+        add(Ipc::kSyncAddress, MmioWidth::Halfword, true, true,
+            &readIpcSync, &writeIpcSync);
+        add(Ipc::kFifoControlAddress, MmioWidth::Halfword, true, true,
+            &readIpcFifoControl, &writeIpcFifoControl);
+        add(Ipc::kFifoSendAddress, MmioWidth::Word, false, true,
+            nullptr, &writeIpcFifoSend);
+        add(Ipc::kFifoRecvAddress, MmioWidth::Word, true, false,
+            &readIpcFifoRecv, nullptr);
+    }
+}
+
 void SystemBus::readIme(const void* context, std::uint32_t& value) {
     value = static_cast<const InterruptController*>(context)->readIme();
 }
@@ -198,6 +276,96 @@ void SystemBus::readKeyCnt(const void* context, std::uint32_t& value) {
 void SystemBus::writeKeyCnt(void* context, std::uint32_t value) {
     KeyCntSlot* slot = static_cast<KeyCntSlot*>(context);
     slot->keypad->writeKeyCnt(slot->cpu, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readDmaSad(const void* context, std::uint32_t& value) {
+    const DmaSlot* slot = static_cast<const DmaSlot*>(context);
+    value = slot->controller->readSad(slot->channel);
+}
+
+void SystemBus::writeDmaSad(void* context, std::uint32_t value) {
+    DmaSlot* slot = static_cast<DmaSlot*>(context);
+    slot->controller->writeSad(slot->channel, value);
+}
+
+void SystemBus::readDmaDad(const void* context, std::uint32_t& value) {
+    const DmaSlot* slot = static_cast<const DmaSlot*>(context);
+    value = slot->controller->readDad(slot->channel);
+}
+
+void SystemBus::writeDmaDad(void* context, std::uint32_t value) {
+    DmaSlot* slot = static_cast<DmaSlot*>(context);
+    slot->controller->writeDad(slot->channel, value);
+}
+
+void SystemBus::readDmaCount(const void* context, std::uint32_t& value) {
+    const DmaSlot* slot = static_cast<const DmaSlot*>(context);
+    value = slot->controller->readCount(slot->channel);
+}
+
+void SystemBus::writeDmaCount(void* context, std::uint32_t value) {
+    DmaSlot* slot = static_cast<DmaSlot*>(context);
+    slot->controller->writeCount(slot->channel, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readDmaControl(const void* context, std::uint32_t& value) {
+    const DmaSlot* slot = static_cast<const DmaSlot*>(context);
+    value = slot->controller->readControl(slot->channel);
+}
+
+void SystemBus::writeDmaControl(void* context, std::uint32_t value) {
+    DmaSlot* slot = static_cast<DmaSlot*>(context);
+    slot->controller->writeControl(slot->channel, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readDmaCnt(const void* context, std::uint32_t& value) {
+    const DmaSlot* slot = static_cast<const DmaSlot*>(context);
+    value = slot->controller->readCnt(slot->channel);
+}
+
+void SystemBus::writeDmaCnt(void* context, std::uint32_t value) {
+    DmaSlot* slot = static_cast<DmaSlot*>(context);
+    slot->controller->writeCnt(slot->channel, value);
+}
+
+void SystemBus::readDmaFill(const void* context, std::uint32_t& value) {
+    const DmaSlot* slot = static_cast<const DmaSlot*>(context);
+    value = slot->controller->readFill(slot->channel);
+}
+
+void SystemBus::writeDmaFill(void* context, std::uint32_t value) {
+    DmaSlot* slot = static_cast<DmaSlot*>(context);
+    slot->controller->writeFill(slot->channel, value);
+}
+
+void SystemBus::readIpcSync(const void* context, std::uint32_t& value) {
+    const IpcSlot* slot = static_cast<const IpcSlot*>(context);
+    value = slot->ipc->readSync(slot->cpu);
+}
+
+void SystemBus::writeIpcSync(void* context, std::uint32_t value) {
+    IpcSlot* slot = static_cast<IpcSlot*>(context);
+    slot->ipc->writeSync(slot->cpu, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readIpcFifoControl(const void* context, std::uint32_t& value) {
+    const IpcSlot* slot = static_cast<const IpcSlot*>(context);
+    value = slot->ipc->readFifoControl(slot->cpu);
+}
+
+void SystemBus::writeIpcFifoControl(void* context, std::uint32_t value) {
+    IpcSlot* slot = static_cast<IpcSlot*>(context);
+    slot->ipc->writeFifoControl(slot->cpu, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::writeIpcFifoSend(void* context, std::uint32_t value) {
+    IpcSlot* slot = static_cast<IpcSlot*>(context);
+    slot->ipc->writeFifoSend(slot->cpu, value);
+}
+
+void SystemBus::readIpcFifoRecv(const void* context, std::uint32_t& value) {
+    const IpcSlot* slot = static_cast<const IpcSlot*>(context);
+    value = slot->ipc->readFifoRecv(slot->cpu);
 }
 
 bool SystemBus::fetch16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t& value) const {

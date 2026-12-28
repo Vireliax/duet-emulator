@@ -4,7 +4,9 @@
 
 #include "duet/cpu/cpu.h"
 #include "duet/memory/memory_bus.h"
+#include "duet/system/dma.h"
 #include "duet/system/interrupt_controller.h"
+#include "duet/system/ipc.h"
 #include "duet/system/keypad.h"
 #include "duet/system/mmio_bus.h"
 #include "duet/system/timers.h"
@@ -14,19 +16,27 @@ namespace duet::system {
 // CPU bus for the implemented machine: MMIO registers first, then the
 // existing memory bus (main RAM, shared/private WRAM, BIOS, WRAMCNT).
 //
-// The M5 register set is:
+// The implemented register set is:
 //
+//   0x040000B0-0x040000DF  DMA0-DMA3, per CPU, SAD/DAD/CNT word and
+//                           CNT_L/CNT_H halfword lanes
+//   0x040000E0-0x040000EF  DMA0FILL-DMA3FILL, ARM9 only, 32-bit
 //   0x04000100-0x0400010F  TM0-TM3, per CPU, 16-bit lanes and 32-bit word
 //   0x04000130             KEYINPUT, both CPUs, 16-bit read (writes ignored)
 //   0x04000132             KEYCNT, per CPU, 16-bit read/write
+//   0x04000180             IPCSYNC, both CPUs, 16-bit per-CPU view
+//   0x04000184             IPCFIFOCNT, both CPUs, 16-bit per-CPU copy
+//   0x04000188             IPCFIFOSEND, both CPUs, 32-bit write-only
 //   0x04000208             IME, per CPU, 16-bit and 32-bit read/write
 //   0x04000210             IE, per CPU, 32-bit read/write
 //   0x04000214             IF, per CPU, 32-bit read/write (write-1-to-clear)
+//   0x04100000             IPCFIFORECV, both CPUs, 32-bit read-only
 //
-// Interrupt controller, timer and KEYCNT registers are private copies: an
-// access is dispatched to the backing object of the initiating CPU. An access
-// with an unsupported width, an unsupported CPU, or an unmapped address is
-// rejected (false) and changes nothing. Fetch calls go straight to memory.
+// Interrupt controller, timer, KEYCNT, DMA, and IPC FIFO control registers are
+// private copies/views: an access is dispatched to the backing object of the
+// initiating CPU. An access with an unsupported width, an unsupported CPU, or
+// an unmapped address is rejected (false) and changes nothing. Fetch calls go
+// straight to memory.
 class SystemBus final : public cpu::Bus {
 public:
     SystemBus(memory::MemoryBus& memory,
@@ -34,7 +44,10 @@ public:
               InterruptController& arm7Interrupts,
               TimerBank& arm9Timers,
               TimerBank& arm7Timers,
-              Keypad& keypad);
+              Keypad& keypad,
+              DmaController& arm9Dma,
+              DmaController& arm7Dma,
+              Ipc& ipc);
     SystemBus(const SystemBus&) = delete;
     SystemBus& operator=(const SystemBus&) = delete;
     SystemBus(SystemBus&&) = delete;
@@ -66,8 +79,20 @@ private:
         cpu::CpuModel cpu = cpu::CpuModel::Arm7Tdmi;
     };
 
+    struct DmaSlot {
+        DmaController* controller = nullptr;
+        unsigned channel = 0u;
+    };
+
+    struct IpcSlot {
+        Ipc* ipc = nullptr;
+        cpu::CpuModel cpu = cpu::CpuModel::Arm7Tdmi;
+    };
+
     void addInterruptRegisters(InterruptController& controller, cpu::CpuModel cpu);
     void addTimerRegisters(TimerBank& bank, cpu::CpuModel cpu);
+    void addDmaRegisters(DmaController& controller, cpu::CpuModel cpu);
+    void addIpcRegisters(Ipc& ipc);
 
     // MMIO handlers. Register handlers never fail.
     static void readIme(const void* context, std::uint32_t& value);
@@ -89,10 +114,32 @@ private:
     static void readKeyCnt(const void* context, std::uint32_t& value);
     static void writeKeyCnt(void* context, std::uint32_t value);
 
+    static void readDmaSad(const void* context, std::uint32_t& value);
+    static void writeDmaSad(void* context, std::uint32_t value);
+    static void readDmaDad(const void* context, std::uint32_t& value);
+    static void writeDmaDad(void* context, std::uint32_t value);
+    static void readDmaCount(const void* context, std::uint32_t& value);
+    static void writeDmaCount(void* context, std::uint32_t value);
+    static void readDmaControl(const void* context, std::uint32_t& value);
+    static void writeDmaControl(void* context, std::uint32_t value);
+    static void readDmaCnt(const void* context, std::uint32_t& value);
+    static void writeDmaCnt(void* context, std::uint32_t value);
+    static void readDmaFill(const void* context, std::uint32_t& value);
+    static void writeDmaFill(void* context, std::uint32_t value);
+
+    static void readIpcSync(const void* context, std::uint32_t& value);
+    static void writeIpcSync(void* context, std::uint32_t value);
+    static void readIpcFifoControl(const void* context, std::uint32_t& value);
+    static void writeIpcFifoControl(void* context, std::uint32_t value);
+    static void writeIpcFifoSend(void* context, std::uint32_t value);
+    static void readIpcFifoRecv(const void* context, std::uint32_t& value);
+
     memory::MemoryBus& memory_;
     MmioBus mmio_;
     TimerSlot timerSlots_[2][TimerBank::kTimerCount]{};
     KeyCntSlot keyCntSlots_[2]{};
+    DmaSlot dmaSlots_[2][DmaController::kChannelCount]{};
+    IpcSlot ipcSlots_[2]{};
 };
 
 }  // namespace duet::system

@@ -36,10 +36,18 @@ public:
     static constexpr std::uint32_t kArm9ImplementedBits = 0x003F3F7Fu;
     static constexpr std::uint32_t kArm7ImplementedBits = 0x01DF3FFFu;
 
-    // IRQ bit assignments used by this milestone's devices.
+    // IRQ bit assignments used by system devices.
     static constexpr unsigned kTimer0Bit = 3u;
     static constexpr unsigned kTimer3Bit = 6u;
+    static constexpr unsigned kDma0Bit = 8u;
+    static constexpr unsigned kDma3Bit = 11u;
     static constexpr unsigned kKeypadBit = 12u;
+    static constexpr unsigned kIpcSyncBit = 16u;
+    static constexpr unsigned kIpcSendEmptyBit = 17u;
+    static constexpr unsigned kIpcRecvNotEmptyBit = 18u;
+    static constexpr unsigned kDmaBit(unsigned channel) noexcept {
+        return kDma0Bit + channel;
+    }
 
     explicit InterruptController(cpu::CpuModel cpu) noexcept;
 

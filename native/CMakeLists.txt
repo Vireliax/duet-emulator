@@ -32,10 +32,12 @@ target_compile_options(duet_memory PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(duet_memory PUBLIC duet_cpu)
 
 # Platform-neutral system infrastructure: MMIO register table, interrupt
-# controllers, timers, keypad, system bus, and the deterministic machine
-# scheduler. Depends only on the CPU and memory libraries.
+# controllers, timers, keypad, DMA, IPC, system bus, and the deterministic
+# machine scheduler. Depends only on the CPU and memory libraries.
 add_library(duet_system STATIC
+    src/system/dma.cpp
     src/system/interrupt_controller.cpp
+    src/system/ipc.cpp
     src/system/keypad.cpp
     src/system/machine.cpp
     src/system/mmio_bus.cpp
