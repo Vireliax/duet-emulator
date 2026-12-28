@@ -4,6 +4,8 @@ All notable changes to Duet are documented here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-28
+
 ### Added
 
 - Added a platform-independent C++17 CPU foundation shared by ARM946E-S (ARM9) and ARM7TDMI (ARM7), including architectural state, CPSR/SPSR masking, mode banking, exception-mode SPSRs, and deterministic reset.
