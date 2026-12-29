@@ -634,11 +634,12 @@ void testSystemBusMemoryFallbackAndWramCnt() {
     DUET_CHECK(m.bus().read8(kArm9, kWramCnt, byte));
     DUET_CHECK(byte == 2u);
 
-    // The old 0x04000000/0x04000004 addresses are not the DS interrupt
-    // controller; they stay unmapped.
-    DUET_CHECK(!m.bus().read32(kArm9, 0x04000000u, value));
-    DUET_CHECK(!m.bus().read32(kArm7, 0x04000004u, value));
-    DUET_CHECK(!m.bus().write32(kArm9, 0x04000000u, 0xFFFFFFFFu));
+    // 0x04000000 and 0x04000004 are the display controller registers added
+    // in M7, not the interrupt controller; an unimplemented display-adjacent
+    // address such as 0x04000060 (3D display control) stays unmapped.
+    DUET_CHECK(!m.bus().read32(kArm9, 0x04000060u, value));
+    DUET_CHECK(!m.bus().read32(kArm7, 0x04000062u, value));
+    DUET_CHECK(!m.bus().write32(kArm9, 0x04000060u, 0xFFFFFFFFu));
 }
 
 // ---------------------------------------------------------------------------
@@ -2823,6 +2824,1465 @@ void testMachineResetClearsDmaAndIpc() {
     DUET_CHECK(!m.arm9Dma().busy());
 }
 
+
+// ---------------------------------------------------------------------------
+// Milestone 7: graphics foundations (VRAM, palettes, OAM, display, renderer)
+// ---------------------------------------------------------------------------
+
+using duet::video::DisplayController;
+using duet::video::FrameBuffer;
+using duet::video::FrameSink;
+using duet::video::Renderer;
+using duet::video::VideoMemory;
+
+constexpr std::uint32_t kM7DispCntA = 0x04000000u;
+constexpr std::uint32_t kM7DispCntB = 0x04001000u;
+constexpr std::uint32_t kM7DispStat = 0x04000004u;
+constexpr std::uint32_t kM7VCount = 0x04000006u;
+constexpr std::uint32_t kM7BgCntA = 0x04000008u;
+constexpr std::uint32_t kM7BgCntB = 0x04001008u;
+constexpr std::uint32_t kM7BgOfsA = 0x04000010u;
+constexpr std::uint32_t kM7BgOfsB = 0x04001010u;
+constexpr std::uint32_t kM7Palette = 0x05000000u;
+constexpr std::uint32_t kM7Vram = 0x06000000u;
+constexpr std::uint32_t kM7ObjVram = 0x06400000u;
+constexpr std::uint32_t kM7Oam = 0x07000000u;
+
+void m7LoadSpinBios(Machine& m) {
+    const auto spin9 = makeArm9SpinBios();
+    const auto spin7 = makeArm7SpinBios();
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+}
+
+void m7SetBgPalette(VideoMemory& vm, unsigned index, std::uint16_t color) {
+    DUET_CHECK(vm.write16(kArm9, kM7Palette + index * 2u, color));
+}
+
+void m7SetObjPalette(VideoMemory& vm, unsigned index, std::uint16_t color) {
+    DUET_CHECK(vm.write16(kArm9, kM7Palette + 0x200u + index * 2u, color));
+}
+
+void m7WriteVramBytes(VideoMemory& vm, std::uint32_t base, std::uint32_t offset,
+                      const std::uint8_t* bytes, std::uint32_t count) {
+    for (std::uint32_t i = 0u; i < count; i += 2u) {
+        const std::uint16_t lo = bytes[i];
+        const std::uint16_t hi = (i + 1u < count) ? bytes[i + 1u] : 0u;
+        DUET_CHECK(vm.write16(kArm9, base + offset + i,
+                              static_cast<std::uint16_t>(lo | (hi << 8))));
+    }
+}
+
+void m7FillVram(VideoMemory& vm, std::uint32_t base, std::uint32_t offset,
+                std::uint8_t value, std::uint32_t byteCount) {
+    for (std::uint32_t i = 0u; i < byteCount; i += 2u) {
+        const std::uint16_t pair = static_cast<std::uint16_t>(value | (value << 8));
+        DUET_CHECK(vm.write16(kArm9, base + offset + i, pair));
+    }
+}
+
+void m7WriteBg16(VideoMemory& vm, std::uint32_t offset, std::uint16_t value) {
+    DUET_CHECK(vm.write16(kArm9, kM7Vram + offset, value));
+}
+
+void m7WriteOamEntry(VideoMemory& vm, unsigned index, std::uint16_t attr0,
+                     std::uint16_t attr1, std::uint16_t attr2) {
+    const std::uint32_t base = static_cast<std::uint32_t>(index) * 8u;
+    DUET_CHECK(vm.write16(kArm9, kM7Oam + base, attr0));
+    DUET_CHECK(vm.write16(kArm9, kM7Oam + base + 2u, attr1));
+    DUET_CHECK(vm.write16(kArm9, kM7Oam + base + 4u, attr2));
+    DUET_CHECK(vm.write16(kArm9, kM7Oam + base + 6u, 0u));
+}
+
+void testM7VramBankControlsPalettesAndOam() {
+    Machine m;
+    SystemBus& bus = m.bus();
+    VideoMemory& vm = m.videoMemory();
+    std::uint8_t byte = 0u;
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+
+    // Every VRAMCNT register accepts only its implemented bits (GBATEK
+    // masks), is ARM9-only, and is an 8-bit register.
+    const std::uint8_t expectedMasks[VideoMemory::kBankCount] = {
+        0x9Bu, 0x9Bu, 0x9Fu, 0x9Fu, 0x87u, 0x9Fu, 0x9Fu, 0x83u, 0x83u,
+    };
+    for (unsigned bank = 0u; bank < VideoMemory::kBankCount; ++bank) {
+        const std::uint32_t address = VideoMemory::kBankControlAddresses[bank];
+        DUET_CHECK(vm.readBankControl(bank) == 0u);
+        DUET_CHECK(bus.write8(kArm9, address, 0xFFu));
+        DUET_CHECK(vm.readBankControl(bank) == expectedMasks[bank]);
+        DUET_CHECK(bus.read8(kArm9, address, byte));
+        DUET_CHECK(byte == expectedMasks[bank]);
+        DUET_CHECK(bus.write8(kArm9, address, 0x00u));
+        DUET_CHECK(vm.readBankControl(bank) == 0u);
+    }
+
+    // Width and CPU ownership checks. (0x04000247 is the separate WRAMCNT
+    // register covered by the M6 tests.)
+    DUET_CHECK(!bus.write16(kArm9, VideoMemory::kBankControlAddresses[0], 0x0081u));
+    DUET_CHECK(!bus.read16(kArm9, VideoMemory::kBankControlAddresses[0], half));
+    DUET_CHECK(vm.readBankControl(0u) == 0u);
+    DUET_CHECK(!bus.write8(kArm7, VideoMemory::kBankControlAddresses[1], 0x81u));
+    DUET_CHECK(!bus.read8(kArm7, VideoMemory::kBankControlAddresses[1], byte));
+    DUET_CHECK(!bus.write8(kArm7, 0x04000248u, 0x81u));
+    DUET_CHECK(!bus.write8(kArm7, 0x04000249u, 0x81u));
+    DUET_CHECK(vm.readBankControl(0u) == 0u);
+
+    // ARM7 VRAMSTAT shares 0x04000240 with ARM9 VRAMCNT_A. Writes are
+    // accepted and ignored; reads never expose VRAMCNT_A.
+    DUET_CHECK(bus.read8(kArm7, 0x04000240u, byte) && byte == 0u);
+    DUET_CHECK(bus.write8(kArm7, 0x04000240u, 0xFFu));
+    DUET_CHECK(vm.readBankControl(0u) == 0u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+    DUET_CHECK(bus.read8(kArm7, 0x04000240u, byte) && byte == 0u);
+    // VRAMSTAT bit 0/1 reflect C/D enabled in mode 2 regardless of OFS.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[2], 0x82u));
+    DUET_CHECK(bus.read8(kArm7, 0x04000240u, byte) && byte == 0x01u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[3], 0x92u));
+    DUET_CHECK(bus.read8(kArm7, 0x04000240u, byte) && byte == 0x03u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[2], 0x84u));
+    DUET_CHECK(bus.read8(kArm7, 0x04000240u, byte) && byte == 0x02u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[3], 0x00u));
+    DUET_CHECK(bus.read8(kArm7, 0x04000240u, byte) && byte == 0x00u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[2], 0x00u));
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x00u));
+
+    // Standard palette RAM: ARM9 16/32-bit writes, 2 KiB mirror, Engine A/B
+    // BG and OBJ halves, and ARM9 8-bit writes accepted but ignored.
+    DUET_CHECK(bus.write16(kArm9, kM7Palette + 0u, 0x001Fu));
+    DUET_CHECK(bus.read16(kArm9, kM7Palette + 0u, half) && half == 0x001Fu);
+    DUET_CHECK(bus.read16(kArm9, kM7Palette + 0x800u, half) && half == 0x001Fu);
+    DUET_CHECK(bus.write16(kArm9, kM7Palette + 0x802u, 0x03E0u));
+    DUET_CHECK(bus.read16(kArm9, kM7Palette + 2u, half) && half == 0x03E0u);
+    DUET_CHECK(vm.bgPaletteColor(VideoMemory::kEngineA, 0u) == 0x001Fu);
+    DUET_CHECK(vm.bgPaletteColor(VideoMemory::kEngineA, 1u) == 0x03E0u);
+    DUET_CHECK(bus.read8(kArm9, kM7Palette + 0u, byte) && byte == 0x1Fu);
+    DUET_CHECK(bus.read8(kArm9, kM7Palette + 1u, byte) && byte == 0x00u);
+    DUET_CHECK(bus.write8(kArm9, kM7Palette + 0u, 0xFFu));
+    DUET_CHECK(vm.bgPaletteColor(VideoMemory::kEngineA, 0u) == 0x001Fu);
+    DUET_CHECK(bus.write16(kArm9, kM7Palette + 0x200u, 0x7C00u));
+    DUET_CHECK(vm.objPaletteColor(VideoMemory::kEngineA, 0u) == 0x7C00u);
+    DUET_CHECK(vm.bgPaletteColor(VideoMemory::kEngineA, 0u) == 0x001Fu);
+    DUET_CHECK(bus.write32(kArm9, kM7Palette + 0x400u, 0x12345678u));
+    DUET_CHECK(vm.bgPaletteColor(VideoMemory::kEngineB, 0u) == 0x5678u);
+    DUET_CHECK(vm.bgPaletteColor(VideoMemory::kEngineB, 1u) == 0x1234u);
+    DUET_CHECK(bus.write16(kArm9, kM7Palette + 0x600u, 0x7FFFu));
+    DUET_CHECK(vm.objPaletteColor(VideoMemory::kEngineB, 0u) == 0x7FFFu);
+    DUET_CHECK(vm.objPaletteColor(VideoMemory::kEngineA, 0u) == 0x7C00u);
+    DUET_CHECK(!bus.read16(kArm7, kM7Palette, half));
+    DUET_CHECK(!bus.write16(kArm7, kM7Palette, 0u));
+    DUET_CHECK(!bus.write32(kArm7, kM7Palette, 0u));
+
+    // OAM: 16/32-bit ARM9 writes, 2 KiB mirror, Engine B OAM at +0x400,
+    // ARM9 8-bit writes ignored, ARM7 rejected.
+    DUET_CHECK(bus.write16(kArm9, kM7Oam, 0xABCDu));
+    DUET_CHECK(bus.read16(kArm9, kM7Oam, half) && half == 0xABCDu);
+    DUET_CHECK(bus.read16(kArm9, kM7Oam + 0x800u, half) && half == 0xABCDu);
+    DUET_CHECK(vm.oamHalfword(VideoMemory::kEngineA, 0u) == 0xABCDu);
+    DUET_CHECK(bus.write32(kArm9, kM7Oam + 4u, 0x11223344u));
+    DUET_CHECK(bus.read8(kArm9, kM7Oam + 4u, byte) && byte == 0x44u);
+    DUET_CHECK(vm.oamHalfword(VideoMemory::kEngineA, 4u) == 0x3344u);
+    DUET_CHECK(vm.oamHalfword(VideoMemory::kEngineA, 6u) == 0x1122u);
+    DUET_CHECK(bus.write16(kArm9, kM7Oam + 0x400u, 0x5566u));
+    DUET_CHECK(vm.oamHalfword(VideoMemory::kEngineB, 0u) == 0x5566u);
+    DUET_CHECK(vm.oamHalfword(VideoMemory::kEngineA, 0u) == 0xABCDu);
+    DUET_CHECK(bus.read16(kArm9, kM7Oam + 0xC00u, half) && half == 0x5566u);
+    DUET_CHECK(bus.write8(kArm9, kM7Oam, 0xFFu));
+    DUET_CHECK(vm.oamHalfword(VideoMemory::kEngineA, 0u) == 0xABCDu);
+    DUET_CHECK(!bus.read16(kArm7, kM7Oam, half));
+    DUET_CHECK(!bus.write16(kArm7, kM7Oam, 0u));
+
+    // Reset clears VRAMCNT and display registers but keeps VRAM, palette,
+    // and OAM contents.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+    DUET_CHECK(bus.write32(kArm9, kM7Vram, 0xCAFEBABEu));
+    DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010400u));
+    DUET_CHECK(bus.write16(kArm9, kM7BgOfsA, 0x0012u));
+    m.reset();
+    DUET_CHECK(vm.readBankControl(0u) == 0u);
+    DUET_CHECK(bus.read32(kArm9, kM7Vram, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kM7DispCntA, word) && word == 0u);
+    DUET_CHECK(bus.read16(kArm9, kM7BgOfsA, half) && half == 0u);
+    DUET_CHECK(vm.bgPaletteColor(VideoMemory::kEngineA, 0u) == 0x001Fu);
+    DUET_CHECK(vm.oamHalfword(VideoMemory::kEngineA, 0u) == 0xABCDu);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+    DUET_CHECK(bus.read32(kArm9, kM7Vram, word) && word == 0xCAFEBABEu);
+}
+
+void testM7VramMappingOverlapAndWindowRules() {
+    Machine m;
+    SystemBus& bus = m.bus();
+    VideoMemory& vm = m.videoMemory();
+    std::uint8_t byte = 0u;
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+
+    // Bank A in Engine A BG mode at 0x06000000. ARM9 8-bit writes are
+    // accepted and ignored; 16/32-bit writes work.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+    DUET_CHECK(bus.write8(kArm9, kM7Vram, 0xEEu));
+    DUET_CHECK(bus.read8(kArm9, kM7Vram, byte) && byte == 0u);
+    DUET_CHECK(bus.write32(kArm9, kM7Vram, 0x11223344u));
+    DUET_CHECK(bus.read32(kArm9, kM7Vram, word) && word == 0x11223344u);
+    DUET_CHECK(bus.read8(kArm9, kM7Vram + 1u, byte) && byte == 0x33u);
+    DUET_CHECK(bus.write16(kArm9, kM7Vram + 4u, 0xBEEFu));
+    DUET_CHECK(bus.read16(kArm9, kM7Vram + 4u, half) && half == 0xBEEFu);
+    // LCDC alias is only for mode 0; mode 1 is not visible at 0x06800000.
+    DUET_CHECK(bus.read32(kArm9, 0x06800000u, word) && word == 0u);
+    // Tail of the 512 KiB Engine A BG window is unmapped (reads zero).
+    DUET_CHECK(bus.read32(kArm9, 0x06020000u, word) && word == 0u);
+    // Bank B OFS 1 occupies the next 128 KiB without disturbing bank A.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[1], 0x89u));
+    DUET_CHECK(bus.write32(kArm9, 0x06020000u, 0x55667788u));
+    DUET_CHECK(bus.read32(kArm9, 0x06020000u, word) && word == 0x55667788u);
+    DUET_CHECK(bus.read32(kArm9, kM7Vram, word) && word == 0x11223344u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x00u));
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[1], 0x00u));
+
+    // Bank E (64 KiB): OFS is ignored; only slots 0-3 are mapped.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[4], 0x89u));
+    DUET_CHECK(bus.write32(kArm9, 0x06008000u, 0xA1B2C3D4u));
+    DUET_CHECK(bus.read32(kArm9, 0x06008000u, word) && word == 0xA1B2C3D4u);
+    DUET_CHECK(bus.read32(kArm9, 0x06010000u, word) && word == 0u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[4], 0x00u));
+
+    // Bank F at OFS 0 -> slots 0 and 2 (0x0000/0x8000), mirroring the
+    // 16 KiB bank across each 32 KiB block.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[5], 0x81u));
+    DUET_CHECK(bus.write16(kArm9, 0x06000000u, 0x1234u));
+    DUET_CHECK(bus.read16(kArm9, 0x06008000u, half) && half == 0x1234u);
+    DUET_CHECK(bus.read32(kArm9, 0x06004000u, word) && word == 0u);
+    // F at OFS 1 -> slots 1 and 3 (0x4000/0xC000); slot 0 is unmapped.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[5], 0x89u));
+    DUET_CHECK(bus.write16(kArm9, 0x06004000u, 0x5678u));
+    DUET_CHECK(bus.read16(kArm9, 0x0600C000u, half) && half == 0x5678u);
+    DUET_CHECK(bus.read32(kArm9, 0x06000000u, word) && word == 0u);
+    // G at OFS 2 -> slots 4 and 6 (0x10000/0x18000).
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[6], 0x91u));
+    DUET_CHECK(bus.write16(kArm9, 0x06010000u, 0x9ABCu));
+    DUET_CHECK(bus.read16(kArm9, 0x06018000u, half) && half == 0x9ABCu);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[5], 0x00u));
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[6], 0x00u));
+
+    // Bank A in Engine A OBJ mode. OFS bit 1 is prohibited for OBJ banks and
+    // leaves the window unmapped; texture mode 3 is also unmapped.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x82u));
+    DUET_CHECK(bus.write32(kArm9, kM7ObjVram, 0xDEADBEEFu));
+    DUET_CHECK(bus.read32(kArm9, kM7ObjVram, word) && word == 0xDEADBEEFu);
+    DUET_CHECK(vm.readObjByte(VideoMemory::kEngineA, 0u) == 0xEFu);
+    DUET_CHECK(vm.readBgByte(VideoMemory::kEngineA, 0u) == 0u);
+    DUET_CHECK(bus.read32(kArm9, kM7Vram, word) && word == 0u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x92u));
+    DUET_CHECK(bus.read32(kArm9, kM7ObjVram, word) && word == 0u);
+    DUET_CHECK(bus.write32(kArm9, kM7ObjVram, 0xFFFFFFFFu));
+    DUET_CHECK(bus.read32(kArm9, kM7ObjVram, word) && word == 0u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x83u));
+    DUET_CHECK(bus.write32(kArm9, kM7Vram, 0xFFFFFFFFu));
+    DUET_CHECK(bus.read32(kArm9, kM7Vram, word) && word == 0u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x00u));
+
+    // Bank C + D in ARM7 work-RAM mode: OFS 1 appears at 0x06020000 for
+    // ARM7 and accepts 8-bit writes; invisible to ARM9's Engine A window.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[2], 0x8Au));
+    DUET_CHECK(bus.write8(kArm7, 0x06020000u, 0x5Au));
+    DUET_CHECK(bus.read8(kArm7, 0x06020000u, byte) && byte == 0x5Au);
+    DUET_CHECK(bus.write16(kArm7, 0x06020002u, 0x1234u));
+    DUET_CHECK(bus.read16(kArm7, 0x06020002u, half) && half == 0x1234u);
+    DUET_CHECK(bus.read8(kArm9, 0x06020000u, byte) && byte == 0u);
+    // Prohibited OFS.1 for ARM7 work RAM leaves the window unmapped.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[2], 0x92u));
+    DUET_CHECK(bus.read8(kArm7, 0x06020000u, byte) && byte == 0u);
+    DUET_CHECK(bus.write8(kArm7, 0x06020000u, 0xFFu));
+    DUET_CHECK(bus.read8(kArm7, 0x06020000u, byte) && byte == 0u);
+    // Bank D at OFS 0 gives ARM7 its own 128 KiB window.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[3], 0x82u));
+    DUET_CHECK(bus.write8(kArm7, 0x06000000u, 0x77u));
+    DUET_CHECK(bus.read8(kArm7, 0x06000000u, byte) && byte == 0x77u);
+    // Move C to Engine B BG mode: ARM7's earlier bytes remain in the bank
+    // and become visible at 0x06200000.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[2], 0x84u));
+    DUET_CHECK(bus.read8(kArm9, 0x06200000u, byte) && byte == 0x5Au);
+    DUET_CHECK(bus.read8(kArm9, 0x06200002u, byte) && byte == 0x34u);
+    // Bank D to Engine B OBJ mode at 0x06600000.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[3], 0x84u));
+    DUET_CHECK(bus.write8(kArm7, 0x06000000u, 0x99u));  // unmapped: ignored
+    DUET_CHECK(bus.write32(kArm9, 0x06600000u, 0x0BADF00Du));
+    DUET_CHECK(vm.readObjByte(VideoMemory::kEngineB, 0u) == 0x0Du);
+    DUET_CHECK(bus.read8(kArm9, 0x06200000u, byte) && byte == 0x5Au);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[2], 0x00u));
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[3], 0x00u));
+
+    // Overlap: two banks in the same Engine A BG slot read as the bitwise OR
+    // and receive broadcast writes.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[2], 0x89u));
+    DUET_CHECK(bus.write16(kArm9, 0x06020000u, 0x0030u));
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[2], 0x00u));
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+    DUET_CHECK(bus.write16(kArm9, 0x06000000u, 0x0005u));
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[2], 0x81u));
+    DUET_CHECK(bus.read16(kArm9, 0x06000000u, half) && half == 0x0035u);
+    DUET_CHECK(bus.write16(kArm9, 0x06000000u, 0x0040u));
+    DUET_CHECK(bus.read16(kArm9, 0x06000000u, half) && half == 0x0040u);
+    // Removing one bank leaves the surviving bank's copy.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[2], 0x00u));
+    DUET_CHECK(bus.read16(kArm9, 0x06000000u, half) && half == 0x0040u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x00u));
+
+    // LCDC plain ARM9 view: fixed bank offsets, mode-0 banks only, distinct
+    // 16 KiB chunks, 8-bit writes ignored.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x80u));
+    DUET_CHECK(bus.write32(kArm9, 0x06800000u, 0x13579BDFu));
+    DUET_CHECK(bus.read32(kArm9, 0x06000000u, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, 0x06800000u, word) && word == 0x13579BDFu);
+    DUET_CHECK(bus.write32(kArm9, 0x0680C000u, 0x2468ACE0u));
+    DUET_CHECK(bus.read32(kArm9, 0x0680C000u, word) && word == 0x2468ACE0u);
+    DUET_CHECK(bus.read32(kArm9, 0x06800000u, word) && word == 0x13579BDFu);
+    DUET_CHECK(bus.read32(kArm9, 0x06810000u, word) && word == 0u);
+    DUET_CHECK(bus.write8(kArm9, 0x06800010u, 0xAAu));
+    DUET_CHECK(bus.read32(kArm9, 0x06800010u, word) && word == 0u);
+    DUET_CHECK(bus.write16(kArm9, 0x06800010u, 0xBEEFu));
+    DUET_CHECK(bus.read16(kArm9, 0x06800010u, half) && half == 0xBEEFu);
+    // Switching bank A away from mode 0 hides it from the LCDC view.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+    DUET_CHECK(bus.read32(kArm9, 0x06800000u, word) && word == 0u);
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x00u));
+    // Bank I (16 KiB) is fixed at 0x068A0000; beyond the LCDC window is empty.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[8], 0x80u));
+    DUET_CHECK(bus.write16(kArm9, 0x068A0000u, 0x2468u));
+    DUET_CHECK(bus.read16(kArm9, 0x068A0000u, half) && half == 0x2468u);
+    DUET_CHECK(bus.read16(kArm9, 0x068A4000u, half) && half == 0u);
+    DUET_CHECK(bus.write16(kArm9, 0x068A4000u, 0xFFFFu));
+    DUET_CHECK(bus.read16(kArm9, 0x068A4000u, half) && half == 0u);
+
+    // Engine B BG/OBJ via H and I slots and their mirrors.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[7], 0x81u));
+    DUET_CHECK(bus.write32(kArm9, 0x06200000u, 0x0A0B0C0Du));
+    DUET_CHECK(bus.read32(kArm9, 0x06210000u, word) && word == 0x0A0B0C0Du);
+    DUET_CHECK(bus.read32(kArm9, 0x06214000u, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, 0x06204000u, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, 0x06208000u, word) && word == 0u);
+    DUET_CHECK(vm.readBgByte(VideoMemory::kEngineB, 0u) == 0x0Du);
+    // Bank I in Engine B BG mode occupies slots 2, 3, 6 and 7.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[8], 0x81u));
+    DUET_CHECK(bus.write16(kArm9, 0x06208000u, 0x1357u));
+    DUET_CHECK(bus.read16(kArm9, 0x0620C000u, half) && half == 0x1357u);
+    DUET_CHECK(bus.read16(kArm9, 0x06218000u, half) && half == 0x1357u);
+    DUET_CHECK(bus.read16(kArm9, 0x06200000u, half) && half == 0x0C0Du);
+    // Bank I in Engine B OBJ mode mirrors its 16 KiB across the 128 KiB window.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[8], 0x82u));
+    DUET_CHECK(bus.write16(kArm9, 0x06600000u, 0x55AAu));
+    DUET_CHECK(bus.read16(kArm9, 0x06604000u, half) && half == 0x55AAu);
+    DUET_CHECK(bus.read16(kArm9, 0x0661C000u, half) && half == 0x55AAu);
+    DUET_CHECK(vm.readObjByte(VideoMemory::kEngineB, 0u) == 0xAAu);
+    // H accepts only modes 0, 1, 3; I accepts modes 0, 1, 2, 3. Mode 2 on H
+    // and extended-palette mode 3 on I are unmapped.
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[7], 0x82u));
+    DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[8], 0x83u));
+    DUET_CHECK(bus.read32(kArm9, 0x06200000u, word) && word == 0u);
+    DUET_CHECK(bus.read16(kArm9, 0x06600000u, half) && half == 0u);
+}
+
+void testM7DisplayRegistersAndTiming() {
+    Machine m;
+    SystemBus& bus = m.bus();
+    DisplayController& display = m.display();
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+
+    // DISPCNT Engine A/B: ARM9-only 16/32-bit; Engine B masks reserved bits.
+    DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0xFFFFFFFFu));
+    DUET_CHECK(bus.read32(kArm9, kM7DispCntA, word) && word == 0xFFFFFFFFu);
+    DUET_CHECK(bus.write32(kArm9, kM7DispCntB, 0xFFFFFFFFu));
+    DUET_CHECK(bus.read32(kArm9, kM7DispCntB, word) && word == 0xC0B1FFF7u);
+    DUET_CHECK(display.readDispCnt(DisplayController::kEngineA) == 0xFFFFFFFFu);
+    DUET_CHECK(!bus.read32(kArm7, kM7DispCntA, word));
+    DUET_CHECK(!bus.write32(kArm7, kM7DispCntA, 0u));
+    // Halfword reads/writes touch only their half and preserve the other;
+    // ARM7 accesses are rejected for both widths.
+    DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010100u));
+    DUET_CHECK(bus.read16(kArm9, kM7DispCntA, half) && half == 0x0100u);
+    DUET_CHECK(bus.read16(kArm9, kM7DispCntA + 2u, half) && half == 0x0001u);
+    DUET_CHECK(bus.write16(kArm9, kM7DispCntA + 2u, 0x1234u));
+    DUET_CHECK(bus.read32(kArm9, kM7DispCntA, word) && word == 0x12340100u);
+    DUET_CHECK(bus.write16(kArm9, kM7DispCntA, 0xABCDu));
+    DUET_CHECK(bus.read32(kArm9, kM7DispCntA, word) && word == 0x1234ABCDu);
+    DUET_CHECK(display.readDispCnt(DisplayController::kEngineA) == 0x1234ABCDu);
+    DUET_CHECK(!bus.read16(kArm7, kM7DispCntA, half));
+    DUET_CHECK(!bus.write16(kArm7, kM7DispCntA, 0u));
+    // Engine B applies its reserved-bit mask to halfword writes as well.
+    DUET_CHECK(bus.write16(kArm9, kM7DispCntB + 2u, 0xFFFFu));
+    DUET_CHECK(bus.read16(kArm9, kM7DispCntB + 2u, half) && half == 0xC0B1u);
+    DUET_CHECK(bus.read32(kArm9, kM7DispCntB, word) && word == 0xC0B1FFF7u);
+    DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0u));
+    DUET_CHECK(bus.write32(kArm9, kM7DispCntB, 0u));
+
+    // BGxCNT and BGxHOFS/BGxVOFS are ARM9-only 16-bit registers.
+    for (unsigned bg = 0u; bg < 4u; ++bg) {
+        const std::uint32_t cntA = kM7BgCntA + bg * 2u;
+        const std::uint32_t ofsA = kM7BgOfsA + bg * 4u;
+        const std::uint16_t cnt = static_cast<std::uint16_t>(0x1000u + bg);
+        const std::uint16_t hofs = static_cast<std::uint16_t>(0x1111u + bg);
+        const std::uint16_t vofs = static_cast<std::uint16_t>(0x2222u + bg);
+        DUET_CHECK(bus.write16(kArm9, cntA, cnt));
+        DUET_CHECK(bus.read16(kArm9, cntA, half) && half == cnt);
+        DUET_CHECK(bus.write16(kArm9, ofsA, hofs));
+        DUET_CHECK(bus.write16(kArm9, ofsA + 2u, vofs));
+        DUET_CHECK(bus.read16(kArm9, ofsA, half) && half == hofs);
+        DUET_CHECK(bus.read16(kArm9, ofsA + 2u, half) && half == vofs);
+        DUET_CHECK(!bus.write16(kArm7, cntA, 0u));
+        DUET_CHECK(!bus.write16(kArm7, ofsA, 0u));
+        DUET_CHECK(!bus.read16(kArm7, cntA, half));
+    }
+    DUET_CHECK(bus.write16(kArm9, kM7BgCntB, 0x1234u));
+    DUET_CHECK(bus.read16(kArm9, kM7BgCntB, half) && half == 0x1234u);
+    DUET_CHECK(bus.write16(kArm9, kM7BgOfsB, 0x4321u));
+    DUET_CHECK(bus.read16(kArm9, kM7BgOfsB, half) && half == 0x4321u);
+    DUET_CHECK(!bus.write16(kArm7, kM7BgCntB, 0u));
+
+    // DISPSTAT: per-CPU control bits (writable mask 0xFFB8); status bits
+    // 0..2 are read-only, and rewriting LYC recomputes the match flag
+    // without creating an IRQ edge.
+    DUET_CHECK(bus.write16(kArm9, kM7DispStat, 0xFFFFu));
+    DUET_CHECK(bus.read16(kArm9, kM7DispStat, half) && half == 0xFFB8u);
+    DUET_CHECK(bus.write16(kArm7, kM7DispStat, 0x0000u));
+    // ARM7 LYC is 0 and VCOUNT is 0 before any line start: match bit is set.
+    DUET_CHECK(bus.read16(kArm7, kM7DispStat, half) && half == 0x0004u);
+    DUET_CHECK(bus.read16(kArm9, kM7DispStat, half) && half == 0xFFB8u);
+    DUET_CHECK(bus.write16(kArm9, kM7DispStat, 0x0007u));
+    DUET_CHECK(bus.read16(kArm9, kM7DispStat, half) && half == 0x0004u);
+    DUET_CHECK(!bus.read32(kArm9, kM7DispStat, word));
+    DUET_CHECK(display.readDispStat(kArm9) == 0x0004u);
+    DUET_CHECK(display.readDispStat(kArm7) == 0x0004u);
+    DUET_CHECK(bus.write16(kArm9, kM7DispStat, 0u));
+    DUET_CHECK(bus.write16(kArm7, kM7DispStat, 0u));
+
+    // VCOUNT is shared, reads 0 at reset, advances at line boundaries, and
+    // is visible to both CPUs.
+    DUET_CHECK(display.vcount() == 0u);
+    DUET_CHECK(bus.read16(kArm7, kM7VCount, half) && half == 0u);
+    m.runMasterCycles(Machine::kDisplayCyclesPerLine);  // cycles 0..2129
+    DUET_CHECK(m.masterCycles() == Machine::kDisplayCyclesPerLine);
+    DUET_CHECK(display.vcount() == 0u);
+    m.stepMasterCycle();  // cycle 2130: line 1 start
+    DUET_CHECK(display.vcount() == 1u);
+    DUET_CHECK(bus.read16(kArm9, kM7VCount, half) && half == 1u);
+    DUET_CHECK(bus.read16(kArm7, kM7VCount, half) && half == 1u);
+
+    // HBlank flag: clear at line start, sets at cycle 1606 of each line.
+    DUET_CHECK(bus.read16(kArm9, kM7DispStat, half) && (half & 0x0002u) == 0u);
+    m.runMasterCycles(1605u);  // cycles 2131..3735 -> position line 1 dot 1606
+    DUET_CHECK(m.masterCycles() == 2130u + 1606u);
+    DUET_CHECK(bus.read16(kArm9, kM7DispStat, half) && (half & 0x0002u) == 0u);
+    m.stepMasterCycle();  // cycle 3736 = line 1 cycle 1606
+    DUET_CHECK(bus.read16(kArm9, kM7DispStat, half) && (half & 0x0002u) != 0u);
+    DUET_CHECK(display.readDispStat(kArm7) & 0x0002u);
+    // Clears at the next line start.
+    m.runMasterCycles(4260u - m.masterCycles());
+    DUET_CHECK(display.vcount() == 1u);  // line 2 start not executed yet
+    m.stepMasterCycle();                 // cycle 4260
+    DUET_CHECK(display.vcount() == 2u);
+    DUET_CHECK((display.readDispStat(kArm9) & 0x0002u) == 0u);
+    DUET_CHECK((display.readDispStat(kArm7) & 0x0002u) == 0u);
+}
+
+void testM7DisplayVBlankHBlankAndVCountIrqs() {
+    // --- HBlank IRQ at cycle 1606 of every line ---
+    {
+        Machine m;
+        m7LoadSpinBios(m);
+        SystemBus& bus = m.bus();
+        DisplayController& display = m.display();
+        std::uint16_t half = 0u;
+
+        DUET_CHECK(bus.write16(kArm9, kM7DispStat, 0x0010u));  // ARM9 HBlank IRQ
+        DUET_CHECK(bus.write16(kArm7, kM7DispStat, 0x0018u));  // ARM7 HBlank+VBlank
+        m.runMasterCycles(1606u);  // cycles 0..1605
+        DUET_CHECK(m.masterCycles() == 1606u);
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+        DUET_CHECK(bus.read16(kArm9, kM7DispStat, half) && (half & 0x0002u) == 0u);
+        m.stepMasterCycle();  // cycle 1606
+        DUET_CHECK(m.arm9Interrupts().pending() == (1u << 1));
+        DUET_CHECK(m.arm7Interrupts().pending() == (1u << 1));
+        DUET_CHECK((bus.read16(kArm9, kM7DispStat, half) && (half & 0x0002u) != 0u));
+        DUET_CHECK(display.readDispStat(kArm7) & 0x0002u);
+
+        // Rewriting DISPSTAT while the flag is already set does not raise a
+        // new HBlank edge.
+        DUET_CHECK(bus.write32(kArm9, kIf, 1u << 1));
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        DUET_CHECK(bus.write16(kArm9, kM7DispStat, 0x0010u));
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+
+        // Second HBlank is line 1 cycle 2130 + 1606 = 3736.
+        m.runMasterCycles(3736u - m.masterCycles());
+        DUET_CHECK(m.masterCycles() == 3736u);
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        DUET_CHECK(display.vcount() == 1u);
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0002u) == 0u);
+        m.stepMasterCycle();
+        DUET_CHECK(m.arm9Interrupts().pending() == (1u << 1));
+        DUET_CHECK(m.arm7Interrupts().pending() == (1u << 1));
+
+        // Disable ARM9 HBlank; line 2 HBlank at 4260 + 1606 = 5866 only
+        // raises on ARM7.
+        DUET_CHECK(bus.write32(kArm9, kIf, 1u << 1));
+        DUET_CHECK(bus.write32(kArm7, kIf, 1u << 1));
+        DUET_CHECK(bus.write16(kArm9, kM7DispStat, 0x0000u));
+        m.runMasterCycles(5866u - m.masterCycles());
+        m.stepMasterCycle();
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        DUET_CHECK(m.arm7Interrupts().pending() == (1u << 1));
+        DUET_CHECK(display.readDispStat(kArm9) & 0x0002u);
+        DUET_CHECK(display.readDispStat(kArm7) & 0x0002u);
+    }
+
+    // --- VBlank flag/IRQ at line 192, flag cleared at line 262 ---
+    {
+        Machine m;
+        m7LoadSpinBios(m);
+        SystemBus& bus = m.bus();
+        DisplayController& display = m.display();
+        std::uint16_t half = 0u;
+        DUET_CHECK(bus.write16(kArm9, kM7DispStat, 0x0008u));  // VBlank enable
+        DUET_CHECK(bus.write16(kArm7, kM7DispStat, 0x0008u));
+
+        const std::uint64_t vblankCycle =
+            static_cast<std::uint64_t>(Machine::kDisplayVisibleLines) *
+            Machine::kDisplayCyclesPerLine;
+        DUET_CHECK(vblankCycle == 408960u);
+        m.runMasterCycles(vblankCycle);  // cycles 0..408959
+        DUET_CHECK(m.masterCycles() == vblankCycle);
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0001u) == 0u);
+        DUET_CHECK(display.vcount() == 191u);
+        m.stepMasterCycle();  // cycle 408960: line 192 start
+        DUET_CHECK(display.vcount() == 192u);
+        DUET_CHECK(m.arm9Interrupts().pending() == (1u << 0));
+        DUET_CHECK(m.arm7Interrupts().pending() == (1u << 0));
+        DUET_CHECK(bus.read16(kArm9, kM7DispStat, half) && (half & 0x0001u) != 0u);
+        DUET_CHECK(bus.read16(kArm7, kM7DispStat, half) && (half & 0x0001u) != 0u);
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0002u) == 0u);
+        DUET_CHECK(bus.write32(kArm9, kIf, 1u << 0));
+        DUET_CHECK(bus.write32(kArm7, kIf, 1u << 0));
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+
+        // VBlank flag stays set through line 261 and clears at line 262
+        // (262 * 2130 = 558060) without another IRQ edge.
+        const std::uint64_t line262 = 262u * Machine::kDisplayCyclesPerLine;
+        m.runMasterCycles(line262 - m.masterCycles());
+        DUET_CHECK(display.vcount() == 261u);
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0001u) != 0u);
+        DUET_CHECK((display.readDispStat(kArm7) & 0x0001u) != 0u);
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 262u);
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0001u) == 0u);
+        DUET_CHECK((display.readDispStat(kArm7) & 0x0001u) == 0u);
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+        DUET_CHECK(bus.read16(kArm9, kM7DispStat, half) && (half & 0x0001u) == 0u);
+
+        // Next VBlank edge exactly one frame later.
+        const std::uint64_t nextVBlank = Machine::kDisplayFrameCycles + vblankCycle;
+        m.runMasterCycles(nextVBlank - m.masterCycles());
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 192u);
+        DUET_CHECK(m.arm9Interrupts().pending() == (1u << 0));
+        DUET_CHECK(m.arm7Interrupts().pending() == (1u << 0));
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0001u) != 0u);
+    }
+
+    // --- VCount match edge at line start, only when enabled ---
+    {
+        Machine m;
+        m7LoadSpinBios(m);
+        SystemBus& bus = m.bus();
+        DisplayController& display = m.display();
+        // ARM9 LYC = 5 with VCount IRQ enable (bit 5). ARM7 keeps LYC = 0
+        // and has no enables.
+        DUET_CHECK(bus.write16(kArm9, kM7DispStat, (5u << 8) | 0x0020u));
+        DUET_CHECK(bus.write16(kArm7, kM7DispStat, 0x0000u));
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0004u) == 0u);
+        DUET_CHECK((display.readDispStat(kArm7) & 0x0004u) != 0u);
+
+        const std::uint64_t line5 = 5u * Machine::kDisplayCyclesPerLine;
+        DUET_CHECK(line5 == 10650u);
+        m.runMasterCycles(line5);  // cycles 0..10649: lines 0..4 only
+        DUET_CHECK(display.vcount() == 4u);
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        m.stepMasterCycle();  // cycle 10650: line 5 start
+        DUET_CHECK(display.vcount() == 5u);
+        DUET_CHECK(m.arm9Interrupts().pending() == (1u << 2));
+        DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0004u) != 0u);
+        DUET_CHECK((display.readDispStat(kArm7) & 0x0004u) == 0u);
+
+        // Rewriting the same LYC while the match flag stays set creates no
+        // new edge.
+        DUET_CHECK(bus.write32(kArm9, kIf, 1u << 2));
+        DUET_CHECK(bus.write16(kArm9, kM7DispStat, (5u << 8) | 0x0020u));
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0004u) != 0u);
+
+        // Rewriting LYC to a non-matching value clears the read-only flag;
+        // rewriting back sets it again without synthesizing an IRQ.
+        DUET_CHECK(bus.write16(kArm9, kM7DispStat, (6u << 8) | 0x0020u));
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0004u) == 0u);
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        DUET_CHECK(bus.write16(kArm9, kM7DispStat, (5u << 8) | 0x0020u));
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0004u) != 0u);
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+
+        // Line 6 start clears the flag with no IRQ edge.
+        const std::uint64_t line6 = 6u * Machine::kDisplayCyclesPerLine;
+        m.runMasterCycles(line6 - m.masterCycles());
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 6u);
+        DUET_CHECK((display.readDispStat(kArm9) & 0x0004u) == 0u);
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+
+        // Line 5 of the next frame raises the edge again.
+        const std::uint64_t nextLine5 = Machine::kDisplayFrameCycles + line5;
+        m.runMasterCycles(nextLine5 - m.masterCycles());
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 5u);
+        DUET_CHECK(m.arm9Interrupts().pending() == (1u << 2));
+        DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+    }
+}
+
+void testM7VCountSyncAndM6DmaRegression() {
+    // --- VCOUNT write latching and the 202..212 sync window ---
+    {
+        Machine m;
+        m7LoadSpinBios(m);
+        SystemBus& bus = m.bus();
+        DisplayController& display = m.display();
+        std::uint16_t half = 0u;
+
+        // Before line 202 (old and new outside the window): ignored.
+        DUET_CHECK(bus.write16(kArm9, kM7VCount, 205u));
+        m.runMasterCycles(Machine::kDisplayCyclesPerLine + 1u);
+        DUET_CHECK(display.vcount() == 1u);
+        DUET_CHECK(bus.read16(kArm9, kM7VCount, half) && half == 1u);
+
+        // Advance to line 202 start (202 * 2130 = 430260).
+        const std::uint64_t line202 = 202u * Machine::kDisplayCyclesPerLine;
+        m.runMasterCycles(line202 - m.masterCycles());
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 202u);
+
+        // A valid write is latched and applied at the next scanline.
+        DUET_CHECK(bus.write16(kArm9, kM7VCount, 210u));
+        DUET_CHECK(bus.read16(kArm7, kM7VCount, half) && half == 202u);
+        const std::uint64_t line203 = 203u * Machine::kDisplayCyclesPerLine;
+        m.runMasterCycles(line203 - m.masterCycles());
+        DUET_CHECK(display.vcount() == 202u);
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 210u);
+        DUET_CHECK(bus.read16(kArm9, kM7VCount, half) && half == 210u);
+
+        // Candidates outside the window are ignored even while the current
+        // VCOUNT is inside it.
+        DUET_CHECK(bus.write16(kArm9, kM7VCount, 201u));
+        DUET_CHECK(bus.write16(kArm9, kM7VCount, 213u));
+        DUET_CHECK(bus.write16(kArm9, kM7VCount, 0xFFFFu));  // 9-bit 511
+        const std::uint64_t line204 = 204u * Machine::kDisplayCyclesPerLine;
+        m.runMasterCycles(line204 - m.masterCycles());
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 204u);  // no pending write applied
+
+        // At line 204 (inside window), 212 is latched and applied at line 205.
+        DUET_CHECK(bus.write16(kArm9, kM7VCount, 212u));
+        const std::uint64_t line205 = 205u * Machine::kDisplayCyclesPerLine;
+        m.runMasterCycles(line205 - m.masterCycles());
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 212u);
+
+        // Physical line 212 (VCOUNT 212): 205 is inside the window.
+        const std::uint64_t line212 = 212u * Machine::kDisplayCyclesPerLine;
+        m.runMasterCycles(line212 - m.masterCycles());
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 212u);
+        DUET_CHECK(bus.write16(kArm9, kM7VCount, 205u));
+        const std::uint64_t line213 = 213u * Machine::kDisplayCyclesPerLine;
+        m.runMasterCycles(line213 - m.masterCycles());
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 205u);
+
+        // Physical tracking resumes on the next line. Once VCOUNT is 214
+        // (old value outside the window), writes are ignored again.
+        const std::uint64_t line214 = 214u * Machine::kDisplayCyclesPerLine;
+        m.runMasterCycles(line214 - m.masterCycles());
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 214u);
+        DUET_CHECK(bus.write16(kArm9, kM7VCount, 205u));
+        const std::uint64_t line215 = 215u * Machine::kDisplayCyclesPerLine;
+        m.runMasterCycles(line215 - m.masterCycles());
+        m.stepMasterCycle();
+        DUET_CHECK(display.vcount() == 215u);
+        DUET_CHECK(bus.read16(kArm7, kM7VCount, half) && half == 215u);
+    }
+
+    // --- M6 HBlank DMA edge stays at cycle 1536; display HBlank at 1606 ---
+    {
+        auto spin9 = makeArm9SpinBios();
+        auto spin7 = makeArm7SpinBios();
+        Machine m;
+        DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+        DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+        SystemBus& bus = m.bus();
+        std::uint16_t half = 0u;
+
+        DUET_CHECK(bus.write16(kArm9, 0x02000500u, 0x1111u));
+        DUET_CHECK(bus.write16(kArm9, 0x02000600u, 0u));
+        DUET_CHECK(bus.write32(kArm9, dmaReg(0u, 0u), 0x02000500u));
+        DUET_CHECK(bus.write32(kArm9, dmaReg(0u, 4u), 0x02000600u));
+        DUET_CHECK(bus.write32(kArm9, dmaReg(0u, 8u),
+                               1u | kDmaArm9HBlank | kDmaEnable));
+        DUET_CHECK(bus.write16(kArm9, kM7DispStat, 0x0010u));
+        DUET_CHECK(bus.write32(kArm9, kIf, 0xFFFFFFFFu));
+
+        m.runMasterCycles(Machine::kDisplayVisibleCycles);  // cycles 0..1535
+        DUET_CHECK(bus.read16(kArm9, 0x02000600u, half) && half == 0u);
+        DUET_CHECK((m.display().readDispStat(kArm9) & 0x0002u) == 0u);
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        m.stepMasterCycle();  // cycle 1536: M6 HBlank DMA edge
+        DUET_CHECK(bus.read16(kArm9, 0x02000600u, half) && half == 0x1111u);
+        DUET_CHECK((m.display().readDispStat(kArm9) & 0x0002u) == 0u);
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        m.runMasterCycles(1606u - m.masterCycles());
+        DUET_CHECK((m.display().readDispStat(kArm9) & 0x0002u) == 0u);
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        m.stepMasterCycle();  // cycle 1606: DISPSTAT HBlank flag/IRQ
+        DUET_CHECK((m.display().readDispStat(kArm9) & 0x0002u) != 0u);
+        DUET_CHECK(m.arm9Interrupts().pending() == (1u << 1));
+        DUET_CHECK(!m.arm9Dma().enabled(0u));
+    }
+
+    // --- Display-start DMA at line 2 cycle 0 and VBlank DMA at line 192 ---
+    {
+        auto spin9 = makeArm9SpinBios();
+        auto spin7 = makeArm7SpinBios();
+        Machine m;
+        DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+        DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+        SystemBus& bus = m.bus();
+        std::uint16_t half = 0u;
+
+        DUET_CHECK(bus.write16(kArm9, 0x02000500u, 0xAAAAu));
+        DUET_CHECK(bus.write16(kArm9, 0x02000502u, 0xBBBBu));
+        DUET_CHECK(bus.write16(kArm9, 0x02000600u, 0u));
+        DUET_CHECK(bus.write16(kArm9, 0x02000610u, 0u));
+        // Channel 0: display-start; channel 1: VBlank.
+        DUET_CHECK(bus.write32(kArm9, dmaReg(0u, 0u), 0x02000500u));
+        DUET_CHECK(bus.write32(kArm9, dmaReg(0u, 4u), 0x02000600u));
+        DUET_CHECK(bus.write32(kArm9, dmaReg(0u, 8u),
+                               1u | kDmaArm9DisplayStart | kDmaEnable));
+        DUET_CHECK(bus.write32(kArm9, dmaReg(1u, 0u), 0x02000502u));
+        DUET_CHECK(bus.write32(kArm9, dmaReg(1u, 4u), 0x02000610u));
+        DUET_CHECK(bus.write32(kArm9, dmaReg(1u, 8u),
+                               1u | kDmaArm9VBlank | kDmaEnable));
+
+        const std::uint64_t displayStartCycle =
+            2u * static_cast<std::uint64_t>(Machine::kDisplayCyclesPerLine);
+        DUET_CHECK(displayStartCycle == 4260u);
+        m.runMasterCycles(displayStartCycle);  // cycles 0..4259
+        DUET_CHECK(bus.read16(kArm9, 0x02000600u, half) && half == 0u);
+        DUET_CHECK(bus.read16(kArm9, 0x02000610u, half) && half == 0u);
+        m.stepMasterCycle();  // cycle 4260
+        DUET_CHECK(bus.read16(kArm9, 0x02000600u, half) && half == 0xAAAAu);
+        DUET_CHECK(bus.read16(kArm9, 0x02000610u, half) && half == 0u);
+
+        const std::uint64_t vblankCycle =
+            static_cast<std::uint64_t>(Machine::kDisplayVisibleLines) *
+            Machine::kDisplayCyclesPerLine;
+        DUET_CHECK(vblankCycle == 408960u);
+        m.runMasterCycles(vblankCycle - m.masterCycles());
+        DUET_CHECK(bus.read16(kArm9, 0x02000610u, half) && half == 0u);
+        m.stepMasterCycle();  // cycle 408960
+        DUET_CHECK(bus.read16(kArm9, 0x02000610u, half) && half == 0xBBBBu);
+    }
+}
+
+
+void testM7RendererTextBackgrounds() {
+    // BGR555 to opaque 0xAARRGGBB with high-bit replication.
+    DUET_CHECK(Renderer::bgr555ToArgb(0x0000u) == 0xFF000000u);
+    DUET_CHECK(Renderer::bgr555ToArgb(0x7FFFu) == 0xFFFFFFFFu);
+    DUET_CHECK(Renderer::bgr555ToArgb(0x001Fu) == 0xFFFF0000u);
+    DUET_CHECK(Renderer::bgr555ToArgb(0x03E0u) == 0xFF00FF00u);
+    DUET_CHECK(Renderer::bgr555ToArgb(0x7C00u) == 0xFF0000FFu);
+    DUET_CHECK(Renderer::bgr555ToArgb(0x4210u) == 0xFF848484u);
+
+    // --- 4bpp tiles, palette banks, H/V flip, 8bpp, base/display control ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        VideoMemory& vm = m.videoMemory();
+        DisplayController& display = m.display();
+        FrameBuffer fb;
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+        m7SetBgPalette(vm, 0u, 0x0000u);
+        m7SetBgPalette(vm, 1u, 0x001Fu);   // red
+        m7SetBgPalette(vm, 2u, 0x03E0u);   // green
+        m7SetBgPalette(vm, 17u, 0x7C00u);  // blue, palette bank 1 index 1
+
+        std::array<std::uint8_t, 32> tile{};
+        tile[0] = 0x10u;  // x0 idx0, x1 idx1
+        tile[1] = 0x02u;  // x2 idx2, x3 idx0
+        tile[2] = 0x10u;  // x4 idx0, x5 idx1
+        tile[3] = 0x02u;  // x6 idx2, x7 idx0
+        for (unsigned i = 0u; i < 4u; ++i) {
+            tile[7u * 4u + i] = 0x11u;  // row 7 all idx1
+        }
+        m7WriteVramBytes(vm, kM7Vram, 0u, tile.data(), 32u);
+        std::array<std::uint8_t, 32> tile1{};
+        tile1[0] = 0x10u;
+        m7WriteVramBytes(vm, kM7Vram, 32u, tile1.data(), 32u);
+
+        m7WriteBg16(vm, 0x800u + 0u, 0x0000u);  // tile 0, palette bank 0
+        m7WriteBg16(vm, 0x800u + 2u, 0x1001u);  // tile 1, palette bank 1
+        m7WriteBg16(vm, 0x800u + 4u, 0x0400u);  // tile 0, H-flip
+        m7WriteBg16(vm, 0x800u + 6u, 0x0800u);  // tile 0, V-flip
+
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA, 0x0100u));
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010100u));
+        m.renderer().render(vm, display, fb);
+
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);  // index 0 -> backdrop
+        DUET_CHECK(fb.at(1u, 0u) == 0xFFFF0000u);  // palette entry 1 red
+        DUET_CHECK(fb.at(2u, 0u) == 0xFF00FF00u);  // entry 2 green
+        DUET_CHECK(fb.at(3u, 0u) == 0xFF000000u);
+        DUET_CHECK(fb.at(0u, 1u) == 0xFF000000u);
+        DUET_CHECK(fb.at(0u, 7u) == 0xFFFF0000u);  // row 7 tile pixel 0
+        DUET_CHECK(fb.at(7u, 7u) == 0xFFFF0000u);
+        // Tile 1 with palette bank 1: pixel 1 maps to entry 17 (blue).
+        DUET_CHECK(fb.at(8u, 0u) == 0xFF000000u);
+        DUET_CHECK(fb.at(9u, 0u) == 0xFF0000FFu);
+        // H-flip at x=16: screen x=16+5 samples local pixel 2 (green).
+        DUET_CHECK(fb.at(16u, 0u) == 0xFF000000u);
+        DUET_CHECK(fb.at(21u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(22u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(23u, 0u) == 0xFF000000u);
+        // V-flip at x=24: screen y=0 samples local row 7 (red everywhere);
+        // screen y=7 samples local row 0.
+        DUET_CHECK(fb.at(24u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(31u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(24u, 7u) == 0xFF000000u);
+        DUET_CHECK(fb.at(25u, 7u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(26u, 7u) == 0xFF00FF00u);
+
+        // BG0 disabled (display mode 1): backdrop only, not white.
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010000u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFF000000u);
+        // Forced blank, display off (mode 0), and display modes 2/3 are white.
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010180u));  // forced blank
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == FrameBuffer::kWhite);
+        DUET_CHECK(fb.at(255u, 191u) == FrameBuffer::kWhite);
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00000100u));  // display mode 0
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(1u, 0u) == FrameBuffer::kWhite);
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00020100u));  // VRAM display
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(1u, 0u) == FrameBuffer::kWhite);
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00030100u));  // main-memory
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(1u, 0u) == FrameBuffer::kWhite);
+    }
+
+    // --- 8bpp text layer ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        VideoMemory& vm = m.videoMemory();
+        DisplayController& display = m.display();
+        FrameBuffer fb;
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+        m7SetBgPalette(vm, 0u, 0x0000u);
+        m7SetBgPalette(vm, 1u, 0x001Fu);
+        m7SetBgPalette(vm, 2u, 0x03E0u);
+        m7SetBgPalette(vm, 3u, 0x7C00u);
+        std::array<std::uint8_t, 64> tile{};
+        tile[0] = 0u;
+        tile[1] = 1u;
+        tile[2] = 2u;
+        tile[3] = 3u;
+        m7WriteVramBytes(vm, kM7Vram, 0u, tile.data(), 64u);
+        m7WriteBg16(vm, 0x800u, 0x0000u);
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA, 0x0180u));  // 8bpp, map base 1
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010100u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(2u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(3u, 0u) == 0xFF0000FFu);
+        DUET_CHECK(fb.at(4u, 0u) == 0xFF000000u);
+    }
+
+    // --- Scrolling with 9-bit masks ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        VideoMemory& vm = m.videoMemory();
+        DisplayController& display = m.display();
+        FrameBuffer fb;
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+        m7SetBgPalette(vm, 1u, 0x001Fu);
+        m7SetBgPalette(vm, 2u, 0x03E0u);
+        m7SetBgPalette(vm, 3u, 0x7C00u);
+        m7FillVram(vm, kM7Vram, 0u, 0x11u, 32u);   // tile 0 red
+        m7FillVram(vm, kM7Vram, 32u, 0x22u, 32u);  // tile 1 green
+        m7FillVram(vm, kM7Vram, 64u, 0x33u, 32u);  // tile 2 blue
+        m7WriteBg16(vm, 0x800u + 0u, 0x0000u);     // (0,0) tile 0
+        m7WriteBg16(vm, 0x800u + 2u, 0x0001u);     // (1,0) tile 1
+        m7WriteBg16(vm, 0x800u + 64u, 0x0002u);    // (0,1) tile 2
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA, 0x0100u));
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010100u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(8u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(0u, 8u) == 0xFF0000FFu);
+
+        // Horizontal scroll by 8 pixels.
+        DUET_CHECK(bus.write16(kArm9, kM7BgOfsA + 0u, 8u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(8u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 8u) == 0xFFFF0000u);
+        // Bits above bit 8 are ignored (0x0208 scrolls by 8).
+        DUET_CHECK(bus.write16(kArm9, kM7BgOfsA + 0u, 0x0208u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+        // Vertical scroll by 8 pixels.
+        DUET_CHECK(bus.write16(kArm9, kM7BgOfsA + 0u, 0u));
+        DUET_CHECK(bus.write16(kArm9, kM7BgOfsA + 2u, 8u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF0000FFu);
+        DUET_CHECK(fb.at(8u, 0u) == 0xFFFF0000u);
+        // Both scroll: screen (0,0) maps to map tile (1,1), default tile 0.
+        DUET_CHECK(bus.write16(kArm9, kM7BgOfsA + 0u, 8u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+    }
+
+    // --- Wide 512x256 and wide+tall 512x512 map blocks ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        VideoMemory& vm = m.videoMemory();
+        DisplayController& display = m.display();
+        FrameBuffer fb;
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+        m7SetBgPalette(vm, 1u, 0x001Fu);
+        m7SetBgPalette(vm, 2u, 0x03E0u);
+        m7SetBgPalette(vm, 3u, 0x7C00u);
+        m7FillVram(vm, kM7Vram, 0u, 0x11u, 32u);
+        m7FillVram(vm, kM7Vram, 32u, 0x22u, 32u);
+        m7FillVram(vm, kM7Vram, 64u, 0x33u, 32u);
+        m7WriteBg16(vm, 0x800u + 31u * 2u, 0x0001u);   // block 0, tile (31,0) green
+        m7WriteBg16(vm, 0x1000u + 0u, 0x0002u);        // block 1, tile (0,0) blue
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010100u));
+
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA, 0x4100u));  // wide, map base 1
+        DUET_CHECK(bus.write16(kArm9, kM7BgOfsA + 0u, 248u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(8u, 0u) == 0xFF0000FFu);   // block 1, tile (0,0)
+        DUET_CHECK(fb.at(16u, 0u) == 0xFFFF0000u);  // block 1, default tile 0
+
+        // Wide + tall: block index = blockY * 2 + blockX.
+        m7WriteBg16(vm, 0x1800u, 0x0002u);  // block 2, tile (0,0) blue
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA, 0xC100u));
+        DUET_CHECK(bus.write16(kArm9, kM7BgOfsA + 0u, 0u));
+        DUET_CHECK(bus.write16(kArm9, kM7BgOfsA + 2u, 248u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 8u) == 0xFF0000FFu);
+    }
+
+    // --- Text-layer table per BG mode and BG0 skip when 3D is selected ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        VideoMemory& vm = m.videoMemory();
+        DisplayController& display = m.display();
+        FrameBuffer fb;
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+        m7SetBgPalette(vm, 1u, 0x001Fu);
+        m7SetBgPalette(vm, 2u, 0x03E0u);
+        m7SetBgPalette(vm, 3u, 0x7C00u);
+        m7FillVram(vm, kM7Vram, 0u, 0x11u, 32u);   // tile 0 red
+        m7FillVram(vm, kM7Vram, 32u, 0x22u, 32u);  // tile 1 green
+        m7FillVram(vm, kM7Vram, 64u, 0x33u, 32u);  // tile 2 blue
+        m7WriteBg16(vm, 0x2000u, 0x0000u);  // BG3 (map base 4) tile 0 red
+        m7WriteBg16(vm, 0x2800u, 0x0002u);  // BG2 (map base 5) tile 2 blue
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 6u, 0x0400u));  // BG3: map base 4
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 4u, 0x0500u));  // BG2: map base 5
+
+        // Mode 0: BG3 is text -> red.
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010800u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        // Mode 1: BG3 is affine -> skipped; BG2 is text.
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010801u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010401u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF0000FFu);
+        // Mode 2: BG2 is affine -> skipped.
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010402u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        // Mode 3: BG2 is text -> blue.
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010403u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF0000FFu);
+        // Mode 4/5: BG2 is affine/extended -> skipped.
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010404u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010405u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        // Mode 6/7: no text layers.
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010406u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010407u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+
+        // BG0 is skipped when DISPCNT bit 3 selects the 3D engine. BG0 red
+        // (map 0x800) over BG1 green (map 0x1000).
+        m7WriteBg16(vm, 0x800u, 0x0000u);
+        m7WriteBg16(vm, 0x1000u, 0x0001u);
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 0u, 0x0100u));
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 2u, 0x0200u));
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010300u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010308u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+    }
+
+    // --- BG priority and index-0 transparency ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        VideoMemory& vm = m.videoMemory();
+        DisplayController& display = m.display();
+        FrameBuffer fb;
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+        m7SetBgPalette(vm, 1u, 0x001Fu);
+        m7SetBgPalette(vm, 2u, 0x03E0u);
+        std::array<std::uint8_t, 32> tile{};
+        tile[0] = 0x10u;  // pixel 0 transparent, pixel 1 opaque
+        for (unsigned i = 1u; i < 4u; ++i) tile[i] = 0x11u;
+        for (unsigned i = 4u; i < 32u; ++i) tile[i] = 0x11u;
+        m7WriteVramBytes(vm, kM7Vram, 0u, tile.data(), 32u);
+        m7FillVram(vm, kM7Vram, 32u, 0x22u, 32u);  // tile 1 solid green
+        m7WriteBg16(vm, 0x800u, 0x0000u);
+        m7WriteBg16(vm, 0x1000u, 0x0001u);
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010300u));
+
+        // BG0 priority 0 (front), BG1 priority 1: pixel 0 is transparent in
+        // BG0 so BG1 shows; pixel 1 is opaque red.
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 0u, 0x0100u));
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 2u, 0x0201u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFFFF0000u);
+        // Equal priority: BG0 is in front of BG1.
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 2u, 0x0200u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFFFF0000u);
+        // BG1 priority 0 (front), BG0 priority 1: BG1 covers BG0.
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 0u, 0x0101u));
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 2u, 0x0200u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFF00FF00u);
+    }
+
+    // --- 4-bit character base above 48 KiB ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        VideoMemory& vm = m.videoMemory();
+        DisplayController& display = m.display();
+        FrameBuffer fb;
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+        m7SetBgPalette(vm, 1u, 0x001Fu);   // red
+        m7SetBgPalette(vm, 2u, 0x03E0u);   // green
+        m7FillVram(vm, kM7Vram, 0u, 0x22u, 32u);       // tile 0 at base 0: green
+        m7FillVram(vm, kM7Vram, 0x10000u, 0x11u, 32u); // tile 0 at base 64 KiB: red
+        m7WriteBg16(vm, 0x800u, 0x0000u);              // map entry tile 0
+        // BG0 char base 4 (64 KiB), map base 0, priority 0.
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA, 0x0100u | (4u << 2)));
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010100u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);  // red from 64 KiB base
+        DUET_CHECK(fb.at(7u, 7u) == 0xFFFF0000u);
+    }
+}
+
+void testM7RendererSpritesAndPriority() {
+    // --- 4bpp/8bpp normal sprites, flips, palette banks, clipping, Y wrap ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        VideoMemory& vm = m.videoMemory();
+        DisplayController& display = m.display();
+        FrameBuffer fb;
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x82u));
+        m7SetBgPalette(vm, 0u, 0x0000u);
+        m7SetObjPalette(vm, 1u, 0x001Fu);   // red
+        m7SetObjPalette(vm, 2u, 0x03E0u);   // green
+        m7SetObjPalette(vm, 17u, 0x7C00u);  // blue, palette bank 1 index 1
+
+        std::array<std::uint8_t, 32> tile{};
+        tile[0] = 0x10u;
+        tile[1] = 0x02u;
+        tile[2] = 0x10u;
+        tile[3] = 0x02u;
+        for (unsigned i = 4u; i < 32u; ++i) {
+            tile[i] = 0x11u;
+        }
+        m7WriteVramBytes(vm, kM7ObjVram, 0u, tile.data(), 32u);
+        m7FillVram(vm, kM7ObjVram, 32u, 0x11u, 32u);  // tile 1 solid red
+        std::array<std::uint8_t, 64> tile8{};
+        tile8[0] = 0u;
+        tile8[1] = 1u;
+        tile8[2] = 2u;
+        m7WriteVramBytes(vm, kM7ObjVram, 64u, tile8.data(), 64u);  // tile 2, 8bpp
+        // Tile 3: row 6 pixel 0 = index 1 (red), row 7 pixel 0 = index 2 (green).
+        std::array<std::uint8_t, 32> wrapTile{};
+        wrapTile[6u * 4u] = 0x01u;
+        wrapTile[7u * 4u] = 0x02u;
+        m7WriteVramBytes(vm, kM7ObjVram, 3u * 32u, wrapTile.data(), 32u);
+
+        // Sprite 0: 8x8 4bpp at (20, 10), tile 0, priority 0.
+        m7WriteOamEntry(vm, 0u, 10u, 20u, 0x0000u);
+        // Sprite 1: H-flipped at (40, 10).
+        m7WriteOamEntry(vm, 1u, 10u, 0x1028u, 0x0000u);
+        // Sprite 2: V-flipped at (60, 10).
+        m7WriteOamEntry(vm, 2u, 10u, 0x203Cu, 0x0000u);
+        // Sprite 3: palette bank 1 at (80, 10).
+        m7WriteOamEntry(vm, 3u, 10u, 80u, 0x1000u);
+        // Sprite 4: 8bpp at (20, 30), tile 2.
+        m7WriteOamEntry(vm, 4u, 30u | 0x2000u, 20u, 0x0002u);
+        // Sprite 5: X = -4 (9-bit 0x1FC) at Y = 50.
+        m7WriteOamEntry(vm, 5u, 50u, 0x01FCu, 0x0000u);
+        // Sprite 6: clipped at right edge X = 250, Y = 70, tile 1 solid red.
+        m7WriteOamEntry(vm, 6u, 70u, 250u, 0x0001u);
+        // Sprite 7: Y = 250 wraps; screen y = 0..1 show local rows 6..7.
+        m7WriteOamEntry(vm, 7u, 250u, 120u, 0x0003u);
+
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00011000u));  // display mode 1 + OBJ
+        m.renderer().render(vm, display, fb);
+
+        // Sprite 0 pattern.
+        DUET_CHECK(fb.at(19u, 10u) == 0xFF000000u);
+        DUET_CHECK(fb.at(20u, 10u) == 0xFF000000u);  // index 0 transparent
+        DUET_CHECK(fb.at(21u, 10u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(22u, 10u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(23u, 10u) == 0xFF000000u);
+        DUET_CHECK(fb.at(24u, 10u) == 0xFF000000u);
+        DUET_CHECK(fb.at(25u, 10u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(26u, 10u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(20u, 11u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(20u, 17u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(20u, 18u) == 0xFF000000u);
+        DUET_CHECK(fb.at(28u, 10u) == 0xFF000000u);
+        // H-flip at x=40: screen x=45 samples local pixel 2 (green).
+        DUET_CHECK(fb.at(40u, 10u) == 0xFF000000u);
+        DUET_CHECK(fb.at(45u, 10u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(46u, 10u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(47u, 10u) == 0xFF000000u);
+        // V-flip at x=60: screen y=10 samples local row 7 (red).
+        DUET_CHECK(fb.at(60u, 10u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(67u, 10u) == 0xFFFF0000u);
+        // Palette bank 1 at x=80: pixel 1 maps to OBJ palette entry 17.
+        DUET_CHECK(fb.at(80u, 10u) == 0xFF000000u);
+        DUET_CHECK(fb.at(81u, 10u) == 0xFF0000FFu);
+        // 8bpp sprite.
+        DUET_CHECK(fb.at(20u, 30u) == 0xFF000000u);
+        DUET_CHECK(fb.at(21u, 30u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(22u, 30u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(23u, 30u) == 0xFF000000u);
+        // Signed X = -4: columns visible at screen x = 0..3 are local 4..7.
+        DUET_CHECK(fb.at(0u, 50u) == 0xFF000000u);
+        DUET_CHECK(fb.at(1u, 50u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(2u, 50u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(3u, 50u) == 0xFF000000u);
+        DUET_CHECK(fb.at(4u, 50u) == 0xFF000000u);
+        // Right-edge clipping (no wrap to x=0).
+        DUET_CHECK(fb.at(250u, 70u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(255u, 70u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 70u) == 0xFF000000u);
+        // Y = 250 wraps: screen y = 0 and 1 map to local rows 6 and 7.
+        DUET_CHECK(fb.at(120u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(120u, 1u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(120u, 2u) == 0xFF000000u);
+        DUET_CHECK(fb.at(120u, 191u) == 0xFF000000u);
+        // OBJ disabled: no sprite pixels.
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010000u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(21u, 10u) == 0xFF000000u);
+    }
+
+    // --- 1D vs 2D tile mapping, sprite shapes/sizes, skipped sprite kinds ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        VideoMemory& vm = m.videoMemory();
+        DisplayController& display = m.display();
+        FrameBuffer fb;
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x82u));
+        m7SetBgPalette(vm, 0u, 0x0000u);
+        m7SetObjPalette(vm, 1u, 0x001Fu);
+        m7SetObjPalette(vm, 2u, 0x03E0u);
+
+        // 16x16 4bpp sprite with tileNumber 4 using 1D mapping: tiles 4, 5,
+        // 6, 7 form the 2x2 tile grid.
+        std::array<std::uint8_t, 32> topLeft{};
+        topLeft[0] = 0x20u;  // local (1,0) = index 2 (green)
+        m7WriteVramBytes(vm, kM7ObjVram, 4u * 32u, topLeft.data(), 32u);
+        std::array<std::uint8_t, 32> topRight{};
+        topRight[0] = 0x01u;  // local (0,0) = index 1 (red)
+        m7WriteVramBytes(vm, kM7ObjVram, 5u * 32u, topRight.data(), 32u);
+        std::array<std::uint8_t, 32> bottomLeft{};
+        bottomLeft[0] = 0x20u;
+        m7WriteVramBytes(vm, kM7ObjVram, 6u * 32u, bottomLeft.data(), 32u);
+        std::array<std::uint8_t, 32> bottomRight{};
+        bottomRight[0] = 0x01u;
+        m7WriteVramBytes(vm, kM7ObjVram, 7u * 32u, bottomRight.data(), 32u);
+
+        // 16x16 square: shape 0, size 1 -> attr1 bits 14-15 = 1.
+        // Sprite 0 at (10, 10), tile 4.
+        m7WriteOamEntry(vm, 0u, 10u, 10u | 0x4000u, 0x0004u);
+        // 1D mapping needs DISPCNT bit 4; otherwise 2D tile layout is used.
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00011010u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(11u, 10u) == 0xFF00FF00u);  // top-left pixel 1
+        DUET_CHECK(fb.at(18u, 10u) == 0xFFFF0000u);  // top-right tile px 0
+        DUET_CHECK(fb.at(11u, 18u) == 0xFF00FF00u);  // bottom-left tile px 1
+        DUET_CHECK(fb.at(18u, 18u) == 0xFFFF0000u);  // bottom-right tile px 0
+        DUET_CHECK(fb.at(10u, 10u) == 0xFF000000u);
+        DUET_CHECK(fb.at(25u, 25u) == 0xFF000000u);
+
+        // Same sprite with 2D mapping (DispCnt bit 4 clear): rows below the
+        // first use tileNumber + 32 (far away, currently empty).
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00011000u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(11u, 10u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(18u, 10u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(11u, 18u) == 0xFF000000u);
+        DUET_CHECK(fb.at(18u, 18u) == 0xFF000000u);
+
+        // 1D mapping with a 64-byte boundary (DispCnt bits 20-21 = 1):
+        // tileNumber 4 becomes base unit 8 (byte 256).
+        std::array<std::uint8_t, 32> altLeft{};
+        altLeft[0] = 0x01u;  // pixel 1? no: low nibble -> pixel 0 = index 1
+        m7WriteVramBytes(vm, kM7ObjVram, 8u * 32u, altLeft.data(), 32u);
+        std::array<std::uint8_t, 32> altRight{};
+        altRight[0] = 0x20u;  // pixel 1 -> index 2
+        // Top-right tile is the next 32-byte unit: 8 + 1 = 9.
+        m7WriteVramBytes(vm, kM7ObjVram, 9u * 32u, altRight.data(), 32u);
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00111010u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(10u, 10u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(18u, 10u) == 0xFF000000u);
+        DUET_CHECK(fb.at(19u, 10u) == 0xFF00FF00u);
+
+        // Skip disabled, affine, double-size affine, semi-transparent, OBJ
+        // window, bitmap, and prohibited-shape sprites. Reset OAM first.
+        for (unsigned i = 0u; i < 16u; ++i) {
+            m7WriteOamEntry(vm, i, 0x0200u, 0u, 0u);  // disabled offscreen
+        }
+        // Solid tile 20 at offset 20*32 with a valid 8x8 square.
+        m7FillVram(vm, kM7ObjVram, 20u * 32u, 0x11u, 32u);
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00011000u));
+        m7WriteOamEntry(vm, 0u, 100u, 10u, 20u);              // normal (drawn)
+        m7WriteOamEntry(vm, 1u, 100u | 0x0200u, 20u, 20u);    // disabled type
+        m7WriteOamEntry(vm, 2u, 100u | 0x0100u, 30u, 20u);    // affine type
+        m7WriteOamEntry(vm, 3u, 100u | 0x0300u, 40u, 20u);    // double-size affine
+        m7WriteOamEntry(vm, 4u, 100u | 0x0400u, 50u, 20u);    // semi-transparent
+        m7WriteOamEntry(vm, 5u, 100u | 0x0800u, 60u, 20u);    // OBJ window
+        m7WriteOamEntry(vm, 6u, 100u | 0x0C00u, 70u, 20u);    // bitmap OBJ
+        m7WriteOamEntry(vm, 7u, 100u | 0xC000u, 80u, 20u);    // prohibited shape
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(10u, 100u) == 0xFFFF0000u);  // only the normal sprite
+        DUET_CHECK(fb.at(20u, 100u) == 0xFF000000u);
+        DUET_CHECK(fb.at(30u, 100u) == 0xFF000000u);
+        DUET_CHECK(fb.at(40u, 100u) == 0xFF000000u);
+        DUET_CHECK(fb.at(50u, 100u) == 0xFF000000u);
+        DUET_CHECK(fb.at(60u, 100u) == 0xFF000000u);
+        DUET_CHECK(fb.at(70u, 100u) == 0xFF000000u);
+        DUET_CHECK(fb.at(80u, 100u) == 0xFF000000u);
+    }
+
+    // --- Composition with BGs: priority and sprite index order ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        VideoMemory& vm = m.videoMemory();
+        DisplayController& display = m.display();
+        FrameBuffer fb;
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x82u));  // A OBJ
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[1], 0x81u));  // B BG
+        m7SetBgPalette(vm, 0u, 0x0000u);
+        m7SetBgPalette(vm, 1u, 0x001Fu);  // BG red
+        m7SetBgPalette(vm, 2u, 0x03E0u);  // BG green
+        m7SetObjPalette(vm, 1u, 0x03FFu);  // OBJ yellow
+        m7SetObjPalette(vm, 2u, 0x7C1Fu);  // OBJ magenta
+
+        m7FillVram(vm, kM7Vram, 0u, 0x11u, 32u);   // BG tile 0 red
+        m7FillVram(vm, kM7Vram, 32u, 0x22u, 32u);  // BG tile 1 green
+        m7WriteBg16(vm, 0x800u, 0x0000u);
+        m7WriteBg16(vm, 0x1000u, 0x0001u);
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 0u, 0x0100u));  // BG0 map 1, prio 0
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 2u, 0x0200u));  // BG1 map 2, prio 0
+
+        std::array<std::uint8_t, 32> sprYellow{};
+        sprYellow[0] = 0x10u;  // pixel 0 transparent, pixel 1 opaque
+        for (unsigned i = 1u; i < 32u; ++i) sprYellow[i] = 0x11u;
+        m7WriteVramBytes(vm, kM7ObjVram, 0u, sprYellow.data(), 32u);
+        m7FillVram(vm, kM7ObjVram, 32u, 0x22u, 32u);  // OBJ tile 1 solid magenta
+
+        // BG0 over BG1 at equal priority; BG1 in front when it has priority 0
+        // and BG0 has priority 1.
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00011300u));  // display1 + BG0 + BG1 + OBJ
+        // OAM powers on with zeroed entries; zero attrs describe an 8x8 tile-0
+        // sprite at (0,0), so explicitly disable every entry first.
+        for (unsigned i = 0u; i < 128u; ++i) {
+            m7WriteOamEntry(vm, i, 0x0200u, 0u, 0u);
+        }
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 0u, 0x0101u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA + 0u, 0x0100u));
+
+        // OBJ at (0,0) priority 0 vs BG0 priority 0: OBJ is in front.
+        m7WriteOamEntry(vm, 0u, 0u, 0u, 0x0000u);
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);  // sprite px0 transparent -> BG0 red
+        DUET_CHECK(fb.at(1u, 0u) == 0xFFFFFF00u);  // sprite yellow over BG
+        // OBJ priority 1 is behind BG0 (priority 0).
+        m7WriteOamEntry(vm, 0u, 0u, 0u, 0x0400u);
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFFFF0000u);
+        // Sprite index order at equal priority: lower index in front, higher
+        // index visible only through transparent index 0. Both at (8,0).
+        m7WriteOamEntry(vm, 0u, 0u, 8u, 0x0000u);  // yellow pattern (px0 transparent)
+        m7WriteOamEntry(vm, 1u, 0u, 8u, 0x0001u);  // magenta solid
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(8u, 0u) == 0xFFFF00FFu);   // sprite 1 through px0 hole
+        DUET_CHECK(fb.at(9u, 0u) == 0xFFFFFF00u);   // sprite 0 in front
+        // Sprite index 0 fully transparent pixel with no other sprite shows BG.
+        m7WriteOamEntry(vm, 0u, 0u, 20u, 0x0000u);
+        m7WriteOamEntry(vm, 1u, 0x0200u, 0u, 0x0000u);  // disabled
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(20u, 0u) == 0xFFFF0000u);  // BG0 red through hole
+        DUET_CHECK(fb.at(21u, 0u) == 0xFFFFFF00u);
+    }
+}
+
+class M7RecordingFrameSink final : public FrameSink {
+public:
+    void onFrame(const FrameBuffer& frame) override {
+        ++frames;
+        lastPixel = frame.at(0u, 0u);
+        pixelCount = frame.size();
+        nativePixel = frame.data()[0];
+    }
+    unsigned frames = 0u;
+    std::uint32_t lastPixel = 0u;
+    std::uint32_t nativePixel = 0u;
+    std::size_t pixelCount = 0u;
+};
+
+void testM7FrameDeliveryThroughMachine() {
+    auto spin9 = makeArm9SpinBios();
+    auto spin7 = makeArm7SpinBios();
+    Machine m;
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+    SystemBus& bus = m.bus();
+    VideoMemory& vm = m.videoMemory();
+    M7RecordingFrameSink sink;
+
+    DUET_CHECK(m.frameSink() == nullptr);
+    m.setFrameSink(&sink);
+    DUET_CHECK(m.frameSink() == &sink);
+    DUET_CHECK(m.frameBuffer().at(0u, 0u) == FrameBuffer::kWhite);
+
+    // Backdrop red, display mode 1, no layers.
+    m7SetBgPalette(vm, 0u, 0x001Fu);
+    DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010000u));
+
+    // No frame is delivered before the VBlank edge at line 192.
+    const std::uint64_t vblankCycle =
+        static_cast<std::uint64_t>(Machine::kDisplayVisibleLines) *
+        Machine::kDisplayCyclesPerLine;
+    m.runMasterCycles(vblankCycle);
+    DUET_CHECK(m.masterCycles() == vblankCycle);
+    DUET_CHECK(sink.frames == 0u);
+    DUET_CHECK(m.frameBuffer().at(0u, 0u) == FrameBuffer::kWhite);
+    DUET_CHECK(m.display().vcount() == 191u);
+
+    // One step executes cycle 408960: line 192 start, then render + deliver.
+    m.stepMasterCycle();
+    DUET_CHECK(sink.frames == 1u);
+    DUET_CHECK(sink.pixelCount == FrameBuffer::kPixelCount);
+    DUET_CHECK(sink.pixelCount == 256u * 192u);
+    DUET_CHECK(sink.lastPixel == 0xFFFF0000u);
+    DUET_CHECK(sink.nativePixel == 0xFFFF0000u);
+    DUET_CHECK(m.frameBuffer().at(0u, 0u) == 0xFFFF0000u);
+    DUET_CHECK(m.frameBuffer().at(255u, 191u) == 0xFFFF0000u);
+    DUET_CHECK(m.display().vcount() == 192u);
+
+    // The sink is retained across reset(); reset clears DISPCNT, so the next
+    // delivered frame is the white display-mode-0 frame. Pending delivery
+    // still happens at line 192, one frame later.
+    m.reset();
+    DUET_CHECK(m.frameSink() == &sink);
+    DUET_CHECK(m.masterCycles() == 0u);
+    DUET_CHECK(m.display().vcount() == 0u);
+    m.runMasterCycles(vblankCycle);
+    DUET_CHECK(sink.frames == 1u);
+    m.stepMasterCycle();
+    DUET_CHECK(sink.frames == 2u);
+    DUET_CHECK(sink.lastPixel == FrameBuffer::kWhite);
+
+    // A second frame is delivered exactly kDisplayFrameCycles after the first.
+    m.runMasterCycles(Machine::kDisplayFrameCycles - 1u);
+    DUET_CHECK(sink.frames == 2u);
+    m.stepMasterCycle();
+    DUET_CHECK(sink.frames == 3u);
+    DUET_CHECK(sink.lastPixel == FrameBuffer::kWhite);
+
+    // Detaching stops delivery without affecting rendering.
+    m.setFrameSink(nullptr);
+    DUET_CHECK(m.frameSink() == nullptr);
+    m.runMasterCycles(Machine::kDisplayFrameCycles);
+    DUET_CHECK(sink.frames == 3u);
+}
+
 }  // namespace
 
 int main() {
@@ -2847,6 +4307,14 @@ int main() {
     testIpcRegistersSyncAndFifos();
     testIpcAndDmaThroughMachineBusAndReset();
     testMachineResetClearsDmaAndIpc();
+    testM7VramBankControlsPalettesAndOam();
+    testM7VramMappingOverlapAndWindowRules();
+    testM7DisplayRegistersAndTiming();
+    testM7DisplayVBlankHBlankAndVCountIrqs();
+    testM7VCountSyncAndM6DmaRegression();
+    testM7RendererTextBackgrounds();
+    testM7RendererSpritesAndPriority();
+    testM7FrameDeliveryThroughMachine();
 
     std::printf("duet_system_tests: %d checks, %d failures\n",
                 duet::test::checks, duet::test::failures);
