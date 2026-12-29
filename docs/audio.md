@@ -35,23 +35,23 @@ All sound registers are ARM7-only; `SystemBus` rejects ARM9 accesses and unsuppo
 | `0x04000504` | `SOUNDBIAS` | ARM7 read/write, 16-bit and 32-bit (low half); mask `0x03FF`; reset `0x0200` |
 | `0x04000508-0x0400051F` | Sound capture units | Deliberately unimplemented; every access is rejected |
 
-Write-only channel registers reject reads. `SOUNDnCNT` fields are: volume bits 0-6 (127 is treated as 128), volume multiplier bits 8-9 (divider shift 4/3/2/0 for values 0-3), pan bits 16-22 (127 is treated as 128), duty bits 24-26 (PSG/noise), repeat bits 27-28, format bits 29-30 (0 PCM8, 1 PCM16, 2 ADPCM, 3 PSG square on channels 8-13 / noise on channels 14-15), and start/busy bit 31.
+Write-only channel registers reject reads. `SOUNDnCNT` fields are: volume bits 0-6 (127 is treated as 128), volume multiplier bits 8-9 (divider shift 4/3/2/0 for values 0-3), pan bits 16-22 (127 is treated as 128), duty bits 24-26 (PSG/noise), repeat bits 27-28, format bits 29-30 (0 PCM8, 1 PCM16, 2 ADPCM, 3 PSG square on channels 8-13 / noise on channels 14-15), and start/busy bit 31. Bit 15 (hold) is stored and read back but has no effect on playback; bit 7 (unused) is outside the mask and reads zero.
 
-`SOUNDCNT` fields are: master volume bits 0-6 (127 treated as 128), left output source bits 8-9, right output source bits 10-11 (0 mix, 1 channel 1, 2 channel 3, 3 channels 1+3), channel 1 mixer mute bit 12, channel 3 mixer mute bit 13, and master enable bit 15. Capture-related bits 14 and 7:`BOOST` are stored but have no effect.
+`SOUNDCNT` fields are: master volume bits 0-6 (127 treated as 128), left output source bits 8-9, right output source bits 10-11 (0 mix, 1 channel 1, 2 channel 3, 3 channels 1+3), channel 1 mixer mute bit 12, channel 3 mixer mute bit 13, and master enable bit 15. Bits 14 and 7 (`BOOST`) are outside the `0xBF7F` mask: writes to them are ignored and they read as zero.
 
 ## Channels, timing, and sample formats
 
 - **Channel timer:** each channel has a private 16-bit up-counter clocked at half the master clock (16,756,991 Hz). Its period is `65536 - TMR` sound clocks. The first advance occurs `65536 - TMR` sound clocks after the start sound clock, and writing TMR does not restart a running channel.
 - **Start:** writing bit 31 from 0 to 1 sets busy immediately (so the bit reads back set at once) and queues a start for the next sound clock. Writing bit 31 as 0 clears busy and playback state. Writing bit 31 as 1 while already busy does not restart the channel. The master enable gates all channel stepping and mixing; while disabled, frames continue to be produced on the output grid as silence and pending starts wait.
-- **Startup delay:** PCM and ADPCM channels begin with three dummy sample periods (first real PCM byte/sample becomes audible three channel-timer ticks after start), matching the documented startup delay. PSG and noise channels use one dummy period.
+- **Startup delay:** PCM and ADPCM channels begin with three dummy sample periods, matching the documented startup delay: the first real PCM8/PCM16 byte/sample becomes audible on the third channel-timer tick after start. ADPCM then consumes its 4-byte header word from the FIFO at position 0 (still outputting zero) and stays silent through positions 1-7; the first ADPCM nibble is decoded on the 11th channel-timer tick after start. PSG and noise channels use one dummy period.
 - **Minimum region size:** PCM and ADPCM regions whose total length (loop position + length) is below 16 bytes produce no output and leave the busy bit set, matching the hardware requirement for at least four words.
-- **PCM8:** unsigned sample bytes are interpreted as signed 8-bit two's-complement values and shifted left 8 bits (`0x40` becomes `+0x4000`, `0xC0` becomes `-0x4000`). Reads consume one FIFO byte per tick.
+- **PCM8:** sample bytes are interpreted as signed 8-bit two's-complement values and scaled by 256 (`0x40` becomes `+0x4000`, `0xC0` becomes `-0x4000`). Reads consume one FIFO byte per tick.
 - **PCM16:** little-endian signed 16-bit samples, consumed as one FIFO halfword per tick.
-- **IMA-ADPCM:** the first word is a header: signed 16-bit initial sample in bits 0-15 and 7-bit step index in bits 16-22 (clamped to 88). After the delay, one nibble is decoded per tick; the low nibble of a byte plays first, then the high nibble. The standard IMA step and index tables are used with clamping to `[-0x7FFF, +0x7FFF]` and index 0..88.
+- **IMA-ADPCM:** the first word is a header: signed 16-bit initial sample in bits 0-15 and 7-bit step index in bits 16-22 (clamped to 88). After the three-tick delay and the header-processing positions (first nibble on the 11th channel-timer tick), one nibble is decoded per tick; the low nibble of a byte plays first, then the high nibble. The standard IMA step and index tables are used with clamping to `[-0x7FFF, +0x7FFF]` and index 0..88.
 - **PSG square (channels 8-13):** duty value `N` selects one of eight 8-step rows; step 0 is low, then `N + 1` high steps followed by `7 - N` low steps. Output is `+0x7FFF` high and `-0x7FFF` low. Volume is applied by the mixer, not by bit depth reduction.
 - **PSG noise (channels 14-15):** a 15-bit LFSR initialised to `0x7FFF`. Each channel-timer tick shifts right by one bit; when the shifted-out bit was 1, the tapped bits `0x6000` are XORed in and the output is `-0x7FFF`, otherwise `+0x7FFF`. The duty/noise-divider field (bits 24-26) is stored but does not subdivide the noise clock.
 - **Format 3 on channels 0-7:** unsupported; the channel does not run and produces no output.
-- **One-shot end (repeat field 2):** following GBATEK, the busy bit clears at the beginning of the last sample period while the last sample is still output for that period; output becomes zero on the following period.
+- **One-shot end (repeat field 2):** following GBATEK, the busy bit clears at the beginning of the last sample period while the last sample is still output for that period; output becomes zero on the following period. The hold bit (bit 15) does not retain the last sample.
 - **Looping (repeat bit 0 set):** when the position reaches `loopPos + length`, playback continues at `loopPos`. Repeat field 3 also loops because bit 0 is set. Repeat field 0 (manual) is implementation-defined here: FIFO refills stop after the region, output becomes zero and the busy bit stays set until software clears start.
 
 ## FIFO and internal sound-DMA refill
@@ -61,7 +61,7 @@ Each channel has a private 32-byte FIFO. Reading data pops 1, 2, or 4 bytes atom
 - On start, PCM/ADPCM channels prefetch two 16-byte bursts (32 bytes). The second burst is skipped when it would fetch past a one-shot region.
 - After an atomic read, if the FIFO level is at or below 16 bytes, one burst of up to 16 bytes is fetched and appended. Bursts clamp to the end of the region; a looping channel wraps its fetch offset to `loopPos`. A one-shot channel stops fetching once the region is exhausted.
 - Each burst issues 32-bit ARM7 reads at consecutive word-aligned addresses. Reads below `0x00004000` (ARM7 BIOS) return zero without invoking the memory callback; a rejected bus read yields zero for that word.
-- A read attempted when the FIFO lacks enough bytes returns zero, increments the underrun counter, and does not call the memory callback. A channel that is not enabled or is still in its startup delay does not consume FIFO data.
+- A read attempted when the FIFO lacks enough bytes returns zero, increments the underrun counter, and does not call the memory callback. A channel that is not enabled does not consume FIFO data; PCM8/PCM16 consume nothing during their three dummy periods, while ADPCM consumes its header word at position 0 and no further FIFO data until the first nibble at position 8.
 - `refillBursts()` counts fetch bursts; `fifoUnderruns()` counts failed FIFO reads. These diagnostics are reset with the unit.
 
 ## Mixing and output stage
@@ -80,7 +80,7 @@ This output policy is deterministic and platform-neutral. It emulates the DAC's 
 
 - `Machine::stepMasterCycle()` advances the sound unit once per master cycle before timers, display/DMA, and CPU slots.
 - Every second master cycle (16,756,991 Hz) advances all channel timers by one sound clock.
-- Every 1024 master cycles (33,513,982 / 1024 = 32,728.498... Hz) the mixer produces one stereo frame and calls the sink. This is the bus-clocked mixer grid used by melonDS. The nominal 32,768 Hz figure is not an integer division of the DS master clock, so the effective frame rate is 32,728.498 Hz; 547 frames are produced in each 560,190-cycle display frame, with the 182-cycle remainder carried into the next display frame. Splitting a run into arbitrary `runMasterCycles()` chunks produces identical frames and state.
+- Every 1024 master cycles (33,513,982 / 1024 = 32,728.498... Hz) the mixer produces one stereo frame and calls the sink. This is the bus-clocked mixer grid used by melonDS. The nominal 32,768 Hz figure is not an integer division of the DS master clock, so the effective frame rate is 32,728.498 Hz; each 560,190-cycle display frame contains 547 or 548 output frames (547 for the first display frame after reset), because the 182-cycle remainder is carried into the next display frame. Splitting a run into arbitrary `runMasterCycles()` chunks produces identical frames and state.
 - The first frame after reset arrives on master cycle 1024. Host sample-rate conversion, resampling, and output-device buffering are outside the core.
 
 ## State and reset
@@ -91,8 +91,8 @@ This output policy is deterministic and platform-neutral. It emulates the DAC's 
 
 - `AndroidFrameSession` implements both `FrameSink` and `AudioSink`, registering with the `Machine` in its constructor and detaching in its destructor.
 - `onAudioFrame()` writes into a fixed 16,384-frame (power-of-two) single-producer/single-consumer ring using atomics. If the audio thread falls behind and the ring is full, the newest frame is dropped; the emulation thread never blocks, locks, or allocates.
-- `nativeReadAudio(handle, short[], maxFrames)` drains interleaved signed 16-bit stereo samples for the Java audio thread.
-- `MainActivity` owns an `AudioTrack` in streaming mode on a dedicated daemon thread, with a reusable `ShortArray` chunk and no per-frame allocation. It uses a 32,728 Hz sample rate (the closest integer rate to the hardware grid); if the device rejects that rate it falls back to 32,768 Hz, which runs slightly faster than the core produces samples. Playback starts after the session is created and is stopped/joined/released before the native session is destroyed in `onDestroy()`.
+- `nativeReadAudio(handle, short[], maxFrames)` drains interleaved signed 16-bit stereo samples for the Java audio thread. It and `nativeDestroyFrameSession` are serialised by a native mutex; if the session has already been destroyed, `nativeReadAudio` returns 0 instead of touching freed memory.
+- `MainActivity` owns an `AudioTrack` in streaming mode on a dedicated daemon thread, with a reusable `ShortArray` chunk and no per-frame allocation. It uses a 32,728 Hz sample rate (the closest integer rate to the hardware grid); if the device rejects that rate, or the track cannot be built/initialised/started at it, the adapter retries once at 32,768 Hz, which runs slightly faster than the core produces samples. Playback starts after the session is created. In `onDestroy()` the activity stops and flushes the track to unblock any pending write, joins the reader thread without dropping it, releases the track, and only then destroys the native session.
 - The Android shell still presents one power-on frame; there is no emulator run loop or game loader yet, so the audio thread will normally drain the small amount of audio produced during that frame and then idle.
 
 ## Supported, deferred, and accuracy limitations
@@ -106,7 +106,8 @@ Known implementation-defined behavior and uncertainties:
 - **ADPCM loop snapshot:** looping restores the saved sample/index at the loop point and re-reads the byte at the loop start, which skips the low nibble of that byte on wrap. This follows melonDS behavior; exact hardware nibble alignment on loop wrap is not independently verified.
 - **Repeat field 0 and 3:** both are implementation-defined. Field 3 loops because bit 0 is set; field 0 stops FIFO feeding after the region while leaving the busy bit set and outputting zero (no refill requests are issued).
 - **Length width:** `SOUNDnLEN` uses a 22-bit word mask (`0x003FFFFF`) per GBATEK, while melonDS masks 21 bits; the difference is only in the largest encodable region.
-- **`SOUNDCNT` bit 7 (BOOST) and bit 14:** stored/read back but have no output effect.
+- **`SOUNDCNT` bit 7 (`BOOST`) and bit 14:** outside the `0xBF7F` mask, so writes are ignored and they read as zero.
+- **Channel hold bit 15:** stored and read back, but not modelled; one-shot output becomes zero after the last sample period.
 - **PSG/noise timer divide:** the channel timer reload value determines the effective rate; the noise duty/divider field is stored but does not scale the LFSR clock.
 - **Output grid:** 1024 master cycles per sample (32,728.498 Hz) follows the melonDS bus-clocked grid rather than a 32,768 Hz audio clock; this slightly under-runs the nominal rate.
 - **One-shot busy clear:** GBATEK places the busy clear at the start of the last sample period; other implementations may clear at a different point.

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <new>
 #include <string>
 
@@ -26,6 +27,12 @@ using duet::video::FrameSink;
 // plenty of slack for scheduling jitter without unbounded latency.
 constexpr std::uint32_t kAudioRingFrames = 1u << 14u;
 constexpr std::uint32_t kAudioRingMask = kAudioRingFrames - 1u;
+
+// Serialises nativeReadAudio() against session creation/destruction so the
+// audio thread can never dereference a freed AndroidFrameSession. The
+// emulation thread's onAudioFrame() path does not take this lock; the sample
+// ring itself is lock-free.
+std::mutex gSessionMutex;
 
 // The core stores pixels as host uint32_t 0xAARRGGBB (bytes B,G,R,A on a
 // little-endian device). Android's ARGB_8888 Bitmap expects bytes R,G,B,A, so
@@ -134,6 +141,10 @@ private:
     std::atomic<std::uint32_t> droppedFrames_{0u};
 };
 
+// The frontend owns one session at a time; nativeReadAudio() only drains the
+// session that is currently registered.
+AndroidFrameSession* gSession = nullptr;
+
 }  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -146,13 +157,26 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_dev_duet_emulator_MainActivity_nativeCreateFrameSession(
     JNIEnv* /* env */, jobject /* activity */) {
     AndroidFrameSession* session = new (std::nothrow) AndroidFrameSession();
+    if (session != nullptr) {
+        std::lock_guard<std::mutex> lock(gSessionMutex);
+        gSession = session;
+    }
     return reinterpret_cast<jlong>(session);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_dev_duet_emulator_MainActivity_nativeDestroyFrameSession(
     JNIEnv* /* env */, jobject /* activity */, jlong handle) {
-    delete reinterpret_cast<AndroidFrameSession*>(handle);
+    AndroidFrameSession* session = reinterpret_cast<AndroidFrameSession*>(handle);
+    if (session == nullptr) {
+        return;
+    }
+    // Wait for any in-flight nativeReadAudio() to finish before deleting.
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    if (gSession == session) {
+        gSession = nullptr;
+    }
+    delete session;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -205,9 +229,17 @@ Java_dev_duet_emulator_MainActivity_nativeReadAudio(
     if (destination == nullptr) {
         return 0;
     }
-    const std::uint32_t copied = session->drainAudio(
-        reinterpret_cast<std::int16_t*>(destination),
-        static_cast<std::uint32_t>(frames));
+    std::uint32_t copied = 0u;
+    {
+        // If the session has already been destroyed (or replaced), return
+        // silence instead of touching freed memory.
+        std::lock_guard<std::mutex> lock(gSessionMutex);
+        if (gSession == session) {
+            copied = session->drainAudio(
+                reinterpret_cast<std::int16_t*>(destination),
+                static_cast<std::uint32_t>(frames));
+        }
+    }
     env->ReleaseShortArrayElements(buffer, destination, 0);
     return static_cast<jint>(copied);
 }

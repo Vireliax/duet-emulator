@@ -407,14 +407,19 @@ void SoundUnit::nextPcm8(Channel& channel) noexcept {
             channel.ending = false;
             return;
         } else {
+            // Manual mode: no refill and no output after the region. Stop
+            // advancing the position so it cannot overflow over long runs.
             channel.currentSample = 0;
+            channel.pos = static_cast<std::int32_t>(total);
             return;
         }
     }
     std::uint8_t raw = 0u;
     (void)readFifoByte(channel, raw);
+    // Multiply rather than left-shifting a negative signed value (UB before
+    // C++20). The result always fits in int16_t (-128 * 256 = -32768).
     channel.currentSample = static_cast<std::int16_t>(
-        static_cast<std::int16_t>(static_cast<std::int8_t>(raw)) << 8);
+        static_cast<std::int32_t>(static_cast<std::int8_t>(raw)) * 256);
 }
 
 void SoundUnit::nextPcm16(Channel& channel) noexcept {
@@ -434,6 +439,7 @@ void SoundUnit::nextPcm16(Channel& channel) noexcept {
             return;
         } else {
             channel.currentSample = 0;
+            channel.pos = static_cast<std::int32_t>(total >> 1);
             return;
         }
     }
@@ -480,6 +486,7 @@ void SoundUnit::nextAdpcm(Channel& channel) noexcept {
             return;
         } else {
             channel.currentSample = 0;
+            channel.pos = static_cast<std::int32_t>(total << 1);
             return;
         }
         channel.currentSample = static_cast<std::int16_t>(channel.adpcmVal);
@@ -534,10 +541,11 @@ void SoundUnit::nextAdpcm(Channel& channel) noexcept {
 }
 
 void SoundUnit::nextPsg(Channel& channel) noexcept {
-    ++channel.pos;
+    // The PSG position only selects a duty step; keep it wrapped in 0..7 so
+    // long-running channels never overflow the signed counter.
+    channel.pos = (channel.pos + 1) & 7;
     const unsigned duty = (channel.cnt >> 24) & 0x7u;
-    channel.currentSample =
-        kPsgTable[duty][static_cast<unsigned>(channel.pos) & 0x7u];
+    channel.currentSample = kPsgTable[duty][static_cast<unsigned>(channel.pos)];
 }
 
 void SoundUnit::nextNoise(Channel& channel) noexcept {
@@ -658,7 +666,8 @@ void SoundUnit::mixSample() noexcept {
         } else if (code > 0x3FF) {
             code = 0x3FF;
         }
-        return clampSample((code - 0x200) << 6);
+        // Multiply rather than left-shifting a possibly negative signed value.
+        return clampSample((code - 0x200) * 64);
     };
 
     StereoFrame frame;

@@ -107,26 +107,15 @@ class MainActivity : Activity() {
         setContentView(content)
     }
 
-    // Streams the native core's stereo samples through AudioTrack on a
-    // dedicated thread. The emulation thread only pushes into the native
-    // lock-free ring, so playback backpressure never stalls emulation.
-    private fun startAudioPlayback() {
-        if (audioRunning) return
-        var sampleRate = AUDIO_SAMPLE_RATE
-        var minBufferBytes = AudioTrack.getMinBufferSize(
+    // Builds, initialises, and starts a streaming stereo AudioTrack, returning
+    // null if the device rejects the sample rate or the track cannot start.
+    private fun createAudioTrack(sampleRate: Int): AudioTrack? {
+        val minBufferBytes = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_STEREO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
-        if (minBufferBytes <= 0) {
-            sampleRate = AUDIO_FALLBACK_SAMPLE_RATE
-            minBufferBytes = AudioTrack.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_OUT_STEREO,
-                AudioFormat.ENCODING_PCM_16BIT,
-            )
-        }
-        if (minBufferBytes <= 0) return
+        if (minBufferBytes <= 0) return null
         val bufferBytes = maxOf(minBufferBytes, AUDIO_CHUNK_FRAMES * 4 * 4)
         val track = runCatching {
             AudioTrack.Builder()
@@ -146,15 +135,26 @@ class MainActivity : Activity() {
                 .setBufferSizeInBytes(bufferBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return null
         if (track.state != AudioTrack.STATE_INITIALIZED) {
             track.release()
-            return
+            return null
         }
         if (runCatching { track.play() }.isFailure) {
             track.release()
-            return
+            return null
         }
+        return track
+    }
+
+    // Streams the native core's stereo samples through AudioTrack on a
+    // dedicated thread. The emulation thread only pushes into the native
+    // lock-free ring, so playback backpressure never stalls emulation.
+    private fun startAudioPlayback() {
+        if (audioRunning) return
+        val track = createAudioTrack(AUDIO_SAMPLE_RATE)
+            ?: createAudioTrack(AUDIO_FALLBACK_SAMPLE_RATE)
+            ?: return
         audioTrack = track
         audioRunning = true
         audioThread = Thread({
@@ -189,17 +189,27 @@ class MainActivity : Activity() {
         audioRunning = false
         val thread = audioThread
         audioThread = null
-        if (thread != null) {
-            thread.interrupt()
-            runCatching { thread.join(AUDIO_JOIN_TIMEOUT_MS) }
-        }
         val track = audioTrack
         audioTrack = null
         if (track != null) {
+            // Stop and flush first so a blocking write() returns promptly and
+            // the reader thread can exit before the track or native session
+            // is released.
             runCatching {
                 track.pause()
                 track.flush()
+                track.stop()
             }
+        }
+        if (thread != null) {
+            thread.interrupt()
+            // Join without dropping the thread: nativeDestroyFrameSession()
+            // must not run while the reader can still call nativeReadAudio().
+            // The only blocking calls are write() (unblocked above),
+            // Thread.sleep() (interrupted), and a short native ring drain.
+            runCatching { thread.join() }
+        }
+        if (track != null) {
             runCatching { track.release() }
         }
     }
@@ -231,6 +241,5 @@ class MainActivity : Activity() {
         const val AUDIO_FALLBACK_SAMPLE_RATE = 32768
         const val AUDIO_CHUNK_FRAMES = 512
         const val AUDIO_IDLE_SLEEP_MS = 5L
-        const val AUDIO_JOIN_TIMEOUT_MS = 500L
     }
 }

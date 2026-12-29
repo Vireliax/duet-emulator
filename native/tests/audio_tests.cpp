@@ -872,23 +872,24 @@ void testPsgDutySequencesAndNoise() {
     DUET_CHECK(noise.channelBusy(14u));
     DUET_CHECK(noise.refillBursts() == 0u);
 
-    // Noise on channel 8 (square-only range) is still PSG square (channel
-    // 8-13), so it follows the duty table with the same duty 0 pattern.
-    SoundUnit ch8;
-    RecordingSink ch8Sink;
-    ch8.setSink(&ch8Sink);
-    ch8.writeSoundCnt(kMasterMix);
-    ch8.writeChannelTimer(13u, kPerFrameTimer);
-    ch8.writeChannelCnt(13u, makeCnt(3u, 0u, 127u, 64u, 0u, true, 0u));
-    runFrames(ch8, 8u);
-    std::uint32_t ch8High = 0u;
-    for (const StereoFrame& frame : ch8Sink.frames) {
+    // Channel 13 is the last PSG square channel (channels 8-13), so it
+    // follows the duty table with the same duty 0 pattern; noise starts on
+    // channels 14-15.
+    SoundUnit ch13;
+    RecordingSink ch13Sink;
+    ch13.setSink(&ch13Sink);
+    ch13.writeSoundCnt(kMasterMix);
+    ch13.writeChannelTimer(13u, kPerFrameTimer);
+    ch13.writeChannelCnt(13u, makeCnt(3u, 0u, 127u, 64u, 0u, true, 0u));
+    runFrames(ch13, 8u);
+    std::uint32_t ch13High = 0u;
+    for (const StereoFrame& frame : ch13Sink.frames) {
         if (frame.left == pos) {
-            ++ch8High;
+            ++ch13High;
         }
     }
-    DUET_CHECK(ch8High == 1u);
-    DUET_CHECK(ch8.refillBursts() == 0u);
+    DUET_CHECK(ch13High == 1u);
+    DUET_CHECK(ch13.refillBursts() == 0u);
 }
 
 // ---------------------------------------------------------------------------
@@ -1338,6 +1339,157 @@ void testSchedulerChunkDeterminism() {
     }
 }
 
+void testRemainingEdgeCases() {
+    // 22-bit SOUNDnLEN word mask: bit 21 must be retained (8,388,608 bytes),
+    // unlike a 21-bit mask which would leave a zero-length region and no
+    // start preload bursts.
+    {
+        SoundUnit sound;
+        RecordingSink sink;
+        sound.setSink(&sink);
+        FakeMemory memory;
+        sound.attachMemory(&FakeMemory::read, &memory);
+        sound.writeSoundCnt(kMasterMix);
+        sound.writeChannelSad(0u, kMemoryBase);
+        sound.writeChannelTimer(0u, kPerFrameTimer);
+        sound.writeChannelLoop(0u, 0u);
+        sound.writeChannelLength(0u, 0x00200000u);
+        sound.writeChannelCnt(0u, makeCnt(0u, 1u, 127u, 64u, 0u, true));
+        runFrames(sound, 1u);
+        DUET_CHECK(SoundUnit::kChannelLengthMask == 0x003FFFFFu);
+        DUET_CHECK(sound.refillBursts() == 2u);
+        DUET_CHECK(sound.channelFifoLevel(0u) == 32u);
+    }
+
+    // Non-default SOUNDBIAS still shifts and clips while master enable bit 15
+    // is clear: channels stay silent, but the output stage keeps running.
+    {
+        SoundUnit sound;
+        RecordingSink sink;
+        sound.setSink(&sink);
+        sound.writeSoundBias(0x0000u);
+        runFrames(sound, 1u);
+        DUET_CHECK(sound.readSoundCnt() == 0u);
+        DUET_CHECK(sink.frames.back().left == -32768);
+        DUET_CHECK(sink.frames.back().right == -32768);
+        sound.writeSoundBias(0x03FFu);
+        runFrames(sound, 1u);
+        DUET_CHECK(sink.frames.back().left == 32704);
+        DUET_CHECK(sink.frames.back().right == 32704);
+    }
+
+    // PCM16 one-shot: 16 bytes = 8 samples. Frames 1-2 are dummy periods,
+    // samples 1-7 play on frames 3-9, and the last sample plays on frame 10
+    // after the busy bit has already cleared at the start of its period.
+    {
+        SoundUnit sound;
+        RecordingSink sink;
+        sound.setSink(&sink);
+        FakeMemory memory;
+        for (std::uint32_t i = 0u; i < 8u; ++i) {
+            memory.bytes[i * 2u] = 0x00u;
+            memory.bytes[i * 2u + 1u] = static_cast<std::uint8_t>(i + 1u);
+        }
+        sound.attachMemory(&FakeMemory::read, &memory);
+        sound.writeSoundCnt(kMasterMix);
+        sound.writeChannelSad(0u, kMemoryBase);
+        sound.writeChannelTimer(0u, kPerFrameTimer);
+        sound.writeChannelLength(0u, 4u);
+        sound.writeChannelCnt(0u, makeCnt(1u, 2u, 127u, 64u, 0u, true));
+        runFrames(sound, 9u);
+        DUET_CHECK(sink.frames.size() == 9u);
+        DUET_CHECK(sink.frames[8].left == refMixed(static_cast<std::int16_t>(0x0700)));
+        DUET_CHECK(sink.frames[8].right == refMixed(static_cast<std::int16_t>(0x0700)));
+        DUET_CHECK(sound.channelBusy(0u));
+        runFrames(sound, 1u);
+        DUET_CHECK(sink.frames[9].left == refMixed(static_cast<std::int16_t>(0x0800)));
+        DUET_CHECK(sink.frames[9].right == refMixed(static_cast<std::int16_t>(0x0800)));
+        DUET_CHECK(!sound.channelBusy(0u));
+        runFrames(sound, 1u);
+        DUET_CHECK(sink.frames[10].left == 0);
+        DUET_CHECK(sink.frames[10].right == 0);
+    }
+
+    // Direct channel 1/3 output ignores the mixer mute bits and applies each
+    // channel's own non-centre pan value.
+    {
+        SoundUnit unit;
+        RecordingSink out;
+        FakeMemory mem;
+        // ch0 = +0x7FFF, ch1 = -0x7FFF, ch3 = +0x7FFF.
+        for (std::uint32_t i = 0u; i < 16u; ++i) {
+            mem.bytes[i * 2u] = 0xFFu;
+            mem.bytes[i * 2u + 1u] = 0x7Fu;
+            mem.bytes[32u + i * 2u] = 0x01u;
+            mem.bytes[32u + i * 2u + 1u] = 0x80u;
+        }
+        unit.setSink(&out);
+        unit.attachMemory(&FakeMemory::read, &mem);
+        unit.writeSoundCnt(kMasterMix);
+        const unsigned channels[3] = {0u, 1u, 3u};
+        const std::uint32_t addresses[3] = {
+            kMemoryBase, kMemoryBase + 32u, kMemoryBase};
+        const unsigned pans[3] = {64u, 32u, 96u};
+        for (unsigned i = 0u; i < 3u; ++i) {
+            const unsigned ch = channels[i];
+            unit.writeChannelSad(ch, addresses[i]);
+            unit.writeChannelTimer(ch, kPerFrameTimer);
+            unit.writeChannelLength(ch, 8u);
+            unit.writeChannelCnt(
+                ch, makeCnt(1u, 1u, 127u, pans[i], 0u, true));
+        }
+        runFrames(unit, 3u);
+        auto expectedDirect = [](std::int16_t sample, unsigned pan,
+                                 bool left) -> std::int16_t {
+            const std::int64_t raw =
+                static_cast<std::int64_t>(sample) * 16 * 128;
+            const std::int64_t p = static_cast<std::int64_t>(pan);
+            const std::int64_t side = left ? (raw * (128 - p)) >> 10
+                                           : (raw * p) >> 10;
+            const std::int64_t code = (side * 128) >> 21;
+            return static_cast<std::int16_t>(code * 64);
+        };
+        // Left source = channel 1 only, right source = channel 3 only, with
+        // both mixer mute bits set (direct output bypasses them).
+        unit.writeSoundCnt(static_cast<std::uint16_t>(
+            0x8000u | 127u | (1u << 8) | (2u << 10) | (1u << 12) |
+            (1u << 13)));
+        runFrames(unit, 1u);
+        DUET_CHECK(out.frames.back().left ==
+                   expectedDirect(static_cast<std::int16_t>(-32767), 32u, true));
+        DUET_CHECK(out.frames.back().right ==
+                   expectedDirect(static_cast<std::int16_t>(32767), 96u, false));
+    }
+
+    // ADPCM consumes its header word from the FIFO at frame 3 (position 0)
+    // while still outputting silence; a 16-byte one-shot region was preloaded
+    // with one 16-byte burst, so the level drops to 12 with no underrun.
+    {
+        SoundUnit sound;
+        RecordingSink sink;
+        sound.setSink(&sink);
+        FakeMemory memory;
+        memory.bytes[0] = 0x00u;
+        memory.bytes[1] = 0x10u;  // initial sample 0x1000
+        memory.bytes[2] = 0x00u;  // index 0
+        memory.bytes[3] = 0x00u;
+        sound.attachMemory(&FakeMemory::read, &memory);
+        sound.writeSoundCnt(kMasterMix);
+        sound.writeChannelSad(0u, kMemoryBase);
+        sound.writeChannelTimer(0u, kPerFrameTimer);
+        sound.writeChannelLength(0u, 4u);
+        sound.writeChannelCnt(0u, makeCnt(2u, 2u, 127u, 64u, 0u, true));
+        runFrames(sound, 2u);
+        DUET_CHECK(sound.channelFifoLevel(0u) == 16u);
+        DUET_CHECK(sound.refillBursts() == 1u);
+        runFrames(sound, 1u);
+        DUET_CHECK(sound.channelFifoLevel(0u) == 12u);
+        DUET_CHECK(sound.fifoUnderruns() == 0u);
+        DUET_CHECK(sink.frames.back().left == 0);
+        DUET_CHECK(sink.frames.back().right == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1356,6 +1508,7 @@ int main() {
     testMixerSumClippingAndDirectOutput();
     testTimerDrivenMultiSamplePerTick();
     testSchedulerChunkDeterminism();
+    testRemainingEdgeCases();
 
     std::printf("duet_audio_tests: %d checks, %d failures\n",
                 duet::test::checks, duet::test::failures);
