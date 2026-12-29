@@ -232,6 +232,12 @@ void SystemBus::addDisplayRegisters(video::DisplayController& display) {
         add(video::DisplayController::kDispCntAddress[engine], MmioWidth::Word,
             kCpuArm9, true, true, &readDispCnt, &writeDispCnt,
             &dispCntSlots_[engine]);
+        for (unsigned half = 0u; half < 2u; ++half) {
+            dispCntHalfSlots_[engine][half] = {&display, engine, half};
+            add(video::DisplayController::kDispCntAddress[engine] + half * 2u,
+                MmioWidth::Halfword, kCpuArm9, true, true, &readDispCntHalf,
+                &writeDispCntHalf, &dispCntHalfSlots_[engine][half]);
+        }
 
         for (unsigned bg = 0u; bg < 4u; ++bg) {
             const std::uint32_t cntAddress =
@@ -304,6 +310,20 @@ void SystemBus::readDispCnt(const void* context, std::uint32_t& value) {
 void SystemBus::writeDispCnt(void* context, std::uint32_t value) {
     DisplayEngineSlot* slot = static_cast<DisplayEngineSlot*>(context);
     slot->display->writeDispCnt(slot->engine, value);
+}
+
+void SystemBus::readDispCntHalf(const void* context, std::uint32_t& value) {
+    const DisplayEngineSlot* slot = static_cast<const DisplayEngineSlot*>(context);
+    value = (slot->display->readDispCnt(slot->engine) >> (slot->half * 16u)) & 0xFFFFu;
+}
+
+void SystemBus::writeDispCntHalf(void* context, std::uint32_t value) {
+    DisplayEngineSlot* slot = static_cast<DisplayEngineSlot*>(context);
+    const unsigned shift = slot->half * 16u;
+    const std::uint32_t mask = 0xFFFFu << shift;
+    std::uint32_t word = slot->display->readDispCnt(slot->engine);
+    word = (word & ~mask) | ((value & 0xFFFFu) << shift);
+    slot->display->writeDispCnt(slot->engine, word);
 }
 
 void SystemBus::readBgCnt(const void* context, std::uint32_t& value) {

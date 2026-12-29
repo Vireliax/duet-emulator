@@ -108,6 +108,7 @@ private:
     struct DisplayEngineSlot {
         video::DisplayController* display = nullptr;
         unsigned engine = 0u;
+        unsigned half = 0u;
     };
 
     struct DisplayBgSlot {
@@ -175,6 +176,8 @@ private:
 
     static void readDispCnt(const void* context, std::uint32_t& value);
     static void writeDispCnt(void* context, std::uint32_t value);
+    static void readDispCntHalf(const void* context, std::uint32_t& value);
+    static void writeDispCntHalf(void* context, std::uint32_t value);
     static void readBgCnt(const void* context, std::uint32_t& value);
     static void writeBgCnt(void* context, std::uint32_t value);
     static void readBgHofs(const void* context, std::uint32_t& value);
@@ -197,6 +200,7 @@ private:
     DmaSlot dmaSlots_[2][DmaController::kChannelCount]{};
     IpcSlot ipcSlots_[2]{};
     DisplayEngineSlot dispCntSlots_[2]{};
+    DisplayEngineSlot dispCntHalfSlots_[2][2]{};
     DisplayBgSlot bgCntSlots_[2][4]{};
     DisplayBgSlot bgHofsSlots_[2][4]{};
     DisplayBgSlot bgVofsSlots_[2][4]{};

@@ -43,7 +43,7 @@ void drawTextBackground(const VideoMemory& vram, const DisplayController& displa
                         std::uint32_t dispCnt) noexcept {
     const std::uint32_t charBase =
         ((dispCnt >> 24) & 7u) * 0x10000u +
-        (static_cast<std::uint32_t>(bgCnt >> 2) & 3u) * 0x4000u;
+        (static_cast<std::uint32_t>(bgCnt >> 2) & 0xFu) * 0x4000u;
     const std::uint32_t screenBase =
         ((dispCnt >> 27) & 7u) * 0x10000u +
         (static_cast<std::uint32_t>(bgCnt >> 8) & 0x1Fu) * 0x800u;

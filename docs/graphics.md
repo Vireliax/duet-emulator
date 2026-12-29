@@ -64,7 +64,7 @@ Bank contents, palettes, and OAM persist across remaps and across `Machine::rese
 
 ## Display registers and timing
 
-ARM9 and ARM7 each have a DISPCNT at `0x04000000` (Engine A) and `0x04001000` (Engine B), 32-bit access. BGxCNT (`0x04000008`/B `0x04001008`, four 16-bit registers each), BGxHOFS/BGxVOFS (`0x04000010`/B `0x04001010`, two 16-bit registers per BG), and the per-CPU 16-bit DISPSTAT at `0x04000004` are also implemented. VCOUNT at `0x04000006` is shared by both CPUs. Engine B DISPCNT masks to `0xC0B1FFF7`; offsets store all 16 bits and the renderer uses bits 0-8 as 9-bit offsets.
+The ARM9 has a DISPCNT at `0x04000000` (Engine A) and `0x04001000` (Engine B), implemented for 32-bit and 16-bit accesses; 16-bit accesses at `+0` and `+2` read/write one halfword and preserve the other, and 8-bit accesses are rejected (as are ARM7 accesses). BGxCNT (`0x04000008`/B `0x04001008`, four 16-bit registers each), BGxHOFS/BGxVOFS (`0x04000010`/B `0x04001010`, two 16-bit registers per BG), and the per-CPU 16-bit DISPSTAT at `0x04000004` (accessible by both CPUs) are also implemented. VCOUNT at `0x04000006` is shared by both CPUs. Engine B DISPCNT masks to `0xC0B1FFF7`; offsets store all 16 bits and the renderer uses bits 0-8 as 9-bit offsets.
 
 Timing uses the M6 display counter: 355 dots per line at 6 master cycles per dot = 2130 cycles/line, 192 visible lines plus 71 blank lines = 263 lines, 560190 cycles/frame.
 
@@ -91,7 +91,7 @@ Supported:
 
 - Normal graphics display (DISPCNT display mode 1). Forced blank (bit 7), display off (mode 0), and modes 2/3 (VRAM display/main-memory display) produce an opaque white frame.
 - BG0-BG3 text layers according to BG mode: mode 0 has BG0-3 text; mode 1 has BG0-2 text; mode 2 has BG0-1 text; mode 3 has BG0-2 text; modes 4 and 5 have BG0-1 text; modes 6 and 7 have no text layers. BG0 is skipped when DISPCNT bit 3 selects the 3D engine.
-- Text layers: 4bpp (16 colors, 16 palette banks) and 8bpp tiles; 16-bit map entries with 10-bit tile number, H/V flip, and 4-bit palette bank for 4bpp; map sizes 256x256, 512x256, 256x512, and 512x512 using 2 KiB map blocks; `BGxHOFS`/`BGxVOFS` 9-bit scrolling; character and screen base selection from BGxCNT and DISPCNT bits 24-26 and 27-29. Mosaic bits are ignored.
+- Text layers: 4bpp (16 colors, 16 palette banks) and 8bpp tiles; 16-bit map entries with 10-bit tile number, H/V flip, and 4-bit palette bank for 4bpp; map sizes 256x256, 512x256, 256x512, and 512x512 using 2 KiB map blocks; `BGxHOFS`/`BGxVOFS` 9-bit scrolling; character base from the 4-bit BGxCNT character-base field (bits 2-5, 0..15 x 16 KiB) plus DISPCNT bits 24-26, and screen base from BGxCNT bits 8-12 plus DISPCNT bits 27-29. Mosaic bits are ignored.
 - OBJ layer: normal (non-affine) 4bpp/8bpp tiled sprites with all documented sprite shapes/sizes, H/V flip, 2D tile mapping, and 1D tile mapping including the DISPCNT bits 20-21 boundary; 9-bit signed X; 8-bit Y with wrap at 256; palette banks; and index-0 transparency. Disabled, affine, double-size affine, semi-transparent, OBJ-window, bitmap, and prohibited-shape sprites are skipped.
 - Composition: backdrop is Engine A BG palette entry 0. Priority 0 is front-most; painter order is priority 3 down to 0, BG3 down to BG0, with OBJ after BGs at equal priority and OBJ index 127 down to 0 so lower-numbered sprites are in front at equal priority. Only index-0 transparency is applied.
 

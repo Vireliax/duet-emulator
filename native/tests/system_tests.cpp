@@ -3190,7 +3190,7 @@ void testM7DisplayRegistersAndTiming() {
     std::uint16_t half = 0u;
     std::uint32_t word = 0u;
 
-    // DISPCNT Engine A/B: ARM9-only 32-bit. Engine B masks reserved bits.
+    // DISPCNT Engine A/B: ARM9-only 16/32-bit; Engine B masks reserved bits.
     DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0xFFFFFFFFu));
     DUET_CHECK(bus.read32(kArm9, kM7DispCntA, word) && word == 0xFFFFFFFFu);
     DUET_CHECK(bus.write32(kArm9, kM7DispCntB, 0xFFFFFFFFu));
@@ -3198,7 +3198,22 @@ void testM7DisplayRegistersAndTiming() {
     DUET_CHECK(display.readDispCnt(DisplayController::kEngineA) == 0xFFFFFFFFu);
     DUET_CHECK(!bus.read32(kArm7, kM7DispCntA, word));
     DUET_CHECK(!bus.write32(kArm7, kM7DispCntA, 0u));
-    DUET_CHECK(!bus.read16(kArm9, kM7DispCntA, half));
+    // Halfword reads/writes touch only their half and preserve the other;
+    // ARM7 accesses are rejected for both widths.
+    DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010100u));
+    DUET_CHECK(bus.read16(kArm9, kM7DispCntA, half) && half == 0x0100u);
+    DUET_CHECK(bus.read16(kArm9, kM7DispCntA + 2u, half) && half == 0x0001u);
+    DUET_CHECK(bus.write16(kArm9, kM7DispCntA + 2u, 0x1234u));
+    DUET_CHECK(bus.read32(kArm9, kM7DispCntA, word) && word == 0x12340100u);
+    DUET_CHECK(bus.write16(kArm9, kM7DispCntA, 0xABCDu));
+    DUET_CHECK(bus.read32(kArm9, kM7DispCntA, word) && word == 0x1234ABCDu);
+    DUET_CHECK(display.readDispCnt(DisplayController::kEngineA) == 0x1234ABCDu);
+    DUET_CHECK(!bus.read16(kArm7, kM7DispCntA, half));
+    DUET_CHECK(!bus.write16(kArm7, kM7DispCntA, 0u));
+    // Engine B applies its reserved-bit mask to halfword writes as well.
+    DUET_CHECK(bus.write16(kArm9, kM7DispCntB + 2u, 0xFFFFu));
+    DUET_CHECK(bus.read16(kArm9, kM7DispCntB + 2u, half) && half == 0xC0B1u);
+    DUET_CHECK(bus.read32(kArm9, kM7DispCntB, word) && word == 0xC0B1FFF7u);
     DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0u));
     DUET_CHECK(bus.write32(kArm9, kM7DispCntB, 0u));
 
@@ -3900,6 +3915,27 @@ void testM7RendererTextBackgrounds() {
         DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
         DUET_CHECK(fb.at(1u, 0u) == 0xFF00FF00u);
     }
+
+    // --- 4-bit character base above 48 KiB ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        VideoMemory& vm = m.videoMemory();
+        DisplayController& display = m.display();
+        FrameBuffer fb;
+        DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[0], 0x81u));
+        m7SetBgPalette(vm, 1u, 0x001Fu);   // red
+        m7SetBgPalette(vm, 2u, 0x03E0u);   // green
+        m7FillVram(vm, kM7Vram, 0u, 0x22u, 32u);       // tile 0 at base 0: green
+        m7FillVram(vm, kM7Vram, 0x10000u, 0x11u, 32u); // tile 0 at base 64 KiB: red
+        m7WriteBg16(vm, 0x800u, 0x0000u);              // map entry tile 0
+        // BG0 char base 4 (64 KiB), map base 0, priority 0.
+        DUET_CHECK(bus.write16(kArm9, kM7BgCntA, 0x0100u | (4u << 2)));
+        DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00010100u));
+        m.renderer().render(vm, display, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);  // red from 64 KiB base
+        DUET_CHECK(fb.at(7u, 7u) == 0xFFFF0000u);
+    }
 }
 
 void testM7RendererSpritesAndPriority() {
@@ -3931,6 +3967,11 @@ void testM7RendererSpritesAndPriority() {
         tile8[1] = 1u;
         tile8[2] = 2u;
         m7WriteVramBytes(vm, kM7ObjVram, 64u, tile8.data(), 64u);  // tile 2, 8bpp
+        // Tile 3: row 6 pixel 0 = index 1 (red), row 7 pixel 0 = index 2 (green).
+        std::array<std::uint8_t, 32> wrapTile{};
+        wrapTile[6u * 4u] = 0x01u;
+        wrapTile[7u * 4u] = 0x02u;
+        m7WriteVramBytes(vm, kM7ObjVram, 3u * 32u, wrapTile.data(), 32u);
 
         // Sprite 0: 8x8 4bpp at (20, 10), tile 0, priority 0.
         m7WriteOamEntry(vm, 0u, 10u, 20u, 0x0000u);
@@ -3946,8 +3987,8 @@ void testM7RendererSpritesAndPriority() {
         m7WriteOamEntry(vm, 5u, 50u, 0x01FCu, 0x0000u);
         // Sprite 6: clipped at right edge X = 250, Y = 70, tile 1 solid red.
         m7WriteOamEntry(vm, 6u, 70u, 250u, 0x0001u);
-        // Sprite 7: Y = 250 wraps to rows 0..1; at X = 120, tile 1.
-        m7WriteOamEntry(vm, 7u, 250u, 120u, 0x0001u);
+        // Sprite 7: Y = 250 wraps; screen y = 0..1 show local rows 6..7.
+        m7WriteOamEntry(vm, 7u, 250u, 120u, 0x0003u);
 
         DUET_CHECK(bus.write32(kArm9, kM7DispCntA, 0x00011000u));  // display mode 1 + OBJ
         m.renderer().render(vm, display, fb);
@@ -3991,9 +4032,9 @@ void testM7RendererSpritesAndPriority() {
         DUET_CHECK(fb.at(250u, 70u) == 0xFFFF0000u);
         DUET_CHECK(fb.at(255u, 70u) == 0xFFFF0000u);
         DUET_CHECK(fb.at(0u, 70u) == 0xFF000000u);
-        // Y = 250 wraps: rows 0..1 of the sprite appear at y = 0..1.
+        // Y = 250 wraps: screen y = 0 and 1 map to local rows 6 and 7.
         DUET_CHECK(fb.at(120u, 0u) == 0xFFFF0000u);
-        DUET_CHECK(fb.at(120u, 1u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(120u, 1u) == 0xFF00FF00u);
         DUET_CHECK(fb.at(120u, 2u) == 0xFF000000u);
         DUET_CHECK(fb.at(120u, 191u) == 0xFF000000u);
         // OBJ disabled: no sprite pixels.

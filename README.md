@@ -70,7 +70,7 @@ The emulator core starts with a correctness-first interpreter, shared-bus, and s
 | `IPCSYNC` / `IPCFIFOCNT` | `0x04000180` / `0x04000184` | same | Per-CPU 16-bit views of the shared IPC state. |
 | `IPCFIFOSEND` / `IPCFIFORECV` | `0x04000188` / `0x04100000` | same | Shared 16-word queues; SEND is 32-bit write-only, RECV is 32-bit read-only. |
 | `IME` / `IE` / `IF` | `0x04000208` / `0x04000210` / `0x04000214` | same | Per-CPU interrupt controller registers; `IME` 16/32-bit, `IE` and `IF` 32-bit; `IF` is write-1-to-clear; includes DMA bits 8-11, display bits 0-2, and IPC bits 16-18. |
-| `DISPCNT` / `BGxCNT` / `BGxHOFS` / `BGxVOFS` | Engine A `0x04000000-0x0400001F`; Engine B `0x04001000-0x0400101F` | same | Per-engine display registers: 32-bit DISPCNT and 16-bit BGxCNT/BGxHOFS/BGxVOFS. |
+| `DISPCNT` / `BGxCNT` / `BGxHOFS` / `BGxVOFS` | Engine A `0x04000000-0x0400001F`; Engine B `0x04001000-0x0400101F` | same | Per-engine display registers: ARM9-only 16/32-bit DISPCNT and 16-bit BGxCNT/BGxHOFS/BGxVOFS. |
 | `DISPSTAT` / `VCOUNT` | `0x04000004` / `0x04000006` | same | DISPSTAT is per-CPU 16-bit (writable mask `0xFFB8`); VCOUNT is shared. |
 | `VRAMCNT` A-I / `VRAMSTAT` | `0x04000240-0x04000249` (A-I; `0x04000247` is `WRAMCNT`) | `0x04000240` (read-only `VRAMSTAT`) | ARM9-only 8-bit bank controls; ARM7 C/D work-RAM status bits. |
 | Palette / VRAM / OAM | Palette `0x05000000-0x05FFFFFF`; VRAM `0x06000000-0x06FFFFFF` (LCDC view `0x06800000-0x068A3FFF`); OAM `0x07000000-0x07FFFFFF` | C/D mode-2 window `0x06000000-0x0603FFFF` | 2 KiB palette/OAM mirroring; bank mapping, overlap, and 8/16/32-bit access rules are documented in [docs/graphics.md](docs/graphics.md). |
