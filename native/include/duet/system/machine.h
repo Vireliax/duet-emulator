@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include "duet/audio/sound.h"
 #include "duet/cpu/cpu.h"
 #include "duet/memory/memory_bus.h"
 #include "duet/system/dma.h"
@@ -44,6 +45,12 @@ namespace duet::system {
 // scanlines 2-193 inclusive, and VBlank DMA triggers at the start of line
 // 192. These are edges, so a channel armed just after an edge waits for the
 // next one.
+//
+// Audio: every master tick advances the platform-neutral SoundUnit by one
+// 33.513982 MHz cycle. It clocks the 16 DS sound channels at half the master
+// clock and mixes one stereo sample every 1024 master cycles (32,728.498 Hz
+// effective), delivering it to the registered AudioSink on the emulator
+// thread. No separate audio scheduler or host resampling lives in Machine.
 class Machine {
 public:
     static constexpr std::uint32_t kMasterClockHz = 33513982u;
@@ -123,6 +130,14 @@ public:
     void setFrameSink(video::FrameSink* sink) noexcept { frameSink_ = sink; }
     video::FrameSink* frameSink() const noexcept { return frameSink_; }
 
+    audio::SoundUnit& audio() noexcept { return audio_; }
+    const audio::SoundUnit& audio() const noexcept { return audio_; }
+
+    // Registers a non-owning audio sink. Passing nullptr disables delivery.
+    // The sink is retained across reset().
+    void setAudioSink(audio::AudioSink* sink) noexcept { audio_.setSink(sink); }
+    audio::AudioSink* audioSink() const noexcept { return audio_.sink(); }
+
     // Number of master ticks executed since construction or the last reset().
     std::uint64_t masterCycles() const noexcept { return masterCycles_; }
 
@@ -155,6 +170,7 @@ private:
     DmaController arm7Dma_;
     Ipc ipc_;
     Keypad keypad_;
+    audio::SoundUnit audio_;
     SystemBus bus_;
     std::uint64_t masterCycles_ = 0u;
 };

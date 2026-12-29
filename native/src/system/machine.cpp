@@ -8,6 +8,15 @@ void raiseDisplayIrq(void* context, std::uint16_t irqBits) noexcept {
     static_cast<InterruptController*>(context)->raise(irqBits);
 }
 
+// Internal sound-DMA fetch path: reads ARM7-addressable memory through the
+// same system bus used by ARM7, so permissions and memory regions stay
+// consistent. The SoundUnit enforces the ARM7 BIOS restriction itself.
+bool readArm7SoundMemory(void* context, std::uint32_t address,
+                         std::uint32_t& value) noexcept {
+    return static_cast<SystemBus*>(context)->read32(cpu::CpuModel::Arm7Tdmi,
+                                                     address, value);
+}
+
 }  // namespace
 
 Machine::Machine()
@@ -18,7 +27,7 @@ Machine::Machine()
       arm9Dma_(cpu::CpuModel::Arm946eS),
       arm7Dma_(cpu::CpuModel::Arm7Tdmi),
       bus_(memory_, videoMemory_, display_, arm9Interrupts_, arm7Interrupts_,
-           arm9Timers_, arm7Timers_, keypad_, arm9Dma_, arm7Dma_, ipc_) {
+           arm9Timers_, arm7Timers_, keypad_, arm9Dma_, arm7Dma_, ipc_, audio_) {
     display_.attachIrqSinks(&raiseDisplayIrq, &arm9Interrupts_, &raiseDisplayIrq,
                             &arm7Interrupts_);
     arm9Interrupts_.attach(&arm9_);
@@ -33,6 +42,7 @@ Machine::Machine()
     ipc_.attach(cpu::CpuModel::Arm7Tdmi, &arm7Interrupts_);
     keypad_.attach(cpu::CpuModel::Arm946eS, &arm9Interrupts_);
     keypad_.attach(cpu::CpuModel::Arm7Tdmi, &arm7Interrupts_);
+    audio_.attachMemory(&readArm7SoundMemory, &bus_);
     reset();
 }
 
@@ -50,6 +60,7 @@ void Machine::reset() {
     memory_.reset();
     display_.reset();
     videoMemory_.reset();
+    audio_.reset();
     masterCycles_ = 0u;
 }
 
@@ -94,6 +105,12 @@ void Machine::serviceDisplayTriggers(std::uint64_t cycle) noexcept {
 
 void Machine::stepMasterCycle() {
     const std::uint64_t cycle = masterCycles_;
+
+    // Audio advances on the master timeline before CPU slots: channel timers
+    // run at half this clock and a stereo sample is mixed every 1024 cycles.
+    // Register writes made by a CPU slot on this tick take effect from the
+    // next tick, matching the other peripherals.
+    audio_.tickMasterCycle();
 
     // Timers advance first so an overflow on this tick is visible in IF when
     // the CPUs are sampled for interrupts on the same tick.
