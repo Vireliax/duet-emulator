@@ -2,6 +2,7 @@
 
 #include <cstdint>
 
+#include "duet/audio/sound.h"
 #include "duet/cpu/cpu.h"
 #include "duet/memory/memory_bus.h"
 #include "duet/system/dma.h"
@@ -42,6 +43,9 @@ namespace duet::system {
 //   0x04000208             IME, per CPU, 16-bit and 32-bit read/write
 //   0x04000210             IE, per CPU, 32-bit read/write
 //   0x04000214             IF, per CPU, 32-bit read/write (write-1-to-clear)
+//   0x04000400-0x040004FF  SOUND0-15CNT/SAD/TMR/PNT/LEN, ARM7 only
+//   0x04000500             SOUNDCNT, ARM7 only, 8/16/32-bit read/write
+//   0x04000504             SOUNDBIAS, ARM7 only, 16/32-bit read/write
 //   0x04100000             IPCFIFORECV, both CPUs, 32-bit read-only
 //
 // Interrupt controller, timer, KEYCNT, DMA, and IPC FIFO control registers are
@@ -61,7 +65,8 @@ public:
               Keypad& keypad,
               DmaController& arm9Dma,
               DmaController& arm7Dma,
-              Ipc& ipc);
+              Ipc& ipc,
+              audio::SoundUnit& sound);
     SystemBus(const SystemBus&) = delete;
     SystemBus& operator=(const SystemBus&) = delete;
     SystemBus(SystemBus&&) = delete;
@@ -127,12 +132,35 @@ private:
         unsigned bank = 0u;
     };
 
+    struct SoundChannelSlot {
+        audio::SoundUnit* sound = nullptr;
+        unsigned channel = 0u;
+    };
+
+    struct SoundChannelCntSlot {
+        audio::SoundUnit* sound = nullptr;
+        unsigned channel = 0u;
+        unsigned shift = 0u;
+        std::uint32_t fieldMask = 0u;
+    };
+
+    struct SoundGlobalSlot {
+        audio::SoundUnit* sound = nullptr;
+        unsigned shift = 0u;
+        std::uint32_t fieldMask = 0u;
+    };
+
+    struct SoundBiasSlot {
+        audio::SoundUnit* sound = nullptr;
+    };
+
     void addInterruptRegisters(InterruptController& controller, cpu::CpuModel cpu);
     void addTimerRegisters(TimerBank& bank, cpu::CpuModel cpu);
     void addDmaRegisters(DmaController& controller, cpu::CpuModel cpu);
     void addIpcRegisters(Ipc& ipc);
     void addDisplayRegisters(video::DisplayController& display);
     void addVramControlRegisters(video::VideoMemory& videoMemory);
+    void addSoundRegisters(audio::SoundUnit& sound);
 
     // MMIO handlers. Register handlers never fail.
     static void readIme(const void* context, std::uint32_t& value);
@@ -192,6 +220,17 @@ private:
     static void writeVramCnt(void* context, std::uint32_t value);
     static void readVramStat(const void* context, std::uint32_t& value);
 
+    static void readSoundChannelCnt(const void* context, std::uint32_t& value);
+    static void writeSoundChannelCnt(void* context, std::uint32_t value);
+    static void writeSoundChannelSad(void* context, std::uint32_t value);
+    static void writeSoundChannelTimer(void* context, std::uint32_t value);
+    static void writeSoundChannelLoop(void* context, std::uint32_t value);
+    static void writeSoundChannelLength(void* context, std::uint32_t value);
+    static void readSoundCntField(const void* context, std::uint32_t& value);
+    static void writeSoundCntField(void* context, std::uint32_t value);
+    static void readSoundBias(const void* context, std::uint32_t& value);
+    static void writeSoundBias(void* context, std::uint32_t value);
+
     memory::MemoryBus& memory_;
     video::VideoMemory& videoMemory_;
     MmioBus mmio_;
@@ -206,6 +245,10 @@ private:
     DisplayBgSlot bgVofsSlots_[2][4]{};
     DisplayStatSlot dispStatSlots_[2]{};
     VramControlSlot vramCntSlots_[video::VideoMemory::kBankCount]{};
+    SoundChannelSlot soundChannelSlots_[audio::SoundUnit::kChannelCount]{};
+    SoundChannelCntSlot soundChannelCntSlots_[audio::SoundUnit::kChannelCount][7]{};
+    SoundGlobalSlot soundCntFieldSlots_[4]{};
+    SoundBiasSlot soundBiasSlot_{};
 };
 
 }  // namespace duet::system

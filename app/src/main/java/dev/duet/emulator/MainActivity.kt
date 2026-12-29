@@ -4,6 +4,9 @@ import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.os.Bundle
 import android.view.Gravity
 import android.view.ViewGroup
@@ -12,7 +15,12 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 class MainActivity : Activity() {
+    @Volatile
     private var frameSession = 0L
+    @Volatile
+    private var audioRunning = false
+    private var audioThread: Thread? = null
+    private var audioTrack: AudioTrack? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,6 +42,9 @@ class MainActivity : Activity() {
             }.getOrElse { false }
         } else {
             false
+        }
+        if (frameSession != 0L) {
+            startAudioPlayback()
         }
 
         val title = TextView(this).apply {
@@ -96,7 +107,105 @@ class MainActivity : Activity() {
         setContentView(content)
     }
 
+    // Streams the native core's stereo samples through AudioTrack on a
+    // dedicated thread. The emulation thread only pushes into the native
+    // lock-free ring, so playback backpressure never stalls emulation.
+    private fun startAudioPlayback() {
+        if (audioRunning) return
+        var sampleRate = AUDIO_SAMPLE_RATE
+        var minBufferBytes = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minBufferBytes <= 0) {
+            sampleRate = AUDIO_FALLBACK_SAMPLE_RATE
+            minBufferBytes = AudioTrack.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+        }
+        if (minBufferBytes <= 0) return
+        val bufferBytes = maxOf(minBufferBytes, AUDIO_CHUNK_FRAMES * 4 * 4)
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build(),
+                )
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull() ?: return
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            track.release()
+            return
+        }
+        if (runCatching { track.play() }.isFailure) {
+            track.release()
+            return
+        }
+        audioTrack = track
+        audioRunning = true
+        audioThread = Thread({
+            val chunk = ShortArray(AUDIO_CHUNK_FRAMES * 2)
+            try {
+                while (audioRunning) {
+                    val session = frameSession
+                    if (session == 0L) break
+                    val frames = nativeReadAudio(session, chunk, AUDIO_CHUNK_FRAMES)
+                    if (frames <= 0) {
+                        try {
+                            Thread.sleep(AUDIO_IDLE_SLEEP_MS)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+                    if (track.write(chunk, 0, frames * 2, AudioTrack.WRITE_BLOCKING) < 0) {
+                        break
+                    }
+                }
+            } finally {
+                runCatching { track.stop() }
+            }
+        }, "duet-audio").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun stopAudioPlayback() {
+        audioRunning = false
+        val thread = audioThread
+        audioThread = null
+        if (thread != null) {
+            thread.interrupt()
+            runCatching { thread.join(AUDIO_JOIN_TIMEOUT_MS) }
+        }
+        val track = audioTrack
+        audioTrack = null
+        if (track != null) {
+            runCatching {
+                track.pause()
+                track.flush()
+            }
+            runCatching { track.release() }
+        }
+    }
+
     override fun onDestroy() {
+        stopAudioPlayback()
         if (frameSession != 0L) {
             runCatching { nativeDestroyFrameSession(frameSession) }
             frameSession = 0L
@@ -108,9 +217,20 @@ class MainActivity : Activity() {
     private external fun nativeCreateFrameSession(): Long
     private external fun nativeDestroyFrameSession(handle: Long)
     private external fun nativePresentFrame(handle: Long, frame: Bitmap): Boolean
+    private external fun nativeReadAudio(handle: Long, buffer: ShortArray, maxFrames: Int): Int
 
     private companion object {
         const val FRAME_WIDTH = 256
         const val FRAME_HEIGHT = 192
+
+        // The core mixes one stereo sample every 1024 master cycles:
+        // 33513982 / 1024 = 32728.498 Hz. 32728 Hz is the nearest integer
+        // AudioTrack rate; 32768 Hz is only a fallback for devices that reject
+        // the hardware-derived rate.
+        const val AUDIO_SAMPLE_RATE = 32728
+        const val AUDIO_FALLBACK_SAMPLE_RATE = 32768
+        const val AUDIO_CHUNK_FRAMES = 512
+        const val AUDIO_IDLE_SLEEP_MS = 5L
+        const val AUDIO_JOIN_TIMEOUT_MS = 500L
     }
 }

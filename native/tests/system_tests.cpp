@@ -4283,6 +4283,319 @@ void testM7FrameDeliveryThroughMachine() {
     DUET_CHECK(sink.frames == 3u);
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 8: sound hardware integration
+// ---------------------------------------------------------------------------
+
+using duet::audio::AudioSink;
+using duet::audio::SoundUnit;
+using duet::audio::StereoFrame;
+
+constexpr std::uint32_t kM8ChannelBase = 0x04000400u;
+constexpr std::uint32_t kM8SoundCnt = 0x04000500u;
+constexpr std::uint32_t kM8SoundBias = 0x04000504u;
+
+constexpr std::uint32_t m8ChannelReg(unsigned channel, std::uint32_t offset) {
+    return kM8ChannelBase + channel * 0x10u + offset;
+}
+
+class M8RecordingAudioSink final : public AudioSink {
+public:
+    void onAudioFrame(const StereoFrame& frame) override {
+        frames.push_back(frame);
+    }
+    std::vector<StereoFrame> frames;
+};
+
+void testM8SoundRegistersThroughSystemBus() {
+    Machine m;
+    SystemBus& bus = m.bus();
+    std::uint32_t word = 0u;
+    std::uint16_t half = 0u;
+    std::uint8_t byte = 0u;
+
+    // All 16 channel banks are mapped; SAD/TMR/PNT/LEN are write-only.
+    for (unsigned channel = 0u; channel < SoundUnit::kChannelCount; ++channel) {
+        DUET_CHECK(bus.read32(kArm7, m8ChannelReg(channel, 0u), word));
+        DUET_CHECK(word == 0u);
+        DUET_CHECK(!bus.read32(kArm7, m8ChannelReg(channel, 4u), word));
+        DUET_CHECK(!bus.read16(kArm7, m8ChannelReg(channel, 8u), half));
+        DUET_CHECK(!bus.read16(kArm7, m8ChannelReg(channel, 10u), half));
+        DUET_CHECK(!bus.read32(kArm7, m8ChannelReg(channel, 12u), word));
+        DUET_CHECK(!bus.read32(kArm9, m8ChannelReg(channel, 0u), word));
+        DUET_CHECK(!bus.write32(kArm9, m8ChannelReg(channel, 0u), 0xFFFFFFFFu));
+    }
+
+    // CNT: writable mask 0xFF7F837F with bit 31 reading live busy state.
+    DUET_CHECK(bus.write32(kArm7, m8ChannelReg(0u, 0u), 0xFFFFFFFFu));
+    DUET_CHECK(bus.read32(kArm7, m8ChannelReg(0u, 0u), word));
+    DUET_CHECK(word == 0xFF7F837Fu);
+    DUET_CHECK(m.audio().channelBusy(0u));
+
+    // Byte and halfword CNT accesses merge with the preserved fields.
+    DUET_CHECK(bus.write16(kArm7, m8ChannelReg(0u, 0u), 0x0000u));
+    DUET_CHECK(bus.read32(kArm7, m8ChannelReg(0u, 0u), word));
+    DUET_CHECK(word == 0xFF7F0000u);  // busy unchanged, low half cleared
+    // Byte +1 covers CNT bits 8-15; only bits 8, 9 and 15 survive the mask.
+    DUET_CHECK(bus.write8(kArm7, m8ChannelReg(0u, 1u), 0x83u));
+    DUET_CHECK(bus.read32(kArm7, m8ChannelReg(0u, 0u), word));
+    DUET_CHECK(word == 0xFF7F8300u);
+    DUET_CHECK(bus.read16(kArm7, m8ChannelReg(0u, 0u), half));
+    DUET_CHECK(half == 0x8300u);
+    DUET_CHECK(bus.read8(kArm7, m8ChannelReg(0u, 3u), byte));
+    DUET_CHECK(byte == 0xFFu);
+    // Clearing bit 31 through the upper halfword stops the channel.
+    DUET_CHECK(bus.write16(kArm7, m8ChannelReg(0u, 2u), 0x0000u));
+    DUET_CHECK(bus.read32(kArm7, m8ChannelReg(0u, 0u), word));
+    DUET_CHECK(word == 0x00008300u);
+    DUET_CHECK(!m.audio().channelBusy(0u));
+
+    // The same partial-access path exists on the last channel bank.
+    DUET_CHECK(bus.write8(kArm7, m8ChannelReg(15u, 3u), 0xFFu));
+    DUET_CHECK(bus.read32(kArm7, m8ChannelReg(15u, 0u), word));
+    DUET_CHECK(word == 0xFF000000u);
+    DUET_CHECK(m.audio().channelBusy(15u));
+    DUET_CHECK(bus.write8(kArm7, m8ChannelReg(15u, 3u), 0u));
+    DUET_CHECK(bus.read32(kArm7, m8ChannelReg(15u, 0u), word));
+    DUET_CHECK(word == 0u);
+    DUET_CHECK(!m.audio().channelBusy(15u));
+
+    // Write-only channel registers reject writes from the wrong CPU and
+    // unsupported widths.
+    DUET_CHECK(bus.write32(kArm7, m8ChannelReg(0u, 4u), 0xFFFFFFFFu));
+    DUET_CHECK(bus.write16(kArm7, m8ChannelReg(0u, 8u), 0x1234u));
+    DUET_CHECK(bus.write16(kArm7, m8ChannelReg(0u, 10u), 0xFFFFu));
+    DUET_CHECK(bus.write32(kArm7, m8ChannelReg(0u, 12u), 0xFFFFFFFFu));
+    DUET_CHECK(!bus.write32(kArm9, m8ChannelReg(0u, 4u), 0u));
+    DUET_CHECK(!bus.write16(kArm9, m8ChannelReg(0u, 8u), 0u));
+    DUET_CHECK(!bus.write16(kArm9, m8ChannelReg(0u, 10u), 0u));
+    DUET_CHECK(!bus.write32(kArm9, m8ChannelReg(0u, 12u), 0u));
+    DUET_CHECK(!bus.write16(kArm7, m8ChannelReg(0u, 4u), 0u));
+    DUET_CHECK(!bus.write8(kArm7, m8ChannelReg(0u, 4u), 0u));
+    DUET_CHECK(!bus.write32(kArm7, m8ChannelReg(0u, 8u), 0u));
+    DUET_CHECK(!bus.write8(kArm7, m8ChannelReg(0u, 8u), 0u));
+    DUET_CHECK(!bus.write32(kArm7, m8ChannelReg(0u, 10u), 0u));
+    DUET_CHECK(!bus.write8(kArm7, m8ChannelReg(0u, 10u), 0u));
+    DUET_CHECK(!bus.write16(kArm7, m8ChannelReg(0u, 12u), 0u));
+    DUET_CHECK(!bus.write8(kArm7, m8ChannelReg(0u, 12u), 0u));
+    // Unaligned and unsupported CNT widths.
+    DUET_CHECK(!bus.read32(kArm7, m8ChannelReg(0u, 1u), word));
+    DUET_CHECK(!bus.write32(kArm7, m8ChannelReg(0u, 2u), 0u));
+
+    // SOUNDCNT: ARM7 read/write, mask 0xBF7F, byte/halfword/word paths.
+    DUET_CHECK(bus.read16(kArm7, kM8SoundCnt, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(bus.write16(kArm7, kM8SoundCnt, 0xFFFFu));
+    DUET_CHECK(bus.read16(kArm7, kM8SoundCnt, half));
+    DUET_CHECK(half == 0xBF7Fu);
+    DUET_CHECK(bus.write16(kArm7, kM8SoundCnt, 0u));
+    DUET_CHECK(bus.write8(kArm7, kM8SoundCnt, 0xFFu));
+    DUET_CHECK(bus.read16(kArm7, kM8SoundCnt, half));
+    DUET_CHECK(half == 0x007Fu);
+    DUET_CHECK(bus.write8(kArm7, kM8SoundCnt + 1u, 0xFFu));
+    DUET_CHECK(bus.read16(kArm7, kM8SoundCnt, half));
+    DUET_CHECK(half == 0xBF7Fu);
+    DUET_CHECK(bus.read8(kArm7, kM8SoundCnt, byte));
+    DUET_CHECK(byte == 0x7Fu);
+    DUET_CHECK(bus.read8(kArm7, kM8SoundCnt + 1u, byte));
+    DUET_CHECK(byte == 0xBFu);
+    DUET_CHECK(bus.write32(kArm7, kM8SoundCnt, 0xFFFFFFFFu));
+    DUET_CHECK(bus.read32(kArm7, kM8SoundCnt, word));
+    DUET_CHECK(word == 0x0000BF7Fu);
+    DUET_CHECK(!bus.write16(kArm7, kM8SoundCnt + 2u, 0u));
+    DUET_CHECK(!bus.write8(kArm7, kM8SoundCnt + 2u, 0u));
+    DUET_CHECK(!bus.read16(kArm9, kM8SoundCnt, half));
+    DUET_CHECK(!bus.write16(kArm9, kM8SoundCnt, 0xFFFFu));
+    DUET_CHECK(!bus.write32(kArm9, kM8SoundCnt, 0xFFFFFFFFu));
+    DUET_CHECK(m.audio().readSoundCnt() == 0xBF7Fu);
+
+    // SOUNDBIAS: resets to 0x200, mask 0x03FF, 16/32-bit accepted.
+    DUET_CHECK(bus.read16(kArm7, kM8SoundBias, half));
+    DUET_CHECK(half == 0x0200u);
+    DUET_CHECK(bus.write16(kArm7, kM8SoundBias, 0xFFFFu));
+    DUET_CHECK(bus.read16(kArm7, kM8SoundBias, half));
+    DUET_CHECK(half == 0x03FFu);
+    DUET_CHECK(bus.write32(kArm7, kM8SoundBias, 0xFFFFFFFFu));
+    DUET_CHECK(bus.read32(kArm7, kM8SoundBias, word));
+    DUET_CHECK(word == 0x000003FFu);
+    DUET_CHECK(!bus.write8(kArm7, kM8SoundBias, 0u));
+    DUET_CHECK(!bus.write16(kArm7, kM8SoundBias + 2u, 0u));
+    DUET_CHECK(!bus.read16(kArm9, kM8SoundBias, half));
+    DUET_CHECK(!bus.write16(kArm9, kM8SoundBias, 0u));
+    DUET_CHECK(m.audio().readSoundBias() == 0x03FFu);
+
+    // Capture units 0x04000508-0x0400051F are deliberately not implemented.
+    const std::uint32_t captureAddresses[4] = {0x04000508u, 0x04000510u,
+                                               0x04000518u, 0x0400051Cu};
+    for (std::uint32_t address : captureAddresses) {
+        DUET_CHECK(!bus.read32(kArm7, address, word));
+        DUET_CHECK(!bus.write32(kArm7, address, 0u));
+        DUET_CHECK(!bus.read16(kArm7, address, half));
+        DUET_CHECK(!bus.write16(kArm7, address, 0u));
+    }
+
+    // reset() restores the documented power-on register values.
+    DUET_CHECK(bus.write32(kArm7, m8ChannelReg(7u, 0u), 0x8000007Fu));
+    DUET_CHECK(bus.write16(kArm7, kM8SoundCnt, 0x807Fu));
+    DUET_CHECK(bus.write16(kArm7, kM8SoundBias, 0x0000u));
+    m.reset();
+    DUET_CHECK(!m.audio().channelBusy(7u));
+    DUET_CHECK(bus.read32(kArm7, m8ChannelReg(7u, 0u), word));
+    DUET_CHECK(word == 0u);
+    DUET_CHECK(m.audio().readSoundCnt() == 0u);
+    DUET_CHECK(m.audio().readSoundBias() == SoundUnit::kDefaultBias);
+    DUET_CHECK(bus.read16(kArm7, kM8SoundBias, half));
+    DUET_CHECK(half == 0x0200u);
+}
+
+void m8ConfigurePcm8(Machine& m, unsigned channel, std::uint32_t sad,
+                     unsigned loopWords, unsigned lengthWords,
+                     unsigned repeat) {
+    SystemBus& bus = m.bus();
+    DUET_CHECK(bus.write32(kArm7, m8ChannelReg(channel, 4u), sad));
+    DUET_CHECK(bus.write16(kArm7, m8ChannelReg(channel, 8u), 0xFE00u));
+    DUET_CHECK(bus.write16(kArm7, m8ChannelReg(channel, 10u),
+                           static_cast<std::uint16_t>(loopWords)));
+    DUET_CHECK(bus.write32(kArm7, m8ChannelReg(channel, 12u), lengthWords));
+    const std::uint32_t cnt =
+        (1u << 31) | ((repeat & 0x3u) << 27) | (64u << 16) | 127u;
+    DUET_CHECK(bus.write32(kArm7, m8ChannelReg(channel, 0u), cnt));
+}
+
+void testM8SoundPlaybackThroughMachine() {
+    auto spin9 = makeArm9SpinBios();
+    auto spin7 = makeArm7SpinBios();
+    Machine m;
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+    SystemBus& bus = m.bus();
+    M8RecordingAudioSink sink;
+
+    DUET_CHECK(m.audioSink() == nullptr);
+    m.setAudioSink(&sink);
+    DUET_CHECK(m.audioSink() == &sink);
+
+    // 16 bytes of PCM8 data in main RAM: four 0x40 (+64) then four 0xC0 (-64),
+    // repeated twice.
+    const std::uint32_t data = 0x02000000u;
+    const std::uint8_t pcm[16] = {
+        0x40u, 0x40u, 0x40u, 0x40u, 0xC0u, 0xC0u, 0xC0u, 0xC0u,
+        0x40u, 0x40u, 0x40u, 0x40u, 0xC0u, 0xC0u, 0xC0u, 0xC0u};
+    for (unsigned i = 0u; i < 16u; i += 4u) {
+        const std::uint32_t word =
+            static_cast<std::uint32_t>(pcm[i]) |
+            (static_cast<std::uint32_t>(pcm[i + 1u]) << 8) |
+            (static_cast<std::uint32_t>(pcm[i + 2u]) << 16) |
+            (static_cast<std::uint32_t>(pcm[i + 3u]) << 24);
+        DUET_CHECK(bus.write32(kArm7, data + i, word));
+    }
+
+    DUET_CHECK(bus.write16(kArm7, kM8SoundCnt, 0x807Fu));
+    m8ConfigurePcm8(m, 0u, data, 0u, 4u, 2u);  // one-shot, 16 bytes
+    std::uint32_t reg = 0u;
+    DUET_CHECK(bus.read32(kArm7, m8ChannelReg(0u, 0u), reg));
+    DUET_CHECK(reg == ((1u << 31) | (2u << 27) | (64u << 16) | 127u));
+    DUET_CHECK(m.audio().channelBusy(0u));
+
+    // Samples are delivered on the 1024-cycle grid as the machine ticks; the
+    // sink is called synchronously from the emulation thread.
+    m.runMasterCycles(1023u);
+    DUET_CHECK(sink.frames.empty());
+    m.runMasterCycles(1u);
+    DUET_CHECK(sink.frames.size() == 1u);
+    DUET_CHECK(sink.frames[0].left == 0 && sink.frames[0].right == 0);
+    DUET_CHECK(m.audio().samplesProduced() == 1u);
+
+    // Frames 3..18 carry bytes 0..15; one-shot busy clears in frame 18.
+    m.runMasterCycles(23u * SoundUnit::kMixIntervalCycles);
+    DUET_CHECK(sink.frames.size() == 24u);
+    DUET_CHECK(m.audio().samplesProduced() == 24u);
+    const std::int16_t expected[16] = {
+        8192, 8192, 8192, 8192, -8192, -8192, -8192, -8192,
+        8192, 8192, 8192, 8192, -8192, -8192, -8192, -8192};
+    DUET_CHECK(sink.frames[1].left == 0 && sink.frames[1].right == 0);
+    for (unsigned i = 0u; i < 16u; ++i) {
+        DUET_CHECK(sink.frames[2u + i].left == expected[i]);
+        DUET_CHECK(sink.frames[2u + i].right == expected[i]);
+    }
+    for (std::size_t i = 18u; i < sink.frames.size(); ++i) {
+        DUET_CHECK(sink.frames[i].left == 0);
+        DUET_CHECK(sink.frames[i].right == 0);
+    }
+    DUET_CHECK(!m.audio().channelBusy(0u));
+    std::uint64_t refillBursts = m.audio().refillBursts();
+    DUET_CHECK(refillBursts == 1u);
+    DUET_CHECK(m.audio().fifoUnderruns() == 0u);
+
+    // Determinism across scheduler chunk sizes: one big run vs. irregular
+    // chunks of the same total length produce identical frames and state.
+    const std::uint64_t total = 30u * SoundUnit::kMixIntervalCycles;
+    m.reset();
+    DUET_CHECK(m.audioSink() == &sink);
+    DUET_CHECK(!m.audio().channelBusy(0u));
+    DUET_CHECK(m.audio().readSoundCnt() == 0u);
+    DUET_CHECK(m.audio().readSoundBias() == SoundUnit::kDefaultBias);
+    DUET_CHECK(m.audio().samplesProduced() == 0u);
+    DUET_CHECK(m.audio().refillBursts() == 0u);
+    sink.frames.clear();
+    DUET_CHECK(bus.write16(kArm7, kM8SoundCnt, 0x807Fu));
+    m8ConfigurePcm8(m, 0u, data, 0u, 4u, 2u);
+    m.runMasterCycles(total);
+    const std::vector<StereoFrame> reference = sink.frames;
+    DUET_CHECK(reference.size() == 30u);
+    DUET_CHECK(m.masterCycles() == total);
+
+    m.reset();
+    sink.frames.clear();
+    DUET_CHECK(bus.write16(kArm7, kM8SoundCnt, 0x807Fu));
+    m8ConfigurePcm8(m, 0u, data, 0u, 4u, 2u);
+    const std::uint64_t chunks[8] = {1u, 1023u, 2u, 1022u,
+                                     7u, 511u, 513u, 4096u};
+    std::uint64_t remaining = total;
+    std::size_t chunkIndex = 0u;
+    while (remaining > 0u) {
+        const std::uint64_t step =
+            chunks[chunkIndex % 8u] < remaining ? chunks[chunkIndex % 8u]
+                                                : remaining;
+        m.runMasterCycles(step);
+        remaining -= step;
+        ++chunkIndex;
+    }
+    DUET_CHECK(m.masterCycles() == total);
+    DUET_CHECK(sink.frames.size() == reference.size());
+    for (std::size_t i = 0u; i < reference.size() && i < sink.frames.size(); ++i) {
+        DUET_CHECK(sink.frames[i].left == reference[i].left);
+        DUET_CHECK(sink.frames[i].right == reference[i].right);
+    }
+    DUET_CHECK(m.audio().samplesProduced() == 30u);
+    DUET_CHECK(m.audio().refillBursts() == 1u);
+
+    // Audio runs alongside the M7 display cadence without disturbing it:
+    // 560190 master cycles contain 547 complete 1024-cycle audio samples.
+    m.reset();
+    sink.frames.clear();
+    DUET_CHECK(bus.write16(kArm7, kM8SoundCnt, 0x807Fu));
+    m8ConfigurePcm8(m, 0u, data, 0u, 4u, 2u);
+    m.runMasterCycles(Machine::kDisplayFrameCycles);
+    DUET_CHECK(m.masterCycles() == Machine::kDisplayFrameCycles);
+    DUET_CHECK(m.display().vcount() == 262u);  // last physical line
+    m.stepMasterCycle();
+    DUET_CHECK(m.display().vcount() == 0u);  // next tick wraps to line 0
+    DUET_CHECK(sink.frames.size() ==
+               Machine::kDisplayFrameCycles / SoundUnit::kMixIntervalCycles);
+    DUET_CHECK(sink.frames.size() == 547u);
+
+    // Detaching the sink stops delivery while the sound hardware keeps
+    // producing samples and advancing.
+    m.setAudioSink(nullptr);
+    DUET_CHECK(m.audioSink() == nullptr);
+    const std::size_t delivered = sink.frames.size();
+    const std::uint64_t produced = m.audio().samplesProduced();
+    m.runMasterCycles(4u * SoundUnit::kMixIntervalCycles);
+    DUET_CHECK(sink.frames.size() == delivered);
+    DUET_CHECK(m.audio().samplesProduced() == produced + 4u);
+}
+
 }  // namespace
 
 int main() {
@@ -4315,6 +4628,8 @@ int main() {
     testM7RendererTextBackgrounds();
     testM7RendererSpritesAndPriority();
     testM7FrameDeliveryThroughMachine();
+    testM8SoundRegistersThroughSystemBus();
+    testM8SoundPlaybackThroughMachine();
 
     std::printf("duet_system_tests: %d checks, %d failures\n",
                 duet::test::checks, duet::test::failures);

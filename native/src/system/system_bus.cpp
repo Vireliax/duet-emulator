@@ -12,7 +12,8 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
                      Keypad& keypad,
                      DmaController& arm9Dma,
                      DmaController& arm7Dma,
-                     Ipc& ipc)
+                     Ipc& ipc,
+                     audio::SoundUnit& sound)
     : memory_(memory), videoMemory_(videoMemory) {
     (void)display;
     addInterruptRegisters(arm9Interrupts, cpu::CpuModel::Arm946eS);
@@ -24,6 +25,7 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
     addIpcRegisters(ipc);
     addDisplayRegisters(display);
     addVramControlRegisters(videoMemory);
+    addSoundRegisters(sound);
 
     MmioRegister keyInput;
     keyInput.address = Keypad::kKeyInputAddress;
@@ -559,6 +561,162 @@ void SystemBus::writeIpcFifoSend(void* context, std::uint32_t value) {
 void SystemBus::readIpcFifoRecv(const void* context, std::uint32_t& value) {
     const IpcSlot* slot = static_cast<const IpcSlot*>(context);
     value = slot->ipc->readFifoRecv(slot->cpu);
+}
+
+void SystemBus::addSoundRegisters(audio::SoundUnit& sound) {
+    constexpr std::uint8_t owner = kCpuArm7;
+    auto add = [this](std::uint32_t address, MmioWidth width,
+                             bool readable, bool writable,
+                             MmioReadHandler read, MmioWriteHandler write,
+                             void* context) {
+        MmioRegister reg;
+        reg.address = address;
+        reg.width = width;
+        reg.cpus = owner;
+        reg.readable = readable;
+        reg.writable = writable;
+        reg.read = read;
+        reg.write = write;
+        reg.context = context;
+        mmio_.add(reg);
+    };
+
+    for (unsigned channel = 0u; channel < audio::SoundUnit::kChannelCount; ++channel) {
+        SoundChannelSlot& channelSlot = soundChannelSlots_[channel];
+        channelSlot.sound = &sound;
+        channelSlot.channel = channel;
+
+        const std::uint32_t base = audio::SoundUnit::kChannelBaseAddress +
+                                   channel * audio::SoundUnit::kChannelStride;
+
+        // SOUNDxCNT supports 32-bit accesses plus byte/halfword partial
+        // accesses that merge with the preserved fields.
+        struct PartialSpec {
+            std::uint32_t offset;
+            MmioWidth width;
+            unsigned shift;
+            std::uint32_t fieldMask;
+        };
+        const PartialSpec partials[7] = {
+            {0u, MmioWidth::Word, 0u, 0xFFFFFFFFu},
+            {0u, MmioWidth::Halfword, 0u, 0xFFFFu},
+            {2u, MmioWidth::Halfword, 16u, 0xFFFFu},
+            {0u, MmioWidth::Byte, 0u, 0xFFu},
+            {1u, MmioWidth::Byte, 8u, 0xFFu},
+            {2u, MmioWidth::Byte, 16u, 0xFFu},
+            {3u, MmioWidth::Byte, 24u, 0xFFu},
+        };
+        for (unsigned i = 0u; i < 7u; ++i) {
+            SoundChannelCntSlot& slot = soundChannelCntSlots_[channel][i];
+            slot.sound = &sound;
+            slot.channel = channel;
+            slot.shift = partials[i].shift;
+            slot.fieldMask = partials[i].fieldMask;
+            add(base + partials[i].offset, partials[i].width, true, true,
+                &readSoundChannelCnt, &writeSoundChannelCnt, &slot);
+        }
+
+        add(base + 0x4u, MmioWidth::Word, false, true, nullptr,
+            &writeSoundChannelSad, &channelSlot);
+        add(base + 0x8u, MmioWidth::Halfword, false, true, nullptr,
+            &writeSoundChannelTimer, &channelSlot);
+        add(base + 0xAu, MmioWidth::Halfword, false, true, nullptr,
+            &writeSoundChannelLoop, &channelSlot);
+        add(base + 0xCu, MmioWidth::Word, false, true, nullptr,
+            &writeSoundChannelLength, &channelSlot);
+    }
+
+    // SOUNDCNT: 8-bit at +0/+1, 16-bit, and 32-bit (low half) accesses.
+    struct SoundCntSpec {
+        std::uint32_t offset;
+        MmioWidth width;
+        unsigned shift;
+        std::uint32_t fieldMask;
+    };
+    const SoundCntSpec cntSpecs[4] = {
+        {0x0u, MmioWidth::Halfword, 0u, 0xFFFFu},
+        {0x0u, MmioWidth::Word, 0u, 0xFFFFu},
+        {0x0u, MmioWidth::Byte, 0u, 0xFFu},
+        {0x1u, MmioWidth::Byte, 8u, 0xFFu},
+    };
+    for (unsigned i = 0u; i < 4u; ++i) {
+        SoundGlobalSlot& slot = soundCntFieldSlots_[i];
+        slot.sound = &sound;
+        slot.shift = cntSpecs[i].shift;
+        slot.fieldMask = cntSpecs[i].fieldMask;
+        add(audio::SoundUnit::kSoundCntAddress + cntSpecs[i].offset,
+            cntSpecs[i].width, true, true,
+            &readSoundCntField, &writeSoundCntField, &slot);
+    }
+
+    // SOUNDBIAS: documented 16-bit register, 32-bit low half also accepted.
+    soundBiasSlot_.sound = &sound;
+    add(audio::SoundUnit::kSoundBiasAddress, MmioWidth::Halfword, true, true,
+        &readSoundBias, &writeSoundBias, &soundBiasSlot_);
+    add(audio::SoundUnit::kSoundBiasAddress, MmioWidth::Word, true, true,
+        &readSoundBias, &writeSoundBias, &soundBiasSlot_);
+}
+
+void SystemBus::readSoundChannelCnt(const void* context, std::uint32_t& value) {
+    const SoundChannelCntSlot* slot =
+        static_cast<const SoundChannelCntSlot*>(context);
+    const std::uint32_t full = slot->sound->readChannelCnt(slot->channel);
+    value = (full >> slot->shift) & slot->fieldMask;
+}
+
+void SystemBus::writeSoundChannelCnt(void* context, std::uint32_t value) {
+    const SoundChannelCntSlot* slot =
+        static_cast<const SoundChannelCntSlot*>(context);
+    std::uint32_t full = slot->sound->readChannelCnt(slot->channel);
+    const std::uint32_t mask = slot->fieldMask << slot->shift;
+    full = (full & ~mask) | ((value & slot->fieldMask) << slot->shift);
+    slot->sound->writeChannelCnt(slot->channel, full);
+}
+
+void SystemBus::writeSoundChannelSad(void* context, std::uint32_t value) {
+    const SoundChannelSlot* slot = static_cast<const SoundChannelSlot*>(context);
+    slot->sound->writeChannelSad(slot->channel, value);
+}
+
+void SystemBus::writeSoundChannelTimer(void* context, std::uint32_t value) {
+    const SoundChannelSlot* slot = static_cast<const SoundChannelSlot*>(context);
+    slot->sound->writeChannelTimer(slot->channel,
+                                   static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::writeSoundChannelLoop(void* context, std::uint32_t value) {
+    const SoundChannelSlot* slot = static_cast<const SoundChannelSlot*>(context);
+    slot->sound->writeChannelLoop(slot->channel,
+                                  static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::writeSoundChannelLength(void* context, std::uint32_t value) {
+    const SoundChannelSlot* slot = static_cast<const SoundChannelSlot*>(context);
+    slot->sound->writeChannelLength(slot->channel, value);
+}
+
+void SystemBus::readSoundCntField(const void* context, std::uint32_t& value) {
+    const SoundGlobalSlot* slot = static_cast<const SoundGlobalSlot*>(context);
+    const std::uint32_t full = slot->sound->readSoundCnt();
+    value = (full >> slot->shift) & slot->fieldMask;
+}
+
+void SystemBus::writeSoundCntField(void* context, std::uint32_t value) {
+    const SoundGlobalSlot* slot = static_cast<const SoundGlobalSlot*>(context);
+    std::uint32_t full = slot->sound->readSoundCnt();
+    const std::uint32_t mask = slot->fieldMask << slot->shift;
+    full = (full & ~mask) | ((value & slot->fieldMask) << slot->shift);
+    slot->sound->writeSoundCnt(static_cast<std::uint16_t>(full));
+}
+
+void SystemBus::readSoundBias(const void* context, std::uint32_t& value) {
+    const SoundBiasSlot* slot = static_cast<const SoundBiasSlot*>(context);
+    value = slot->sound->readSoundBias();
+}
+
+void SystemBus::writeSoundBias(void* context, std::uint32_t value) {
+    const SoundBiasSlot* slot = static_cast<const SoundBiasSlot*>(context);
+    slot->sound->writeSoundBias(static_cast<std::uint16_t>(value));
 }
 
 bool SystemBus::fetch16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t& value) const {
