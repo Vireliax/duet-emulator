@@ -2,7 +2,7 @@
 
 Duet is an original, open-source Nintendo DS emulator, designed first for Android and built around a platform-independent C++17 core. Windows support is a future goal; it is not part of the current build scope.
 
-> **Status: CPU, memory, and DS system foundation (Milestone 6).** Duet cannot run games yet. The repository contains project documentation, a minimal Android shell, and a platform-independent C++17 core with an interpreter foundation for the ARM946E-S (ARM9) and ARM7TDMI (ARM7), all exception foundations (reset, undefined instruction, SWI, prefetch abort, data abort, IRQ, FIQ), ARM9 CP15 system control with TCMs and initial caches, BIOS vector mapping from user-supplied images, a shared memory bus (main RAM and WRAM), and the DS system infrastructure built so far: a deterministic master clock/scheduler, a validated MMIO bus, per-CPU interrupt controllers, hardware timers, keypad registers with a host input interface, four DMA channels per CPU with display-derived triggers, the shared IPC sync and FIFO block, and machine reset. There is no video, audio, game-card emulation, or bootable firmware yet, and no game runs.
+> **Status: CPU, memory, DS system, and initial graphics foundation (Milestone 7).** Duet cannot run games yet. The repository contains project documentation, a minimal Android shell, and a platform-independent C++17 core with an interpreter foundation for the ARM946E-S (ARM9) and ARM7TDMI (ARM7), all exception foundations (reset, undefined instruction, SWI, prefetch abort, data abort, IRQ, FIQ), ARM9 CP15 system control with TCMs and initial caches, BIOS vector mapping from user-supplied images, a shared memory bus (main RAM and WRAM), and the DS system infrastructure built so far: a deterministic master clock/scheduler, a validated MMIO bus, per-CPU interrupt controllers, hardware timers, keypad registers with a host input interface, four DMA channels per CPU with display-derived triggers, the shared IPC sync and FIFO block, and machine reset. Milestone 7 adds banked VRAM A-I, standard palettes and OAM, display timing with VCOUNT/DISPSTAT and VBlank/HBlank/VCount IRQs, an initial Engine A 2D software renderer (text backgrounds and normal tiled sprites), and a thin Android JNI frame-delivery adapter. Audio, game-card emulation, 3D and the deferred 2D graphics features, and bootable firmware are not implemented, and no game runs.
 
 ## Direction
 
@@ -16,7 +16,7 @@ Duet is an original, open-source Nintendo DS emulator, designed first for Androi
 
 ```text
 app/                    Minimal Android shell (Kotlin) with adaptive launcher icons
-native/                 Platform-neutral C++17 CPU, memory, and DS system core, Android JNI library, and host tests
+native/                 Platform-neutral C++17 CPU, memory, system, and video core, Android JNI library, and host tests
 docs/                   Architecture and performance policies
 scripts/                Release-note extraction
 .github/workflows/      Android CI and tagged-release workflows
@@ -27,7 +27,7 @@ CHANGELOG.md            Release history and unreleased changes
 
 The planned emulator modules and dependency rules are described in [docs/architecture.md](docs/architecture.md).
 
-## Emulator core (Milestones 1-6)
+## Emulator core (Milestones 1-7)
 
 The emulator core starts with a correctness-first interpreter, shared-bus, and system-infrastructure foundation used by both DS processors, selected with `CpuModel::Arm7Tdmi` or `CpuModel::Arm946eS`:
 
@@ -49,9 +49,10 @@ The emulator core starts with a correctness-first interpreter, shared-bus, and s
   - **Hardware timers:** four private up-counter timers per CPU at `0x04000100-0x0400010F` with 16-bit reload/control lanes and a 32-bit combined word, prescalers F/1, F/64, F/256, F/1024, cascade chaining (0→1→2→3 within a tick), start/stop, reload-on-overflow with period `0x10000 - reload`, exact chunked ticking without phase drift, and per-timer IRQ enable into `IF` bits 3-6 (Timer 0 masks the unused cascade bit).
   - **Keypad:** shared active-low `KEYINPUT` (`0x04000130`, writes accepted and ignored), private per-CPU `KEYCNT` (`0x04000132`, mask `0xC3FF`), a host input API (`setButton`/`setPressedMask`), and keypad IRQ evaluation into each CPU's `IF` bit 12.
   - **DMA and IPC (Milestone 6):** each CPU has four DMA channels at `0x040000B0-0x040000DF` (SAD/DAD/CNT word plus 16-bit CNT_L/CNT_H lanes) with documented count/address/control/trigger/IRQ fields, ARM9-only `DMA0FILL-DMA3FILL` at `0x040000E0-0x040000EF`, immediate and display-derived triggers (display-start, HBlank, VBlank from a minimal 355x263 timing generator), one unit per controller per tick, lower-index priority, repeat and pass IRQs, and transfers through `SystemBus` under the owning CPU (bus faults read zero/ignore writes). The shared `Ipc` block provides per-CPU 16-bit `IPCSYNC` and `IPCFIFOCNT` views at `0x04000180`/`0x04000184`, 32-bit write-only `IPCFIFOSEND` at `0x04000188`, 32-bit read-only `IPCFIFORECV` at `0x04100000`, two 16-word queues, disabled/full/empty/flush and error W1C behavior, and edge-triggered FIFO IRQs into `IF` bits 17-18 (IPC sync raises bit 16); FIFO IRQs use the existing masks and sync IRQs target the peer.
-  - **Reset:** `Machine::reset()` resets both CPUs, interrupt controllers, timer banks, DMA controllers, IPC state, keypad/KEYCNT, `WRAMCNT`, and the master-cycle counter while retaining RAM/WRAM contents, uploaded BIOS images, and internal attachments. `MemoryBus::reset()` clears only `WRAMCNT`.
+  - **Reset:** `Machine::reset()` resets both CPUs, interrupt controllers, timer banks, DMA controllers, IPC state, keypad/KEYCNT, `WRAMCNT`, the display controller, `VRAMCNT` mappings, and the master-cycle counter while retaining RAM/WRAM contents, VRAM/palette/OAM backing contents, uploaded BIOS images, the frame sink, and internal attachments. `MemoryBus::reset()` clears only `WRAMCNT`; `VideoMemory::reset()` clears only `VRAMCNT`.
+- **Graphics foundation (Milestone 7):** a platform-independent `duet::video` layer provides the nine VRAM banks A-I (656 KiB) with ARM9-only 8-bit `VRAMCNT` enable/mode/OFS controls, mapping to both engines' BG/OBJ windows, the ARM7 C/D work-RAM window, the LCDC fixed view, and ARM9/ARM7 CPU access rules; standard palette RAM (2 KiB mirrored, both engines' BG/OBJ palettes with BGR555 entries); and OAM for both engines (2 KiB mirrored). Overlapping bank mappings use deterministic OR-on-read/broadcast-on-write semantics, while prohibited modes/OFS and disabled banks are unmapped. `DisplayController` implements DISPCNT, BGxCNT, BGxHOFS/BGxVOFS, per-CPU DISPSTAT, shared VCOUNT, scanline/VBlank/HBlank timing, the 202..212 VCOUNT sync window, and VBlank/HBlank/VCount IRQ edges delivered through callbacks; M6 DMA display triggers and their edge cycles are unchanged. At line 192 the platform-neutral `Renderer` draws a completed 256x192 frame into a single reused ARGB8888 `FrameBuffer` and `Machine` synchronously delivers it to an optional `FrameSink`. The initial renderer supports Engine A text backgrounds (4bpp/8bpp, flips, palette banks, scrolling, all map sizes, BG modes 0-5 as text layers) and normal non-affine 4bpp/8bpp tiled sprites (1D/2D mapping, flips, palette banks, signed X, Y wrap) with priority/transparency composition and BGR555 conversion. Affine/bitmap/extended layers, Engine B rendering, blending, windows, mosaic, 3D, and per-scanline effects are deferred; see [docs/graphics.md](docs/graphics.md). The Android JNI adapter owns a `Machine`, receives completed frames as a `FrameSink`, and copies each frame once into a locked `ARGB_8888` Bitmap for the activity to present; Android headers and Bitmap handling stay outside the core.
 
-### Memory map (Milestones 5-6)
+### Memory map (Milestones 5-7)
 
 | Region | ARM9 | ARM7 | Notes |
 |---|---|---|---|
@@ -68,11 +69,15 @@ The emulator core starts with a correctness-first interpreter, shared-bus, and s
 | `DMA0FILL`-`DMA3FILL` | `0x040000E0`-`0x040000EF` | not accessible | ARM9-only 32-bit general-purpose DMA fill words. |
 | `IPCSYNC` / `IPCFIFOCNT` | `0x04000180` / `0x04000184` | same | Per-CPU 16-bit views of the shared IPC state. |
 | `IPCFIFOSEND` / `IPCFIFORECV` | `0x04000188` / `0x04100000` | same | Shared 16-word queues; SEND is 32-bit write-only, RECV is 32-bit read-only. |
-| `IME` / `IE` / `IF` | `0x04000208` / `0x04000210` / `0x04000214` | same | Per-CPU interrupt controller registers; `IME` 16/32-bit, `IE` and `IF` 32-bit; `IF` is write-1-to-clear; includes DMA bits 8-11 and IPC bits 16-18. |
+| `IME` / `IE` / `IF` | `0x04000208` / `0x04000210` / `0x04000214` | same | Per-CPU interrupt controller registers; `IME` 16/32-bit, `IE` and `IF` 32-bit; `IF` is write-1-to-clear; includes DMA bits 8-11, display bits 0-2, and IPC bits 16-18. |
+| `DISPCNT` / `BGxCNT` / `BGxHOFS` / `BGxVOFS` | Engine A `0x04000000-0x0400001F`; Engine B `0x04001000-0x0400101F` | same | Per-engine display registers: 32-bit DISPCNT and 16-bit BGxCNT/BGxHOFS/BGxVOFS. |
+| `DISPSTAT` / `VCOUNT` | `0x04000004` / `0x04000006` | same | DISPSTAT is per-CPU 16-bit (writable mask `0xFFB8`); VCOUNT is shared. |
+| `VRAMCNT` A-I / `VRAMSTAT` | `0x04000240-0x04000249` (A-I; `0x04000247` is `WRAMCNT`) | `0x04000240` (read-only `VRAMSTAT`) | ARM9-only 8-bit bank controls; ARM7 C/D work-RAM status bits. |
+| Palette / VRAM / OAM | Palette `0x05000000-0x05FFFFFF`; VRAM `0x06000000-0x06FFFFFF` (LCDC view `0x06800000-0x068A3FFF`); OAM `0x07000000-0x07FFFFFF` | C/D mode-2 window `0x06000000-0x0603FFFF` | 2 KiB palette/OAM mirroring; bank mapping, overlap, and 8/16/32-bit access rules are documented in [docs/graphics.md](docs/graphics.md). |
 
 `WRAMCNT` values `0–3` select ARM9 32 KiB / ARM7 0 KiB, ARM9 upper 16 KiB / ARM7 lower 16 KiB, ARM9 lower 16 KiB / ARM7 upper 16 KiB, or ARM9 0 KiB / ARM7 32 KiB. With 0 KiB the ARM7 shared window mirrors its private WRAM; on ARM9, `0x03800000–0x03FFFFFF` is part of the shared-WRAM window, not ARM7 private WRAM. The ARM9 TCMs and caches sit inside the ARM9 CPU in front of the bus and are not part of this map. Every other address is currently unmapped and produces a Prefetch or Data Abort; see [docs/architecture.md](docs/architecture.md) for the exact mapping, BIOS upload rules, and deliberate emulator choices.
 
-Not implemented yet: `SWP`/`SWPB`, saturation/DSP/media instructions, coprocessors other than CP15, cycle-accurate timing, `BIOSPROT`, palette/VRAM/OAM, video, audio, game-card and display IRQ sources (the minimal display counter only generates DMA trigger edges), game-card-dependent DMA triggers, the game-card interface, and any bootable firmware. Those arrive in later milestones. With user-supplied BIOS images the exception vectors and the timer/keypad/DMA/IPC system can run, but the APK still has no machine loop and cannot run games.
+Not implemented yet: `SWP`/`SWPB`, saturation/DSP/media instructions, coprocessors other than CP15, cycle-accurate timing, `BIOSPROT`, audio, game-card-dependent DMA triggers, game-card/audio/wireless IRQ sources, the game-card interface, 3D and the deferred 2D graphics features (Engine B output, affine/bitmap/extended backgrounds, affine/bitmap/semi-transparent OBJs, blending, windows, mosaic, extended palettes, VRAM/main-memory display, and per-scanline effects; see [docs/graphics.md](docs/graphics.md)), and any bootable firmware. With user-supplied BIOS images the exception vectors and the timer/keypad/DMA/IPC/display system can run, and the Android adapter can deliver completed frames, but the APK has no game loader or boot path and cannot run games.
 
 ## Running the host tests
 
@@ -84,7 +89,7 @@ cmake --build native/build/host --parallel
 ctest --test-dir native/build/host --output-on-failure
 ```
 
-This builds and runs the CPU, memory, CPU-memory, and system test executables (`duet_cpu_tests`, `duet_memory_tests`, `duet_cpu_memory_tests`, `duet_system_tests`). CI runs the same commands in the `cpu-tests` job on Linux before building the Android debug APK.
+This builds and runs the CPU, memory, CPU-memory, and system test executables (`duet_cpu_tests`, `duet_memory_tests`, `duet_cpu_memory_tests`, `duet_system_tests`). The system suite includes the Milestone 7 VRAM mapping, palette/OAM, display timing/IRQ, renderer pixel, and frame-delivery coverage. CI runs the same commands in the `cpu-tests` job on Linux before building the Android debug APK.
 
 ## Building the Android app
 

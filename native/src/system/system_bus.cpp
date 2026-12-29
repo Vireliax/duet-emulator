@@ -3,6 +3,8 @@
 namespace duet::system {
 
 SystemBus::SystemBus(memory::MemoryBus& memory,
+                     video::VideoMemory& videoMemory,
+                     video::DisplayController& display,
                      InterruptController& arm9Interrupts,
                      InterruptController& arm7Interrupts,
                      TimerBank& arm9Timers,
@@ -11,7 +13,8 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
                      DmaController& arm9Dma,
                      DmaController& arm7Dma,
                      Ipc& ipc)
-    : memory_(memory) {
+    : memory_(memory), videoMemory_(videoMemory) {
+    (void)display;
     addInterruptRegisters(arm9Interrupts, cpu::CpuModel::Arm946eS);
     addInterruptRegisters(arm7Interrupts, cpu::CpuModel::Arm7Tdmi);
     addTimerRegisters(arm9Timers, cpu::CpuModel::Arm946eS);
@@ -19,6 +22,8 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
     addDmaRegisters(arm9Dma, cpu::CpuModel::Arm946eS);
     addDmaRegisters(arm7Dma, cpu::CpuModel::Arm7Tdmi);
     addIpcRegisters(ipc);
+    addDisplayRegisters(display);
+    addVramControlRegisters(videoMemory);
 
     MmioRegister keyInput;
     keyInput.address = Keypad::kKeyInputAddress;
@@ -205,6 +210,174 @@ void SystemBus::addIpcRegisters(Ipc& ipc) {
     }
 }
 
+void SystemBus::addDisplayRegisters(video::DisplayController& display) {
+    auto add = [this](std::uint32_t address, MmioWidth width, std::uint8_t cpus,
+                      bool readable, bool writable, MmioReadHandler read,
+                      MmioWriteHandler write, void* context) {
+        MmioRegister reg;
+        reg.address = address;
+        reg.width = width;
+        reg.cpus = cpus;
+        reg.readable = readable;
+        reg.writable = writable;
+        reg.read = read;
+        reg.write = write;
+        reg.context = context;
+        mmio_.add(reg);
+    };
+
+    for (unsigned engine = 0u; engine < 2u; ++engine) {
+        dispCntSlots_[engine].display = &display;
+        dispCntSlots_[engine].engine = engine;
+        add(video::DisplayController::kDispCntAddress[engine], MmioWidth::Word,
+            kCpuArm9, true, true, &readDispCnt, &writeDispCnt,
+            &dispCntSlots_[engine]);
+
+        for (unsigned bg = 0u; bg < 4u; ++bg) {
+            const std::uint32_t cntAddress =
+                video::DisplayController::kBgCntBase[engine] + bg * 2u;
+            bgCntSlots_[engine][bg] = {&display, engine, bg};
+            add(cntAddress, MmioWidth::Halfword, kCpuArm9, true, true,
+                &readBgCnt, &writeBgCnt, &bgCntSlots_[engine][bg]);
+
+            const std::uint32_t hofsAddress =
+                video::DisplayController::kBgOffsetBase[engine] + bg * 4u;
+            bgHofsSlots_[engine][bg] = {&display, engine, bg};
+            add(hofsAddress, MmioWidth::Halfword, kCpuArm9, true, true,
+                &readBgHofs, &writeBgHofs, &bgHofsSlots_[engine][bg]);
+
+            const std::uint32_t vofsAddress = hofsAddress + 2u;
+            bgVofsSlots_[engine][bg] = {&display, engine, bg};
+            add(vofsAddress, MmioWidth::Halfword, kCpuArm9, true, true,
+                &readBgVofs, &writeBgVofs, &bgVofsSlots_[engine][bg]);
+        }
+    }
+
+    const cpu::CpuModel models[2] = {cpu::CpuModel::Arm946eS, cpu::CpuModel::Arm7Tdmi};
+    for (std::size_t slotIndex = 0u; slotIndex < 2u; ++slotIndex) {
+        dispStatSlots_[slotIndex].display = &display;
+        dispStatSlots_[slotIndex].cpu = models[slotIndex];
+        add(video::DisplayController::kDispStatAddress, MmioWidth::Halfword,
+            cpuBit(models[slotIndex]), true, true, &readDispStat, &writeDispStat,
+            &dispStatSlots_[slotIndex]);
+    }
+
+    add(video::DisplayController::kVCountAddress, MmioWidth::Halfword, kCpuBoth,
+        true, true, &readVCount, &writeVCount, &display);
+}
+
+void SystemBus::addVramControlRegisters(video::VideoMemory& videoMemory) {
+    auto add = [this](std::uint32_t address, MmioWidth width, std::uint8_t cpus,
+                      bool readable, bool writable, MmioReadHandler read,
+                      MmioWriteHandler write, void* context) {
+        MmioRegister reg;
+        reg.address = address;
+        reg.width = width;
+        reg.cpus = cpus;
+        reg.readable = readable;
+        reg.writable = writable;
+        reg.read = read;
+        reg.write = write;
+        reg.context = context;
+        mmio_.add(reg);
+    };
+
+    for (unsigned bank = 0u; bank < video::VideoMemory::kBankCount; ++bank) {
+        vramCntSlots_[bank].memory = &videoMemory;
+        vramCntSlots_[bank].bank = bank;
+        add(video::VideoMemory::kBankControlAddresses[bank], MmioWidth::Byte,
+            kCpuArm9, true, true, &readVramCnt, &writeVramCnt,
+            &vramCntSlots_[bank]);
+    }
+
+    // ARM7's VRAMSTAT shares address 0x04000240 with ARM9's VRAMCNT_A but is
+    // read-only; writes are accepted and ignored.
+    add(video::VideoMemory::kVramStatAddress, MmioWidth::Byte, kCpuArm7, true,
+        true, &readVramStat, &ignoreWrite, &videoMemory);
+}
+
+void SystemBus::readDispCnt(const void* context, std::uint32_t& value) {
+    const DisplayEngineSlot* slot = static_cast<const DisplayEngineSlot*>(context);
+    value = slot->display->readDispCnt(slot->engine);
+}
+
+void SystemBus::writeDispCnt(void* context, std::uint32_t value) {
+    DisplayEngineSlot* slot = static_cast<DisplayEngineSlot*>(context);
+    slot->display->writeDispCnt(slot->engine, value);
+}
+
+void SystemBus::readBgCnt(const void* context, std::uint32_t& value) {
+    const DisplayBgSlot* slot = static_cast<const DisplayBgSlot*>(context);
+    value = slot->display->readBgCnt(slot->engine, slot->bg);
+}
+
+void SystemBus::writeBgCnt(void* context, std::uint32_t value) {
+    DisplayBgSlot* slot = static_cast<DisplayBgSlot*>(context);
+    slot->display->writeBgCnt(slot->engine, slot->bg,
+                              static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readBgHofs(const void* context, std::uint32_t& value) {
+    const DisplayBgSlot* slot = static_cast<const DisplayBgSlot*>(context);
+    value = slot->display->readBgHOffset(slot->engine, slot->bg);
+}
+
+void SystemBus::writeBgHofs(void* context, std::uint32_t value) {
+    DisplayBgSlot* slot = static_cast<DisplayBgSlot*>(context);
+    slot->display->writeBgHOffset(slot->engine, slot->bg,
+                                  static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readBgVofs(const void* context, std::uint32_t& value) {
+    const DisplayBgSlot* slot = static_cast<const DisplayBgSlot*>(context);
+    value = slot->display->readBgVOffset(slot->engine, slot->bg);
+}
+
+void SystemBus::writeBgVofs(void* context, std::uint32_t value) {
+    DisplayBgSlot* slot = static_cast<DisplayBgSlot*>(context);
+    slot->display->writeBgVOffset(slot->engine, slot->bg,
+                                  static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readDispStat(const void* context, std::uint32_t& value) {
+    const DisplayStatSlot* slot = static_cast<const DisplayStatSlot*>(context);
+    value = slot->display->readDispStat(slot->cpu);
+}
+
+void SystemBus::writeDispStat(void* context, std::uint32_t value) {
+    DisplayStatSlot* slot = static_cast<DisplayStatSlot*>(context);
+    slot->display->writeDispStat(slot->cpu, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readVCount(const void* context, std::uint32_t& value) {
+    const video::DisplayController* display =
+        static_cast<const video::DisplayController*>(context);
+    value = display->readVCount();
+}
+
+void SystemBus::writeVCount(void* context, std::uint32_t value) {
+    video::DisplayController* display =
+        static_cast<video::DisplayController*>(context);
+    display->writeVCount(static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readVramCnt(const void* context, std::uint32_t& value) {
+    const VramControlSlot* slot = static_cast<const VramControlSlot*>(context);
+    value = slot->memory->readBankControl(slot->bank);
+}
+
+void SystemBus::writeVramCnt(void* context, std::uint32_t value) {
+    VramControlSlot* slot = static_cast<VramControlSlot*>(context);
+    slot->memory->writeBankControl(slot->bank,
+                                   static_cast<std::uint8_t>(value));
+}
+
+void SystemBus::readVramStat(const void* context, std::uint32_t& value) {
+    const video::VideoMemory* memory =
+        static_cast<const video::VideoMemory*>(context);
+    value = memory->vramStat();
+}
+
 void SystemBus::readIme(const void* context, std::uint32_t& value) {
     value = static_cast<const InterruptController*>(context)->readIme();
 }
@@ -369,10 +542,16 @@ void SystemBus::readIpcFifoRecv(const void* context, std::uint32_t& value) {
 }
 
 bool SystemBus::fetch16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t& value) const {
+    if (videoMemory_.read16(cpu, address, value)) {
+        return true;
+    }
     return memory_.fetch16(cpu, address, value);
 }
 
 bool SystemBus::fetch32(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t& value) const {
+    if (videoMemory_.read32(cpu, address, value)) {
+        return true;
+    }
     return memory_.fetch32(cpu, address, value);
 }
 
@@ -380,6 +559,9 @@ bool SystemBus::read8(cpu::CpuModel cpu, std::uint32_t address, std::uint8_t& va
     std::uint32_t result = 0u;
     if (mmio_.read(address, MmioWidth::Byte, cpu, result)) {
         value = static_cast<std::uint8_t>(result);
+        return true;
+    }
+    if (videoMemory_.read8(cpu, address, value)) {
         return true;
     }
     return memory_.read8(cpu, address, value);
@@ -391,6 +573,9 @@ bool SystemBus::read16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t& 
         value = static_cast<std::uint16_t>(result);
         return true;
     }
+    if (videoMemory_.read16(cpu, address, value)) {
+        return true;
+    }
     return memory_.read16(cpu, address, value);
 }
 
@@ -400,11 +585,17 @@ bool SystemBus::read32(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t& 
         value = result;
         return true;
     }
+    if (videoMemory_.read32(cpu, address, value)) {
+        return true;
+    }
     return memory_.read32(cpu, address, value);
 }
 
 bool SystemBus::write8(cpu::CpuModel cpu, std::uint32_t address, std::uint8_t value) {
     if (mmio_.write(address, MmioWidth::Byte, cpu, value)) {
+        return true;
+    }
+    if (videoMemory_.write8(cpu, address, value)) {
         return true;
     }
     return memory_.write8(cpu, address, value);
@@ -414,11 +605,17 @@ bool SystemBus::write16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t 
     if (mmio_.write(address, MmioWidth::Halfword, cpu, value)) {
         return true;
     }
+    if (videoMemory_.write16(cpu, address, value)) {
+        return true;
+    }
     return memory_.write16(cpu, address, value);
 }
 
 bool SystemBus::write32(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t value) {
     if (mmio_.write(address, MmioWidth::Word, cpu, value)) {
+        return true;
+    }
+    if (videoMemory_.write32(cpu, address, value)) {
         return true;
     }
     return memory_.write32(cpu, address, value);

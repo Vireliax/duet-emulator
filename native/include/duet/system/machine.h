@@ -10,6 +10,10 @@
 #include "duet/system/keypad.h"
 #include "duet/system/system_bus.h"
 #include "duet/system/timers.h"
+#include "duet/video/display.h"
+#include "duet/video/frame_buffer.h"
+#include "duet/video/renderer.h"
+#include "duet/video/video_memory.h"
 
 namespace duet::system {
 
@@ -28,13 +32,18 @@ namespace duet::system {
 // timing model: instructions do not consume memory wait states or multi-cycle
 // latencies.
 //
-// The minimal display timing exists only to generate DMA trigger edges, not
-// to draw anything: 355 dots per line at 6 master cycles per dot (2130
+// The display counter is 355 dots per line at 6 master cycles per dot (2130
 // cycles/line), 192 visible lines followed by 71 blank lines (263 lines,
-// 560190 cycles per frame). HBlank triggers at dot 256 of visible lines
-// (0-191), display-start at dot 0 of scanlines 2-193 inclusive, and VBlank at
-// the start of line 192. These are edges, so a channel armed just after an
-// edge waits for the next one.
+// 560190 cycles per frame). It drives both the M6 display-derived DMA trigger
+// edges and the M7 DisplayController/VCOUNT/DISPSTAT state, and at the start
+// of VBlank (line 192, dot 0) the platform-neutral Renderer draws one
+// completed 256x192 frame into the single reused FrameBuffer and, if set,
+// delivers it synchronously to the registered FrameSink. HBlank DMA triggers
+// at dot 256 of visible lines (cycle 1536); the DISPSTAT HBlank flag/IRQ edge
+// is at cycle 1606 of every line. Display-start DMA triggers at dot 0 of
+// scanlines 2-193 inclusive, and VBlank DMA triggers at the start of line
+// 192. These are edges, so a channel armed just after an edge waits for the
+// next one.
 class Machine {
 public:
     static constexpr std::uint32_t kMasterClockHz = 33513982u;
@@ -97,6 +106,23 @@ public:
     SystemBus& bus() noexcept { return bus_; }
     const SystemBus& bus() const noexcept { return bus_; }
 
+    video::VideoMemory& videoMemory() noexcept { return videoMemory_; }
+    const video::VideoMemory& videoMemory() const noexcept { return videoMemory_; }
+
+    video::DisplayController& display() noexcept { return display_; }
+    const video::DisplayController& display() const noexcept { return display_; }
+
+    video::Renderer& renderer() noexcept { return renderer_; }
+    const video::Renderer& renderer() const noexcept { return renderer_; }
+
+    video::FrameBuffer& frameBuffer() noexcept { return frameBuffer_; }
+    const video::FrameBuffer& frameBuffer() const noexcept { return frameBuffer_; }
+
+    // Registers a non-owning frame sink. Passing nullptr disables delivery.
+    // The sink is retained across reset().
+    void setFrameSink(video::FrameSink* sink) noexcept { frameSink_ = sink; }
+    video::FrameSink* frameSink() const noexcept { return frameSink_; }
+
     // Number of master ticks executed since construction or the last reset().
     std::uint64_t masterCycles() const noexcept { return masterCycles_; }
 
@@ -116,6 +142,11 @@ private:
     cpu::Cpu arm9_;
     cpu::Cpu arm7_;
     memory::MemoryBus memory_;
+    video::VideoMemory videoMemory_;
+    video::DisplayController display_;
+    video::Renderer renderer_;
+    video::FrameBuffer frameBuffer_;
+    video::FrameSink* frameSink_ = nullptr;
     InterruptController arm9Interrupts_;
     InterruptController arm7Interrupts_;
     TimerBank arm9Timers_;

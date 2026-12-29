@@ -31,9 +31,21 @@ target_include_directories(duet_memory PUBLIC include)
 target_compile_options(duet_memory PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(duet_memory PUBLIC duet_cpu)
 
+# Platform-neutral video core: bankable VRAM, standard palettes, OAM, display
+# registers and timing state, and the 2D software renderer. It has no
+# Android, JNI, or system-layer dependencies.
+add_library(duet_video STATIC
+    src/video/display.cpp
+    src/video/renderer.cpp
+    src/video/video_memory.cpp
+)
+target_include_directories(duet_video PUBLIC include)
+target_compile_options(duet_video PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(duet_video PUBLIC duet_cpu)
+
 # Platform-neutral system infrastructure: MMIO register table, interrupt
 # controllers, timers, keypad, DMA, IPC, system bus, and the deterministic
-# machine scheduler. Depends only on the CPU and memory libraries.
+# machine scheduler. Depends only on the CPU, memory, and video libraries.
 add_library(duet_system STATIC
     src/system/dma.cpp
     src/system/interrupt_controller.cpp
@@ -46,11 +58,12 @@ add_library(duet_system STATIC
 )
 target_include_directories(duet_system PUBLIC include)
 target_compile_options(duet_system PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(duet_system PUBLIC duet_memory duet_cpu)
+target_link_libraries(duet_system PUBLIC duet_memory duet_video duet_cpu)
 
-# Android JNI library. The CPU core, memory bus, and system layer are linked
-# in so the app build compiles and links the real implementation, even though
-# no JNI entry point runs them yet.
+# Android JNI library. The CPU, memory, video, and system libraries are linked
+# in so the Android adapter can own a Machine and receive completed frames.
+# jnigraphics provides AndroidBitmap_lockPixels for copying straight into the
+# caller's ARGB_8888 Bitmap.
 if(ANDROID)
     add_library(duet_core SHARED
         src/jni.cpp
@@ -59,7 +72,7 @@ if(ANDROID)
     target_include_directories(duet_core PRIVATE include)
     target_compile_definitions(duet_core PRIVATE "DUET_VERSION=\"${DUET_VERSION}\"")
     target_compile_options(duet_core PRIVATE -Wall -Wextra -Wpedantic)
-    target_link_libraries(duet_core PRIVATE duet_cpu duet_memory duet_system log)
+    target_link_libraries(duet_core PRIVATE duet_cpu duet_memory duet_video duet_system jnigraphics log)
 endif()
 
 if(DUET_BUILD_TESTS AND NOT ANDROID)
@@ -81,7 +94,7 @@ if(DUET_BUILD_TESTS AND NOT ANDROID)
     add_test(NAME duet_cpu_memory_tests COMMAND duet_cpu_memory_tests)
 
     add_executable(duet_system_tests tests/system_tests.cpp)
-    target_link_libraries(duet_system_tests PRIVATE duet_system duet_memory duet_cpu)
+    target_link_libraries(duet_system_tests PRIVATE duet_system duet_memory duet_video duet_cpu)
     target_compile_options(duet_system_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME duet_system_tests COMMAND duet_system_tests)
 endif()

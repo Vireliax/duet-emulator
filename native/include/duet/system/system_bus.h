@@ -10,6 +10,8 @@
 #include "duet/system/keypad.h"
 #include "duet/system/mmio_bus.h"
 #include "duet/system/timers.h"
+#include "duet/video/display.h"
+#include "duet/video/video_memory.h"
 
 namespace duet::system {
 
@@ -18,6 +20,16 @@ namespace duet::system {
 //
 // The implemented register set is:
 //
+//   0x04000000             DISPCNT Engine A, ARM9, 32-bit read/write
+//   0x04001000             DISPCNT Engine B, ARM9, 32-bit read/write
+//   0x04000004             DISPSTAT, per-CPU 16-bit view (status IRQs)
+//   0x04000006             VCOUNT, shared 16-bit read/write (sync window)
+//   0x04000008-0x0400000F  BG0CNT-BG3CNT Engine A, ARM9, 16-bit
+//   0x04000010-0x0400001F  BG0HOFS/BG0VOFS..BG3HOFS/BG3VOFS Engine A, ARM9
+//   0x04001008-0x0400101F  Engine B BGxCNT and BGxHOFS/BGxVOFS, ARM9
+//   0x04000240-0x04000246  VRAMCNT A-G, ARM9, 8-bit read/write
+//   0x04000248-0x04000249  VRAMCNT H-I, ARM9, 8-bit read/write
+//   0x04000240             VRAMSTAT, ARM7, 8-bit read-only (writes ignored)
 //   0x040000B0-0x040000DF  DMA0-DMA3, per CPU, SAD/DAD/CNT word and
 //                           CNT_L/CNT_H halfword lanes
 //   0x040000E0-0x040000EF  DMA0FILL-DMA3FILL, ARM9 only, 32-bit
@@ -40,6 +52,8 @@ namespace duet::system {
 class SystemBus final : public cpu::Bus {
 public:
     SystemBus(memory::MemoryBus& memory,
+              video::VideoMemory& videoMemory,
+              video::DisplayController& display,
               InterruptController& arm9Interrupts,
               InterruptController& arm7Interrupts,
               TimerBank& arm9Timers,
@@ -56,6 +70,8 @@ public:
     const MmioBus& mmio() const noexcept { return mmio_; }
     memory::MemoryBus& memory() noexcept { return memory_; }
     const memory::MemoryBus& memory() const noexcept { return memory_; }
+    video::VideoMemory& videoMemory() noexcept { return videoMemory_; }
+    const video::VideoMemory& videoMemory() const noexcept { return videoMemory_; }
 
     bool fetch16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t& value) const override;
     bool fetch32(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t& value) const override;
@@ -89,10 +105,33 @@ private:
         cpu::CpuModel cpu = cpu::CpuModel::Arm7Tdmi;
     };
 
+    struct DisplayEngineSlot {
+        video::DisplayController* display = nullptr;
+        unsigned engine = 0u;
+    };
+
+    struct DisplayBgSlot {
+        video::DisplayController* display = nullptr;
+        unsigned engine = 0u;
+        unsigned bg = 0u;
+    };
+
+    struct DisplayStatSlot {
+        video::DisplayController* display = nullptr;
+        cpu::CpuModel cpu = cpu::CpuModel::Arm7Tdmi;
+    };
+
+    struct VramControlSlot {
+        video::VideoMemory* memory = nullptr;
+        unsigned bank = 0u;
+    };
+
     void addInterruptRegisters(InterruptController& controller, cpu::CpuModel cpu);
     void addTimerRegisters(TimerBank& bank, cpu::CpuModel cpu);
     void addDmaRegisters(DmaController& controller, cpu::CpuModel cpu);
     void addIpcRegisters(Ipc& ipc);
+    void addDisplayRegisters(video::DisplayController& display);
+    void addVramControlRegisters(video::VideoMemory& videoMemory);
 
     // MMIO handlers. Register handlers never fail.
     static void readIme(const void* context, std::uint32_t& value);
@@ -134,12 +173,35 @@ private:
     static void writeIpcFifoSend(void* context, std::uint32_t value);
     static void readIpcFifoRecv(const void* context, std::uint32_t& value);
 
+    static void readDispCnt(const void* context, std::uint32_t& value);
+    static void writeDispCnt(void* context, std::uint32_t value);
+    static void readBgCnt(const void* context, std::uint32_t& value);
+    static void writeBgCnt(void* context, std::uint32_t value);
+    static void readBgHofs(const void* context, std::uint32_t& value);
+    static void writeBgHofs(void* context, std::uint32_t value);
+    static void readBgVofs(const void* context, std::uint32_t& value);
+    static void writeBgVofs(void* context, std::uint32_t value);
+    static void readDispStat(const void* context, std::uint32_t& value);
+    static void writeDispStat(void* context, std::uint32_t value);
+    static void readVCount(const void* context, std::uint32_t& value);
+    static void writeVCount(void* context, std::uint32_t value);
+    static void readVramCnt(const void* context, std::uint32_t& value);
+    static void writeVramCnt(void* context, std::uint32_t value);
+    static void readVramStat(const void* context, std::uint32_t& value);
+
     memory::MemoryBus& memory_;
+    video::VideoMemory& videoMemory_;
     MmioBus mmio_;
     TimerSlot timerSlots_[2][TimerBank::kTimerCount]{};
     KeyCntSlot keyCntSlots_[2]{};
     DmaSlot dmaSlots_[2][DmaController::kChannelCount]{};
     IpcSlot ipcSlots_[2]{};
+    DisplayEngineSlot dispCntSlots_[2]{};
+    DisplayBgSlot bgCntSlots_[2][4]{};
+    DisplayBgSlot bgHofsSlots_[2][4]{};
+    DisplayBgSlot bgVofsSlots_[2][4]{};
+    DisplayStatSlot dispStatSlots_[2]{};
+    VramControlSlot vramCntSlots_[video::VideoMemory::kBankCount]{};
 };
 
 }  // namespace duet::system

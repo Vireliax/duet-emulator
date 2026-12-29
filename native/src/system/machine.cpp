@@ -2,6 +2,14 @@
 
 namespace duet::system {
 
+namespace {
+
+void raiseDisplayIrq(void* context, std::uint16_t irqBits) noexcept {
+    static_cast<InterruptController*>(context)->raise(irqBits);
+}
+
+}  // namespace
+
 Machine::Machine()
     : arm9_(cpu::CpuModel::Arm946eS),
       arm7_(cpu::CpuModel::Arm7Tdmi),
@@ -9,8 +17,10 @@ Machine::Machine()
       arm7Interrupts_(cpu::CpuModel::Arm7Tdmi),
       arm9Dma_(cpu::CpuModel::Arm946eS),
       arm7Dma_(cpu::CpuModel::Arm7Tdmi),
-      bus_(memory_, arm9Interrupts_, arm7Interrupts_, arm9Timers_, arm7Timers_,
-           keypad_, arm9Dma_, arm7Dma_, ipc_) {
+      bus_(memory_, videoMemory_, display_, arm9Interrupts_, arm7Interrupts_,
+           arm9Timers_, arm7Timers_, keypad_, arm9Dma_, arm7Dma_, ipc_) {
+    display_.attachIrqSinks(&raiseDisplayIrq, &arm9Interrupts_, &raiseDisplayIrq,
+                            &arm7Interrupts_);
     arm9Interrupts_.attach(&arm9_);
     arm7Interrupts_.attach(&arm7_);
     arm9Timers_.attach(&arm9Interrupts_);
@@ -38,6 +48,8 @@ void Machine::reset() {
     ipc_.reset();
     keypad_.reset();
     memory_.reset();
+    display_.reset();
+    videoMemory_.reset();
     masterCycles_ = 0u;
 }
 
@@ -60,6 +72,23 @@ void Machine::serviceDisplayTriggers(std::uint64_t cycle) noexcept {
     } else if (line == kDisplayVisibleLines && lineCycle == 0u) {
         arm9Dma_.trigger(DmaController::Trigger::VBlank, cycle);
         arm7Dma_.trigger(DmaController::Trigger::VBlank, cycle);
+    }
+
+    // Display state: line-start events (VCOUNT, VBlank/VCount flags and IRQs)
+    // on cycle 0 of every physical line, HBlank flag/IRQ at cycle 1606 of
+    // every line. Frame rendering/delivery happens at the VBlank edge after
+    // the M6 DMA triggers and line-start update so the frame reflects the
+    // completed visible period.
+    if (lineCycle == 0u) {
+        display_.lineStart(line);
+        if (line == kDisplayVisibleLines) {
+            renderer_.render(videoMemory_, display_, frameBuffer_);
+            if (frameSink_ != nullptr) {
+                frameSink_->onFrame(frameBuffer_);
+            }
+        }
+    } else if (lineCycle == video::DisplayController::kHBlankFlagCycle) {
+        display_.hblankStart();
     }
 }
 
