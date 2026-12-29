@@ -45,6 +45,8 @@ public:
     static constexpr unsigned kIpcSyncBit = 16u;
     static constexpr unsigned kIpcSendEmptyBit = 17u;
     static constexpr unsigned kIpcRecvNotEmptyBit = 18u;
+    static constexpr unsigned kGameCardTransferBit = 19u;
+    static constexpr unsigned kGameCardIreqMcBit = 20u;
     static constexpr unsigned kDmaBit(unsigned channel) noexcept {
         return kDma0Bit + channel;
     }

@@ -24,9 +24,11 @@ namespace duet::system {
 //
 // Clock model: one master tick is one 33.513982 MHz cycle (the bus clock and
 // the timer clock for both CPUs). On every tick both timer banks advance by
-// one cycle, display-derived DMA trigger edges are evaluated, both DMA
-// controllers advance, then the CPUs receive instruction slots in the fixed
-// order ARM9, ARM7, ARM9: two ARM9 slots and one ARM7 slot per master tick,
+// one cycle, the Game Card controller advances (completing due SPI bytes,
+// producing due FIFO words and zero-length completions), cartridge DMA
+// requests are raised when card data is ready, display-derived DMA trigger
+// edges are evaluated, both DMA controllers advance, then the CPUs receive
+// instruction slots in the fixed order ARM9, ARM7, ARM9: two ARM9 slots and one ARM7 slot per master tick,
 // which matches the 2:1 ARM9:ARM7 core clock ratio when each instruction is
 // given one core-clock slot. A CPU with a pending/active DMA pass is skipped
 // in that tick. This is a deterministic interleaving, not a cycle-accurate
@@ -76,9 +78,10 @@ public:
     Machine& operator=(Machine&&) = delete;
 
     // Resets both CPUs, interrupt controllers, timer banks, DMA controllers,
-    // IPC state, keypad input and KEYCNT, WRAMCNT, and the master clock. Main
-    // RAM, WRAM backing contents, host-uploaded BIOS images, and attachments
-    // are retained.
+    // IPC state, keypad input and KEYCNT, WRAMCNT, the Game Card controller
+    // registers/protocol state, and the master clock. Main RAM, WRAM backing
+    // contents, host-uploaded BIOS images, attachments, the mounted cartridge
+    // and a loaded user key table are retained.
     void reset();
 
     cpu::Cpu& arm9() noexcept { return arm9_; }
@@ -133,6 +136,9 @@ public:
     audio::SoundUnit& audio() noexcept { return audio_; }
     const audio::SoundUnit& audio() const noexcept { return audio_; }
 
+    cart::GameCardController& gameCard() noexcept { return gameCard_; }
+    const cart::GameCardController& gameCard() const noexcept { return gameCard_; }
+
     // Registers a non-owning audio sink. Passing nullptr disables delivery.
     // The sink is retained across reset().
     void setAudioSink(audio::AudioSink* sink) noexcept { audio_.setSink(sink); }
@@ -171,6 +177,7 @@ private:
     Ipc ipc_;
     Keypad keypad_;
     audio::SoundUnit audio_;
+    cart::GameCardController gameCard_;
     SystemBus bus_;
     std::uint64_t masterCycles_ = 0u;
 };

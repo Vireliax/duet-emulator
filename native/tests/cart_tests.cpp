@@ -1,0 +1,1661 @@
+#include "duet/cart/game_card.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <vector>
+
+#include "duet/cart/cartridge.h"
+#include "test_support.h"
+
+namespace {
+
+using duet::cart::BackupMemory;
+using duet::cart::Cartridge;
+using duet::cart::GameCardController;
+using duet::cart::RomImage;
+
+struct IrqEvent {
+    unsigned slot;
+    unsigned bit;
+};
+
+const std::array<std::uint8_t, GameCardController::kKeyTableSize>& syntheticKeyTable() {
+    static const std::array<std::uint8_t, GameCardController::kKeyTableSize> table = [] {
+        std::array<std::uint8_t, GameCardController::kKeyTableSize> t{};
+        for (std::size_t i = 0u; i < t.size(); ++i) {
+            t[i] = static_cast<std::uint8_t>(
+                (i * 73u + (i >> 8) * 19u + 5u) & 0xFFu);
+        }
+        return t;
+    }();
+    return table;
+}
+
+void fillSyntheticRom(std::vector<std::uint8_t>& rom, std::size_t size = 0x10000u) {
+    rom.resize(size);
+    for (std::size_t i = 0u; i < size; ++i) {
+        rom[i] = static_cast<std::uint8_t>(
+            (i * 29u + (i >> 8) * 7u + 3u) & 0xFFu);
+    }
+    if (size > 0x14u) {
+        rom[0x0C] = 0x41u;  // "ABCD" gamecode
+        rom[0x0D] = 0x42u;
+        rom[0x0Eu] = 0x43u;
+        rom[0x0Fu] = 0x44u;
+        rom[0x13] = 0x05u;  // seed table index 5 -> 0x8F
+    }
+    if (size > 0x64u) {
+        rom[0x60] = 0x78u;  // chip ID 0x12345678
+        rom[0x61] = 0x56u;
+        rom[0x62] = 0x34u;
+        rom[0x63] = 0x12u;
+    }
+}
+
+std::uint32_t romWord(const std::vector<std::uint8_t>& rom, std::size_t offset) {
+    std::uint32_t value = 0u;
+    for (unsigned b = 0u; b < 4u; ++b) {
+        const std::size_t index = offset + b;
+        const std::uint8_t byte = index < rom.size() ? rom[index] : 0xFFu;
+        value |= static_cast<std::uint32_t>(byte) << (b * 8u);
+    }
+    return value;
+}
+
+class FakeBackup final : public BackupMemory {
+public:
+    int resets = 0;
+    bool selected = false;
+    std::vector<bool> selectLog;
+    std::vector<std::uint8_t> transfers;
+    std::uint8_t responseXor = 0xAAu;
+
+    void reset() noexcept override {
+        ++resets;
+        selected = false;
+    }
+
+    void setChipSelect(bool value) noexcept override {
+        selected = value;
+        selectLog.push_back(value);
+    }
+
+    std::uint8_t transfer(std::uint8_t out) noexcept override {
+        transfers.push_back(out);
+        return static_cast<std::uint8_t>(out ^ responseXor);
+    }
+};
+
+class TestCartridge final : public Cartridge {
+public:
+    std::vector<std::uint8_t> rom;
+    FakeBackup backup;
+    bool hasBackup = true;
+    int resets = 0;
+
+    std::uint32_t size() const noexcept override {
+        return static_cast<std::uint32_t>(rom.size());
+    }
+
+    std::uint8_t readByte(std::uint32_t offset) const noexcept override {
+        if (offset >= rom.size()) {
+            return 0xFFu;
+        }
+        return rom[offset];
+    }
+
+    std::uint32_t chipId() const noexcept override {
+        if (rom.size() < 0x64u) {
+            return 0xFFFFFFFFu;
+        }
+        return romWord(rom, 0x60u);
+    }
+
+    void reset() noexcept override { ++resets; }
+
+    BackupMemory* backupMemory() noexcept override {
+        return hasBackup ? &backup : nullptr;
+    }
+};
+
+struct Harness {
+    GameCardController gc;
+    TestCartridge cart;
+    std::uint64_t now = 0u;
+    std::vector<IrqEvent> events;
+
+    explicit Harness(bool withTable = true) {
+        fillSyntheticRom(cart.rom);
+        gc.attachIrq(&Harness::irqCallback, this);
+        if (withTable) {
+            const auto& table = syntheticKeyTable();
+            DUET_CHECK(gc.loadKeyTable(table.data(), table.size()));
+        }
+        gc.tick(0u);
+        gc.mount(&cart);
+        events.clear();
+    }
+
+    static void irqCallback(void* context, unsigned slot, unsigned bit) {
+        static_cast<Harness*>(context)->events.push_back({slot, bit});
+    }
+
+    void tick() {
+        ++now;
+        gc.tick(now);
+    }
+
+    void runTo(std::uint64_t target) {
+        while (now < target) {
+            tick();
+        }
+    }
+};
+
+void resetController(Harness& h) {
+    h.gc.reset();
+    h.now = 0u;
+    h.gc.tick(0u);
+    h.events.clear();
+}
+
+bool waitReady(Harness& h, unsigned slot, std::uint32_t maxCycles = 2000000u) {
+    const std::uint64_t limit = h.now + maxCycles;
+    while (!h.gc.dataReady(slot)) {
+        if (h.now >= limit) {
+            return false;
+        }
+        h.tick();
+    }
+    return true;
+}
+
+std::uint32_t takeWord(Harness& h, unsigned slot, std::uint32_t maxCycles = 2000000u) {
+    if (!waitReady(h, slot, maxCycles)) {
+        DUET_CHECK(false);
+        return 0u;
+    }
+    return h.gc.readData(slot);
+}
+
+void skipWords(Harness& h, unsigned slot, unsigned count) {
+    for (unsigned i = 0u; i < count; ++i) {
+        (void)takeWord(h, slot);
+    }
+}
+
+void programCommand(Harness& h, unsigned slot,
+                    const std::array<std::uint8_t, 8>& command) {
+    for (unsigned i = 0u; i < 8u; ++i) {
+        h.gc.writeCommand(slot, i, command[i]);
+    }
+}
+
+const std::array<std::uint8_t, 8> kCmdHeaderZero = {0x00u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+const std::array<std::uint8_t, 8> kCmd9F = {0x9Fu, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+const std::array<std::uint8_t, 8> kCmd90 = {0x90u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+const std::array<std::uint8_t, 8> kCmd3C = {0x3Cu, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+const std::array<std::uint8_t, 8> kCmdB8 = {0xB8u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+
+const std::array<std::uint8_t, 8> kCipher1x = {0x1Du, 0x22u, 0xBFu, 0xB0u,
+                                               0x7Cu, 0xBCu, 0x99u, 0xBCu};
+const std::array<std::uint8_t, 8> kCipher2x = {0x3Cu, 0x3Fu, 0x04u, 0x60u,
+                                               0x57u, 0xEFu, 0x38u, 0x01u};
+const std::array<std::uint8_t, 8> kCipher4x = {0x35u, 0x17u, 0xF4u, 0x7Au,
+                                               0x05u, 0x50u, 0x46u, 0xD9u};
+const std::array<std::uint8_t, 8> kCipher6x = {0xA7u, 0x53u, 0xBBu, 0x4Bu,
+                                               0xE7u, 0x31u, 0x2Du, 0x5Au};
+const std::array<std::uint8_t, 8> kCipherAx = {0xC5u, 0x56u, 0x8Cu, 0x7Au,
+                                               0xFCu, 0x22u, 0x16u, 0x28u};
+const std::array<std::uint8_t, 8> kCipherBad = {0xA9u, 0x9Fu, 0x7Fu, 0x9Cu,
+                                                0x8Au, 0x59u, 0xBEu, 0x53u};
+
+void enterKey1(Harness& h) {
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd3C);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u);  // length 0, due at 40
+    h.runTo(40u);
+    DUET_CHECK(!h.gc.transferBusy());
+}
+
+void startKey1Command(Harness& h, const std::array<std::uint8_t, 8>& command,
+                      std::uint32_t blockSize, std::uint32_t flags = 0u) {
+    programCommand(h, 0u, command);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u |
+                              (blockSize << 24u) | flags);
+}
+
+void enterKey2(Harness& h) {
+    enterKey1(h);
+    startKey1Command(h, kCipher4x, 4u);
+    for (unsigned k = 0u; k < 1024u; ++k) {
+        const std::uint32_t word = takeWord(h, 0u);
+        if (k == 0u) {
+            DUET_CHECK(word == 0x813AC5FFu);
+        } else if (k == 580u) {
+            DUET_CHECK(word == 0x7E954BAFu);
+        } else if (k == 581u) {
+            DUET_CHECK(word == 0x22F134A9u);
+        }
+    }
+    DUET_CHECK(!h.gc.transferBusy());
+}
+
+void startKey2Command(Harness& h, const std::array<std::uint8_t, 8>& command,
+                      std::uint32_t blockSize, std::uint32_t flags = 0u) {
+    programCommand(h, 0u, command);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u |
+                              (blockSize << 24u) | flags);
+}
+
+// ---------------------------------------------------------------------------
+
+void testRomImageAndCartridge() {
+    RomImage image;
+    DUET_CHECK(image.size() == 0u);
+    DUET_CHECK(image.data() == nullptr);
+    DUET_CHECK(image.readByte(0u) == 0xFFu);
+    DUET_CHECK(image.chipId() == 0xFFFFFFFFu);
+    DUET_CHECK(image.gameCode() == 0xFFFFFFFFu);
+    image.clear();
+    DUET_CHECK(image.size() == 0u);
+
+    std::vector<std::uint8_t> rom;
+    fillSyntheticRom(rom);
+    image.setImage(rom.data(), rom.size());
+    DUET_CHECK(image.size() == 0x10000u);
+    DUET_CHECK(image.data() == rom.data());
+    DUET_CHECK(image.byteSize() == 0x10000u);
+    DUET_CHECK(image.readByte(0u) == rom[0]);
+    DUET_CHECK(image.readByte(0xFFFEu) == rom[0xFFFEu]);
+    DUET_CHECK(image.readByte(0xFFFFu) == rom[0xFFFFu]);
+    DUET_CHECK(image.readByte(0x10000u) == 0xFFu);
+    DUET_CHECK(image.readByte(0xFFFFFFFFu) == 0xFFu);
+    DUET_CHECK(image.chipId() == 0x12345678u);
+    DUET_CHECK(image.gameCode() == 0x44434241u);
+    DUET_CHECK(image.headerByte(0x13u) == 0x05u);
+    DUET_CHECK(image.headerByte(0x10000u) == 0xFFu);
+
+    // A short image has no complete chip ID header.
+    image.setImage(rom.data(), 0x63u);
+    DUET_CHECK(image.size() == 0x63u);
+    DUET_CHECK(image.chipId() == 0xFFFFFFFFu);
+    DUET_CHECK(image.readByte(0x62u) == rom[0x62u]);
+    DUET_CHECK(image.readByte(0x63u) == 0xFFu);
+    DUET_CHECK(image.gameCode() == 0x44434241u);
+
+    // Invalid sizes clear the view instead of keeping a partial image.
+    image.setImage(nullptr, 16u);
+    DUET_CHECK(image.size() == 0u);
+    DUET_CHECK(image.data() == nullptr);
+    image.setImage(rom.data(), 0u);
+    DUET_CHECK(image.size() == 0u);
+    if (sizeof(std::size_t) > 4u) {
+        image.setImage(rom.data(), static_cast<std::size_t>(0x100000000ull));
+        DUET_CHECK(image.size() == 0u);
+        DUET_CHECK(image.data() == nullptr);
+    }
+
+    // A missing header byte reads as 0xFF in the gamecode helper.
+    image.setImage(rom.data(), 0x0Du);
+    DUET_CHECK(image.readByte(0x0Cu) == 0x41u);
+    DUET_CHECK(image.gameCode() == 0xFFFFFF41u);
+
+    TestCartridge cartridge;
+    fillSyntheticRom(cartridge.rom, 0x2000u);
+    cartridge.hasBackup = false;
+    DUET_CHECK(cartridge.backupMemory() == nullptr);
+    DUET_CHECK(cartridge.size() == 0x2000u);
+    DUET_CHECK(cartridge.chipId() == 0x12345678u);
+    DUET_CHECK(cartridge.readByte(0x1FFFu) == cartridge.rom[0x1FFFu]);
+    DUET_CHECK(cartridge.readByte(0x2000u) == 0xFFu);
+    cartridge.hasBackup = true;
+    DUET_CHECK(cartridge.backupMemory() == &cartridge.backup);
+}
+
+void testKeyTableLoading() {
+    Harness h(false);
+    DUET_CHECK(!h.gc.hasKeyTable());
+    const auto& table = syntheticKeyTable();
+    DUET_CHECK(!h.gc.loadKeyTable(nullptr, table.size()));
+    DUET_CHECK(!h.gc.loadKeyTable(table.data(), table.size() - 1u));
+    DUET_CHECK(!h.gc.loadKeyTable(table.data(), table.size() + 1u));
+    DUET_CHECK(!h.gc.hasKeyTable());
+    DUET_CHECK(h.gc.loadKeyTable(table.data(), table.size()));
+    DUET_CHECK(h.gc.hasKeyTable());
+    // A failed reload must not discard an already loaded table.
+    DUET_CHECK(!h.gc.loadKeyTable(nullptr, 0u));
+    DUET_CHECK(h.gc.hasKeyTable());
+
+    // Retained across reset, mount and unmount.
+    resetController(h);
+    DUET_CHECK(h.gc.hasKeyTable());
+    h.gc.mount(&h.cart);
+    h.events.clear();
+    DUET_CHECK(h.gc.hasKeyTable());
+    h.gc.unmount();
+    h.events.clear();
+    DUET_CHECK(h.gc.hasKeyTable());
+
+    h.gc.clearKeyTable();
+    DUET_CHECK(!h.gc.hasKeyTable());
+    h.gc.clearKeyTable();
+    DUET_CHECK(!h.gc.hasKeyTable());
+}
+
+void testRegisterBanksAndMasks() {
+    Harness h(false);
+    resetController(h);
+    DUET_CHECK(h.gc.readAuxSpiCnt(0u) == 0u);
+    DUET_CHECK(h.gc.readAuxSpiCnt(1u) == 0u);
+    DUET_CHECK(h.gc.readAuxSpiData(0u) == 0u);
+    DUET_CHECK(h.gc.readRomCtrl(0u) == 0u);
+    DUET_CHECK(h.gc.readExmemCnt(0u) == 0x6000u);
+    DUET_CHECK(h.gc.readExmemCnt(1u) == 0x6000u);
+    DUET_CHECK(h.gc.readSeedLow(0u, 0u) == 0u);
+    DUET_CHECK(h.gc.readSeedHigh(0u, 0u) == 0u);
+    DUET_CHECK(!h.gc.slotOwnsCard(0u) == false);
+    DUET_CHECK(!h.gc.slotOwnsCard(1u));
+
+    // Invalid slot/index queries are deterministic and safe.
+    DUET_CHECK(h.gc.readAuxSpiCnt(2u) == 0u);
+    DUET_CHECK(h.gc.readAuxSpiData(2u) == 0u);
+    DUET_CHECK(h.gc.readRomCtrl(2u) == 0u);
+    DUET_CHECK(h.gc.readExmemCnt(2u) == 0u);
+    DUET_CHECK(!h.gc.slotOwnsCard(2u));
+    DUET_CHECK(h.gc.readSeedLow(2u, 0u) == 0u);
+    DUET_CHECK(h.gc.readSeedLow(0u, 2u) == 0u);
+    DUET_CHECK(h.gc.readSeedHigh(2u, 0u) == 0u);
+    DUET_CHECK(h.gc.readSeedHigh(0u, 2u) == 0u);
+    DUET_CHECK(h.gc.readCommand(2u, 0u) == 0u);
+    DUET_CHECK(h.gc.readData(2u) == 0xFFFFFFFFu);
+    DUET_CHECK(!h.gc.dataReady(2u));
+    DUET_CHECK(!h.gc.spiBusy(2u));
+    h.gc.writeAuxSpiCnt(2u, 0xFFFFu);
+    h.gc.writeAuxSpiData(2u, 0xFFu);
+    h.gc.writeRomCtrl(2u, 0xFFFFFFFFu);
+    h.gc.writeCommand(2u, 0u, 0xAAu);
+    h.gc.writeCommand(0u, 8u, 0xAAu);
+    h.gc.writeSeedLow(2u, 0u, 0xAAu);
+    h.gc.writeSeedHigh(0u, 2u, 0xAAu);
+    h.gc.writeData(2u, 0xAAu);
+    DUET_CHECK(h.gc.readAuxSpiCnt(2u) == 0u);
+    DUET_CHECK(h.gc.readRomCtrl(2u) == 0u);
+
+    // AUXSPICNT mask and independent per-CPU banks; busy bit 7 is read-only.
+    h.gc.writeAuxSpiCnt(0u, 0xFFFFu);
+    DUET_CHECK(h.gc.readAuxSpiCnt(0u) == 0xE043u);
+    DUET_CHECK(h.gc.readAuxSpiCnt(1u) == 0u);
+    h.gc.writeAuxSpiCnt(1u, 0x0040u);
+    DUET_CHECK(h.gc.readAuxSpiCnt(1u) == 0x0040u);
+    DUET_CHECK(h.gc.readAuxSpiCnt(0u) == 0xE043u);
+    // Busy bit 7 cannot be written, only reflects an active SPI transfer.
+    h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x2000u);
+    h.gc.writeAuxSpiData(0u, 0x5Au);
+    DUET_CHECK((h.gc.readAuxSpiCnt(0u) & 0x0080u) != 0u);
+    DUET_CHECK(h.gc.spiBusy(0u));
+    h.tick();
+
+    // ROMCTRL stored mask excludes bit 15 (write-only seed apply), bit 23
+    // (read-only DRQ) and bit 31 (read-only start status).
+    resetController(h);
+    h.gc.writeRomCtrl(0u, 0x5F7F7FFFu);
+    DUET_CHECK(h.gc.readRomCtrl(0u) == 0x5F7F7FFFu);
+    h.gc.writeRomCtrl(0u, 0x00008000u);  // bit 15 only
+    DUET_CHECK(h.gc.readRomCtrl(0u) == 0u);
+    h.gc.writeRomCtrl(0u, 0x00800000u);  // bit 23 only
+    DUET_CHECK(h.gc.readRomCtrl(0u) == 0u);
+    // Sticky RESB bit 29: setting is sticky, later clears do not clear it.
+    h.gc.writeRomCtrl(0u, 0x20000000u);
+    DUET_CHECK(h.gc.readRomCtrl(0u) == 0x20000000u);
+    h.gc.writeRomCtrl(0u, 0x00000000u);
+    DUET_CHECK(h.gc.readRomCtrl(0u) == 0x20000000u);
+    h.gc.writeRomCtrl(0u, 0x00000001u);
+    DUET_CHECK(h.gc.readRomCtrl(0u) == 0x20000001u);
+    // Per-CPU ROMCTRL banks are independent.
+    DUET_CHECK(h.gc.readRomCtrl(1u) == 0u);
+    h.gc.writeRomCtrl(1u, 0x20001234u);
+    DUET_CHECK(h.gc.readRomCtrl(1u) == 0x20001234u);
+    DUET_CHECK(h.gc.readRomCtrl(0u) == 0x20000001u);
+
+    // Command bytes are write-only and read back as zero.
+    for (unsigned i = 0u; i < 8u; ++i) {
+        h.gc.writeCommand(0u, i, static_cast<std::uint8_t>(0xA0u + i));
+        h.gc.writeCommand(1u, i, static_cast<std::uint8_t>(0x10u + i));
+    }
+    for (unsigned i = 0u; i < 8u; ++i) {
+        DUET_CHECK(h.gc.readCommand(0u, i) == 0u);
+        DUET_CHECK(h.gc.readCommand(1u, i) == 0u);
+    }
+
+    // Seed registers: full 32-bit low, 7-bit high, independent per CPU.
+    h.gc.writeSeedLow(0u, 0u, 0xAABBCCDDu);
+    h.gc.writeSeedLow(0u, 1u, 0x11223344u);
+    h.gc.writeSeedHigh(0u, 0u, 0xFFFFu);
+    h.gc.writeSeedHigh(0u, 1u, 0x0055u);
+    DUET_CHECK(h.gc.readSeedLow(0u, 0u) == 0xAABBCCDDu);
+    DUET_CHECK(h.gc.readSeedLow(0u, 1u) == 0x11223344u);
+    DUET_CHECK(h.gc.readSeedHigh(0u, 0u) == 0x007Fu);
+    DUET_CHECK(h.gc.readSeedHigh(0u, 1u) == 0x0055u);
+    DUET_CHECK(h.gc.readSeedLow(1u, 0u) == 0u);
+    DUET_CHECK(h.gc.readSeedHigh(1u, 0u) == 0u);
+    h.gc.writeSeedLow(1u, 0u, 0x55667788u);
+    h.gc.writeSeedHigh(1u, 0u, 0x0003u);
+    DUET_CHECK(h.gc.readSeedLow(1u, 0u) == 0x55667788u);
+    DUET_CHECK(h.gc.readSeedHigh(1u, 0u) == 0x0003u);
+    DUET_CHECK(h.gc.readSeedLow(0u, 0u) == 0xAABBCCDDu);
+
+    // Data port writes are ignored; empty/inactive reads return 0xFFFFFFFF.
+    h.gc.writeData(0u, 0x12345678u);
+    DUET_CHECK(h.gc.readData(0u) == 0xFFFFFFFFu);
+}
+
+void testExmemCntBehaviour() {
+    Harness h(false);
+    resetController(h);
+    DUET_CHECK(h.gc.readExmemCnt(0u) == 0x6000u);
+    DUET_CHECK(h.gc.readExmemCnt(1u) == 0x6000u);
+    DUET_CHECK(h.gc.slotOwnsCard(0u));
+    DUET_CHECK(!h.gc.slotOwnsCard(1u));
+
+    // ARM9 write: only bits 15,11,7..0 are writable and bits 13-14 are
+    // always set (0x6000); bits 8-10 read zero.
+    h.gc.writeExmemCnt(0u, 0xFFFFu);
+    DUET_CHECK(h.gc.readExmemCnt(0u) == 0xE8FFu);
+    DUET_CHECK(h.gc.readExmemCnt(1u) == 0xE880u);
+    // ARM7 write updates only its local low 7 bits, not ARM9's local bits.
+    h.gc.writeExmemCnt(1u, 0x1234u);
+    DUET_CHECK(h.gc.readExmemCnt(1u) == 0xE8B4u);
+    DUET_CHECK(h.gc.readExmemCnt(0u) == 0xE8FFu);
+    // ARM9 write sets shared bits on both but only affects its own local bits.
+    h.gc.writeExmemCnt(0u, 0x00000000u);
+    DUET_CHECK(h.gc.readExmemCnt(0u) == 0x6000u);
+    DUET_CHECK(h.gc.readExmemCnt(1u) == 0x6034u);
+    // Bits 8-10 are always zero even if written.
+    h.gc.writeExmemCnt(0u, 0x0700u);
+    DUET_CHECK(h.gc.readExmemCnt(0u) == 0x6000u);
+    // Ownership bit 11 is shared.
+    h.gc.writeExmemCnt(0u, 0x0800u);
+    DUET_CHECK(h.gc.slotOwnsCard(0u) == false);
+    DUET_CHECK(h.gc.slotOwnsCard(1u));
+    DUET_CHECK(h.gc.readExmemCnt(1u) == 0x6834u);
+    h.gc.writeExmemCnt(0u, 0x0000u);
+    DUET_CHECK(h.gc.slotOwnsCard(0u));
+    DUET_CHECK(!h.gc.slotOwnsCard(1u));
+
+    // Ownership change cancels an active transfer silently and prevents the
+    // former owner from starting one. Data port returns 0xFFFFFFFF to it.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    h.runTo(60u);
+    DUET_CHECK(h.gc.dataReady(0u));
+    DUET_CHECK(h.gc.transferBusy());
+    h.gc.writeExmemCnt(0u, 0x0800u);
+    DUET_CHECK(!h.gc.transferBusy());
+    DUET_CHECK(!h.gc.dataReady(0u));
+    DUET_CHECK((h.gc.readRomCtrl(0u) & 0x80000000u) == 0u);
+    DUET_CHECK(h.gc.readData(0u) == 0xFFFFFFFFu);
+    DUET_CHECK(h.events.empty());
+
+    // Re-writing an identical EXMEMCNT value does not disturb a transfer.
+    h.gc.writeExmemCnt(0u, 0x0000u);
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    h.runTo(60u);
+    DUET_CHECK(h.gc.dataReady(0u));
+    h.gc.writeExmemCnt(0u, 0x6000u);
+    DUET_CHECK(h.gc.transferBusy());
+    DUET_CHECK(h.gc.dataReady(0u));
+    DUET_CHECK(h.gc.readData(0u) == 0x12345678u);
+    DUET_CHECK(h.events.size() == 1u);
+    DUET_CHECK(h.events[0].slot == 0u && h.events[0].bit == 19u);
+
+    // Non-owner register writes are stored privately but cannot start a
+    // transfer or apply seeds; ownership handoff lets ARM7 run the card.
+    resetController(h);
+    h.gc.writeExmemCnt(0u, 0x0800u);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(!h.gc.transferBusy());
+    h.gc.writeAuxSpiCnt(1u, 0x8000u | 0x4000u);
+    programCommand(h, 1u, kCmd90);
+    h.gc.writeRomCtrl(1u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(h.gc.transferBusy());
+    h.runTo(60u);
+    DUET_CHECK(h.gc.readData(1u) == 0x12345678u);
+    DUET_CHECK(h.events.size() == 1u);
+    DUET_CHECK(h.events[0].slot == 1u && h.events[0].bit == 19u);
+    DUET_CHECK(h.gc.readData(0u) == 0xFFFFFFFFu);
+}
+
+void testStartGatingAndReset() {
+    Harness h(false);
+
+    // Slot disabled: no start.
+    resetController(h);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(!h.gc.transferBusy());
+    DUET_CHECK((h.gc.readRomCtrl(0u) & 0x80000000u) == 0u);
+    DUET_CHECK(h.gc.readData(0u) == 0xFFFFFFFFu);
+
+    // SPI mode selected: no ROM start.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x2000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(!h.gc.transferBusy());
+
+    // RESB not released: no start until bit 29 has been set.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u, 0x80000000u | (7u << 24u));
+    DUET_CHECK(!h.gc.transferBusy());
+    h.gc.writeRomCtrl(0u, 0x20000000u);  // sticky release, no start
+    DUET_CHECK(!h.gc.transferBusy());
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(h.gc.transferBusy());
+    DUET_CHECK(takeWord(h, 0u) == 0x12345678u);
+
+    // A second start written while busy is ignored; the active command's
+    // response is still produced.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(h.gc.transferBusy());
+    programCommand(h, 0u, kCmd9F);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(takeWord(h, 0u) == 0x12345678u);
+    DUET_CHECK(!h.gc.transferBusy());
+
+    // Reset cancels transfers/SPI, clears registers, resets the mounted
+    // cartridge and backup, retains the mount and does not raise IRQ 19.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u | 0x2000u);  // IRQ + SPI mode
+    h.gc.writeAuxSpiData(0u, 0x33u);                        // start SPI
+    DUET_CHECK(h.gc.spiBusy(0u));
+    const int cartResetsBefore = h.cart.resets;
+    const int backupResetsBefore = h.cart.backup.resets;
+    h.gc.reset();
+    DUET_CHECK(!h.gc.transferBusy());
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    DUET_CHECK(!h.cart.backup.selected);
+    DUET_CHECK(h.gc.readAuxSpiCnt(0u) == 0u);
+    DUET_CHECK(h.gc.readRomCtrl(0u) == 0u);
+    DUET_CHECK(h.gc.readExmemCnt(0u) == 0x6000u);
+    DUET_CHECK(h.gc.readExmemCnt(1u) == 0x6000u);
+    DUET_CHECK(h.gc.mounted());
+    DUET_CHECK(h.gc.cartridge() == &h.cart);
+    DUET_CHECK(h.cart.resets == cartResetsBefore + 1);
+    DUET_CHECK(h.cart.backup.resets == backupResetsBefore + 1);
+    DUET_CHECK(h.events.empty());
+}
+
+void testUnencryptedCommands() {
+    Harness h(false);
+
+    // 9F returns HIGH-Z (0xFF) for every byte.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd9F);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (1u << 24u));
+    for (unsigned k = 0u; k < 128u; ++k) {
+        DUET_CHECK(takeWord(h, 0u) == 0xFFFFFFFFu);
+    }
+    DUET_CHECK(!h.gc.transferBusy());
+
+    // 00 reads the header region, masked to 12 bits and cycled.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmdHeaderZero);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(takeWord(h, 0u) == romWord(h.cart.rom, 0u));
+    const std::array<std::uint8_t, 8> cmdHeaderGamecode = {
+        0x00u, 0x00u, 0x00u, 0x00u, 0x0Cu, 0u, 0u, 0u};
+    programCommand(h, 0u, cmdHeaderGamecode);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(takeWord(h, 0u) == 0x44434241u);
+    // 0x100C mirrors to 0x00C because only address bits 11..0 are used.
+    const std::array<std::uint8_t, 8> cmdHeaderMirror = {
+        0x00u, 0x00u, 0x00u, 0x10u, 0x0Cu, 0u, 0u, 0u};
+    programCommand(h, 0u, cmdHeaderMirror);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(takeWord(h, 0u) == 0x44434241u);
+    // Offset at the top of the 4 KiB window.
+    const std::array<std::uint8_t, 8> cmdHeaderTop = {
+        0x00u, 0x00u, 0x00u, 0x0Fu, 0xFCu, 0u, 0u, 0u};
+    programCommand(h, 0u, cmdHeaderTop);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(takeWord(h, 0u) == romWord(h.cart.rom, 0xFFCu));
+
+    // 90 returns the 4-byte chip ID little-endian, repeated.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (1u << 24u));
+    for (unsigned k = 0u; k < 128u; ++k) {
+        DUET_CHECK(takeWord(h, 0u) == 0x12345678u);
+    }
+    // A small cartridge whose header is complete still reports its chip ID.
+    Harness tiny(false);
+    tiny.cart.rom.resize(0x100u);
+    for (std::size_t i = 0u; i < tiny.cart.rom.size(); ++i) {
+        tiny.cart.rom[i] = static_cast<std::uint8_t>((i * 11u + 7u) & 0xFFu);
+    }
+    resetController(tiny);
+    tiny.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(tiny, 0u, kCmd90);
+    tiny.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    const std::uint32_t expectedTinyChipId = romWord(tiny.cart.rom, 0x60u);
+    DUET_CHECK(takeWord(tiny, 0u) == expectedTinyChipId);
+    // Header reads past the end of a small image return 0xFF.
+    programCommand(tiny, 0u, kCmdHeaderZero);
+    tiny.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(takeWord(tiny, 0u) == romWord(tiny.cart.rom, 0u));
+    const std::array<std::uint8_t, 8> cmdHeaderPast = {
+        0x00u, 0x00u, 0x00u, 0x01u, 0x00u, 0u, 0u, 0u};
+    programCommand(tiny, 0u, cmdHeaderPast);
+    tiny.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(takeWord(tiny, 0u) == 0xFFFFFFFFu);
+
+    // 3C enters KEY1 mode (see KEY1 tests) and returns HIGH-Z.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd3C);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(takeWord(h, 0u) == 0xFFFFFFFFu);
+
+    // Unsupported unencrypted commands return HIGH-Z without changing phase.
+    const std::uint8_t unsupported[] = {0x3Du, 0x3Eu, 0xA0u, 0x12u, 0x9Eu, 0xFFu};
+    for (std::uint8_t op : unsupported) {
+        resetController(h);
+        h.gc.writeAuxSpiCnt(0u, 0x8000u);
+        const std::array<std::uint8_t, 8> cmd = {op, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        programCommand(h, 0u, cmd);
+        h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+        DUET_CHECK(takeWord(h, 0u) == 0xFFFFFFFFu);
+        // Still in unencrypted mode: 90 immediately returns the chip ID.
+        programCommand(h, 0u, kCmd90);
+        h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+        DUET_CHECK(takeWord(h, 0u) == 0x12345678u);
+    }
+
+    // With no cartridge mounted every read returns 0xFF.
+    resetController(h);
+    h.gc.unmount();
+    h.events.clear();
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK(takeWord(h, 0u) == 0xFFFFFFFFu);
+}
+
+void testKey1VectorsAndStreams() {
+    // First five dummy words of a fresh KEY1 transfer.
+    {
+        Harness h;
+        enterKey1(h);
+        startKey1Command(h, kCipher1x, 4u);
+        const std::uint32_t expected[5] = {
+            0x813AC5FFu, 0xB0BAE0C3u, 0xDBED61F0u, 0x650F7282u, 0xA5CFCFB9u};
+        for (unsigned k = 0u; k < 5u; ++k) {
+            DUET_CHECK(takeWord(h, 0u) == expected[k]);
+        }
+    }
+
+    // 1x returns the KEY2-encrypted chip ID after the 0x910 dummy bytes.
+    {
+        Harness h;
+        enterKey1(h);
+        startKey1Command(h, kCipher1x, 4u);
+        skipWords(h, 0u, 580u);
+        DUET_CHECK(takeWord(h, 0u) == 0xB72EE3D5u);
+        // The chip ID repeats every 4 bytes, so word 1 repeats the same bytes.
+        DUET_CHECK(takeWord(h, 0u) == 0xFDB31E7Bu);
+    }
+
+    // 2x (chip ID bit 31 clear) returns secure area data + 0x18 zeros.
+    {
+        Harness h;
+        enterKey1(h);
+        startKey1Command(h, kCipher2x, 4u);
+        skipWords(h, 0u, 580u);
+        DUET_CHECK(takeWord(h, 0u) == 0xBFE7556Eu);
+    }
+
+    // 4x changes KEY2 seeding and switches to KEY2 after the dummy bytes.
+    {
+        Harness h;
+        enterKey1(h);
+        startKey1Command(h, kCipher4x, 4u);
+        for (unsigned k = 0u; k < 1024u; ++k) {
+            const std::uint32_t word = takeWord(h, 0u);
+            if (k == 0u) {
+                DUET_CHECK(word == 0x813AC5FFu);
+            } else if (k == 580u) {
+                DUET_CHECK(word == 0x7E954BAFu);
+            } else if (k == 581u) {
+                DUET_CHECK(word == 0x22F134A9u);
+            }
+        }
+        // Phase is now KEY2 with stream cursor at newStream[0x6F0].
+        // B8 with plaintext commands (bit 22) and plaintext data (bit 13).
+        startKey2Command(h, kCmdB8, 7u, 0x00400000u | 0x00002000u);
+        DUET_CHECK(takeWord(h, 0u) == 0x12345678u);
+    }
+
+    // 6x switches to KEY2-disabled: dummy first, then raw zero stream, and
+    // later commands return raw zeros immediately with no dummy.
+    {
+        Harness h;
+        enterKey1(h);
+        startKey1Command(h, kCipher6x, 4u);
+        for (unsigned k = 0u; k < 1024u; ++k) {
+            const std::uint32_t word = takeWord(h, 0u);
+            if (k == 0u) {
+                DUET_CHECK(word == 0x813AC5FFu);
+            } else if (k >= 580u) {
+                DUET_CHECK(word == 0u);
+            }
+        }
+        DUET_CHECK(!h.gc.transferBusy());
+        // Next command is raw zeros with no KEY1 dummy delay: ready at
+        // cycle now + 5*(8+4) with N=7.
+        const std::uint64_t startCycle = h.now;
+        programCommand(h, 0u, kCmd90);
+        h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+        h.runTo(startCycle + 59u);
+        DUET_CHECK(!h.gc.dataReady(0u));
+        h.tick();
+        DUET_CHECK(h.now == startCycle + 60u);
+        DUET_CHECK(h.gc.dataReady(0u));
+        DUET_CHECK(h.gc.readData(0u) == 0u);
+    }
+
+    // Ax switches to KEY2 without reseeding; payload is KEY2 zeros from the
+    // reset stream at offset 0x910. A following B8 uses the continuing stream.
+    {
+        Harness h;
+        enterKey1(h);
+        startKey1Command(h, kCipherAx, 4u);
+        for (unsigned k = 0u; k < 1024u; ++k) {
+            const std::uint32_t word = takeWord(h, 0u);
+            if (k == 0u) {
+                DUET_CHECK(word == 0x813AC5FFu);
+            } else if (k == 580u) {
+                DUET_CHECK(word == 0xA51AB5ADu);
+            } else if (k == 581u) {
+                DUET_CHECK(word == 0xEF874803u);
+            }
+        }
+        // Cursor is reset stream 0x1000. B8 with plaintext command consumes 8
+        // stream bytes, response is encrypted with stream from 0x1008.
+        startKey2Command(h, kCmdB8, 7u, 0x00400000u);
+        DUET_CHECK(takeWord(h, 0u) == 0xFDF30CF3u);
+    }
+
+    // Invalid KEY1 opcode stays in KEY1 and returns dummy + KEY2 zeros.
+    {
+        Harness h;
+        enterKey1(h);
+        startKey1Command(h, kCipherBad, 4u);
+        for (unsigned k = 0u; k < 582u; ++k) {
+            const std::uint32_t word = takeWord(h, 0u);
+            if (k == 0u) {
+                DUET_CHECK(word == 0x813AC5FFu);
+            } else if (k == 580u) {
+                DUET_CHECK(word == 0xA51AB5ADu);
+            } else if (k == 581u) {
+                DUET_CHECK(word == 0xEF874803u);
+            }
+        }
+        skipWords(h, 0u, 1024u - 582u);
+        // Still in KEY1: c6x is accepted and produces a dummy followed by
+        // raw zeros (phase change to KEY2-disabled), not KEY2 output.
+        startKey1Command(h, kCipher6x, 4u);
+        std::uint32_t word = takeWord(h, 0u);
+        DUET_CHECK((word & 0xFFu) == 0xFFu);
+        skipWords(h, 0u, 579u);
+        DUET_CHECK(takeWord(h, 0u) == 0u);
+    }
+
+    // Without a key table 3C still enters KEY1, but encrypted commands are
+    // not decrypted: deterministic dummy + KEY2 zeros, no ROM data.
+    {
+        Harness h(false);
+        enterKey1(h);
+        startKey1Command(h, kCipher1x, 4u);
+        for (unsigned k = 0u; k < 582u; ++k) {
+            const std::uint32_t word = takeWord(h, 0u);
+            if (k == 0u) {
+                DUET_CHECK(word == 0x813AC5FFu);
+            } else if (k == 580u) {
+                DUET_CHECK(word == 0xA51AB5ADu);
+            } else if (k == 581u) {
+                DUET_CHECK(word == 0xEF874803u);
+            }
+        }
+        skipWords(h, 0u, 1024u - 582u);
+        // Still KEY1: another command again begins with the dummy (continuing
+        // stream), not a KEY2 data response.
+        startKey1Command(h, kCipher1x, 4u);
+        const std::uint32_t next = takeWord(h, 0u);
+        DUET_CHECK((next & 0xFFu) == 0xFFu);
+    }
+
+    // 4x state change applies only after all 0x910 dummy bytes were clocked.
+    // A 4-byte transfer leaves phase and seed unchanged.
+    {
+        Harness h;
+        enterKey1(h);
+        startKey1Command(h, kCipher4x, 7u);  // length 4 = one word
+        DUET_CHECK(takeWord(h, 0u) == 0x813AC5FFu);
+        DUET_CHECK(!h.gc.transferBusy());
+        startKey1Command(h, kCipher1x, 4u);
+        DUET_CHECK(takeWord(h, 0u) == 0xB0BAE0FFu);
+    }
+}
+
+void testKey1SecureBlocks() {
+    // Chip ID bit 31 clear: 0x1000 data bytes then 0x18 zeros, total 0x1018.
+    {
+        Harness h;
+        enterKey1(h);
+        startKey1Command(h, kCipher2x, 5u, 0x00002000u);  // bit 13 plaintext data
+        skipWords(h, 0u, 580u);
+        DUET_CHECK(takeWord(h, 0u) == romWord(h.cart.rom, 0x4000u));
+        skipWords(h, 0u, 1023u);  // words 581..1603; next is data byte 0x1000
+        DUET_CHECK(takeWord(h, 0u) == 0u);  // bytes 0x1000..0x1003 zero
+        skipWords(h, 0u, 4u);     // bytes 0x1004..0x1013 zero
+        DUET_CHECK(takeWord(h, 0u) == 0u);  // bytes 0x1014..0x1017 zero
+        // Byte 0x1018 wraps to chunk 0 again.
+        DUET_CHECK(takeWord(h, 0u) == romWord(h.cart.rom, 0x4000u));
+    }
+
+    // Chip ID bit 31 set: eight chunks of 0x200 data + 0x18 zeros (0x10C0).
+    {
+        Harness h;
+        fillSyntheticRom(h.cart.rom);
+        h.cart.rom[0x60] = 0x78u;
+        h.cart.rom[0x61] = 0x56u;
+        h.cart.rom[0x62] = 0x34u;
+        h.cart.rom[0x63] = 0x92u;  // chip ID 0x92345678
+        DUET_CHECK(h.cart.chipId() == 0x92345678u);
+        enterKey1(h);
+        startKey1Command(h, kCipher2x, 5u, 0x00002000u);
+        skipWords(h, 0u, 580u);
+        DUET_CHECK(takeWord(h, 0u) == romWord(h.cart.rom, 0x4000u));
+        skipWords(h, 0u, 127u);  // words up to data offset 0x1FC
+        DUET_CHECK(takeWord(h, 0u) == 0u);  // data offset 0x200 padding
+        skipWords(h, 0u, 4u);    // 0x204..0x213 padding
+        DUET_CHECK(takeWord(h, 0u) == 0u);  // 0x214..0x217 padding
+        // Offset 0x218 is chunk 1: ROM at block*0x1000 + 0x200.
+        DUET_CHECK(takeWord(h, 0u) == romWord(h.cart.rom, 0x4200u));
+        // Payload word 134 was just consumed; payload word 1072 is offset
+        // 0x10C0, which wraps to chunk 0 data start.
+        skipWords(h, 0u, 1072u - 135u);
+        DUET_CHECK(takeWord(h, 0u) == romWord(h.cart.rom, 0x4000u));
+    }
+}
+
+void testKey2CommandsAndStuck() {
+    // B7 with plaintext command and plaintext data reads the ROM at 0x8000.
+    {
+        Harness h;
+        enterKey2(h);
+        const std::array<std::uint8_t, 8> cmd = {
+            0xB7u, 0x00u, 0x00u, 0x80u, 0x00u, 0u, 0u, 0u};
+        startKey2Command(h, cmd, 7u, 0x00400000u | 0x00002000u);
+        DUET_CHECK(takeWord(h, 0u) == 0xDABDA083u);
+    }
+    // B7 plaintext command + encrypted data response (bit 13 clear).
+    {
+        Harness h;
+        enterKey2(h);
+        const std::array<std::uint8_t, 8> cmd = {
+            0xB7u, 0x00u, 0x00u, 0x80u, 0x00u, 0u, 0u, 0u};
+        startKey2Command(h, cmd, 7u, 0x00400000u);
+        DUET_CHECK(takeWord(h, 0u) == 0x55B29330u);
+    }
+    // B7 with CPU-written ciphertext command (bit 22 clear) and plaintext
+    // data (bit 13 set).
+    {
+        Harness h;
+        enterKey2(h);
+        const std::array<std::uint8_t, 8> cmd = {
+            0xD6u, 0x3Du, 0x59u, 0xD0u, 0x3Bu, 0x83u, 0x07u, 0x7Cu};
+        startKey2Command(h, cmd, 7u, 0x00002000u);
+        DUET_CHECK(takeWord(h, 0u) == 0xDABDA083u);
+    }
+    // B7 with ciphertext command and encrypted data.
+    {
+        Harness h;
+        enterKey2(h);
+        const std::array<std::uint8_t, 8> cmd = {
+            0xD6u, 0x3Du, 0x59u, 0xD0u, 0x3Bu, 0x83u, 0x07u, 0x7Cu};
+        startKey2Command(h, cmd, 7u);
+        DUET_CHECK(takeWord(h, 0u) == 0x55B29330u);
+    }
+    // B8 chip ID plaintext and encrypted.
+    {
+        Harness h;
+        enterKey2(h);
+        startKey2Command(h, kCmdB8, 7u, 0x00400000u | 0x00002000u);
+        DUET_CHECK(takeWord(h, 0u) == 0x12345678u);
+    }
+    {
+        Harness h;
+        enterKey2(h);
+        startKey2Command(h, kCmdB8, 7u, 0x00400000u);
+        DUET_CHECK(takeWord(h, 0u) == 0x9D3B65CBu);
+    }
+
+    // B7 address mapping, masking and 4 KiB wrap-around. All commands and
+    // data are plaintext here so the stream state does not affect data.
+    {
+        Harness h;
+        enterKey2(h);
+        const std::uint32_t flags = 0x00400000u | 0x00002000u;
+        auto readB7 = [&](std::uint32_t addr, std::uint32_t blocks) -> std::uint32_t {
+            const std::array<std::uint8_t, 8> cmd = {
+                0xB7u,
+                static_cast<std::uint8_t>((addr >> 24) & 0xFFu),
+                static_cast<std::uint8_t>((addr >> 16) & 0xFFu),
+                static_cast<std::uint8_t>((addr >> 8) & 0xFFu),
+                static_cast<std::uint8_t>(addr & 0xFFu), 0u, 0u, 0u};
+            startKey2Command(h, cmd, blocks, flags);
+            return takeWord(h, 0u);
+        };
+        // Addresses below 0x8000 map to 0x8000 + (addr & 0x1FF).
+        DUET_CHECK(readB7(0x00000000u, 7u) == romWord(h.cart.rom, 0x8000u));
+        DUET_CHECK(readB7(0x00000123u, 7u) == romWord(h.cart.rom, 0x8123u));
+        DUET_CHECK(readB7(0x00007FFFu, 7u) == romWord(h.cart.rom, 0x81FFu));
+        DUET_CHECK(readB7(0x00008000u, 7u) == romWord(h.cart.rom, 0x8000u));
+        // Power-of-two ROM size masks the address with size - 1.
+        DUET_CHECK(readB7(0x00018000u, 7u) == romWord(h.cart.rom, 0x8000u));
+        DUET_CHECK(readB7(0x12348000u, 7u) == romWord(h.cart.rom, 0x8000u));
+        // Reading across a 4 KiB block wraps within the block: addr 0x8FFC
+        // with N=1 (0x200 bytes). Bytes 0..3 = 0x8FFC..0x8FFF; next word
+        // wraps to 0x8000..0x8003.
+        const std::array<std::uint8_t, 8> cmdWrap = {
+            0xB7u, 0x00u, 0x00u, 0x8Fu, 0xFCu, 0u, 0u, 0u};
+        startKey2Command(h, cmdWrap, 1u, flags);
+        DUET_CHECK(takeWord(h, 0u) == romWord(h.cart.rom, 0x8FFCu));
+        DUET_CHECK(takeWord(h, 0u) == romWord(h.cart.rom, 0x8000u));
+        skipWords(h, 0u, 126u);
+        DUET_CHECK(!h.gc.transferBusy());
+    }
+
+    // Non-power-of-two image: out-of-image addresses return 0xFF.
+    {
+        Harness h;
+        fillSyntheticRom(h.cart.rom, 0x9000u);
+        enterKey2(h);
+        const std::uint32_t flags = 0x00400000u | 0x00002000u;
+        const std::array<std::uint8_t, 8> cmdInRange = {
+            0xB7u, 0x00u, 0x00u, 0x80u, 0x00u, 0u, 0u, 0u};
+        startKey2Command(h, cmdInRange, 7u, flags);
+        DUET_CHECK(takeWord(h, 0u) == romWord(h.cart.rom, 0x8000u));
+        const std::array<std::uint8_t, 8> cmdOut = {
+            0xB7u, 0x00u, 0x00u, 0x90u, 0x00u, 0u, 0u, 0u};
+        startKey2Command(h, cmdOut, 7u, flags);
+        DUET_CHECK(takeWord(h, 0u) == 0xFFFFFFFFu);
+    }
+
+    // Invalid KEY2 command returns KEY2 zeros and enters Key2Stuck. The
+    // command itself consumes 8 stream bytes; later commands do not.
+    {
+        Harness h;
+        enterKey1(h);
+        startKey1Command(h, kCipherAx, 4u);
+        skipWords(h, 0u, 1024u);
+        DUET_CHECK(!h.gc.transferBusy());
+        // Cursor is reset stream 0x1000. Invalid plaintext command (bit 22).
+        const std::array<std::uint8_t, 8> invalid = {0x00u, 0, 0, 0, 0, 0, 0, 0};
+        startKey2Command(h, invalid, 1u, 0x00400000u);  // 0x200 bytes
+        DUET_CHECK(takeWord(h, 0u) == 0xEFC75A8Bu);
+        skipWords(h, 0u, 127u);
+        DUET_CHECK(!h.gc.transferBusy());
+        // Stuck: the first response advanced the stream from 0x1008 to
+        // 0x1208. Further command bytes are not consumed; each one-word
+        // response advances the stream by 4 bytes.
+        startKey2Command(h, kCmdB8, 7u);
+        DUET_CHECK(takeWord(h, 0u) == 0x4E8CDE43u);
+        startKey2Command(h, kCmdB8, 7u);
+        DUET_CHECK(takeWord(h, 0u) == 0x098C0AB9u);
+    }
+}
+
+void testSeedPortApplication() {
+    // ARM9 writes seeds, then ROMCTRL bit 15 applies them to KEY2 state.
+    {
+        Harness h;
+        enterKey1(h);
+        h.gc.writeSeedLow(0u, 0u, 0xE6F7E08Fu);  // newSeed0 low
+        h.gc.writeSeedHigh(0u, 0u, 0x0055u);    // newSeed0 high (7 bits)
+        h.gc.writeSeedLow(0u, 1u, 0x879B9B05u); // resetSeed1 low
+        h.gc.writeSeedHigh(0u, 1u, 0x005Cu);    // resetSeed1 high
+        // Apply without starting a transfer.
+        h.gc.writeRomCtrl(0u, 0x00008000u);
+        DUET_CHECK(!h.gc.transferBusy());
+        startKey1Command(h, kCipher1x, 4u);
+        DUET_CHECK(takeWord(h, 0u) == 0x7E954BFFu);
+    }
+
+    // A non-owner seed apply is ignored; the owner's apply is honoured.
+    {
+        Harness h;
+        resetController(h);
+        h.gc.writeExmemCnt(0u, 0x0800u);  // ARM7 owns
+        // ARM7 enters KEY1 (3C from the owner CPU).
+        h.gc.writeAuxSpiCnt(1u, 0x8000u);
+        programCommand(h, 1u, kCmd3C);
+        h.gc.writeRomCtrl(1u, 0x20000000u | 0x80000000u);
+        h.runTo(40u);
+        DUET_CHECK(!h.gc.transferBusy());
+        // ARM9 (non-owner) seed registers and bit 15 write are ignored.
+        h.gc.writeSeedLow(0u, 0u, 0xE6F7E08Fu);
+        h.gc.writeSeedHigh(0u, 0u, 0x0055u);
+        h.gc.writeSeedLow(0u, 1u, 0x879B9B05u);
+        h.gc.writeSeedHigh(0u, 1u, 0x005Cu);
+        h.gc.writeRomCtrl(0u, 0x00008000u);
+        programCommand(h, 1u, kCipher1x);
+        h.gc.writeRomCtrl(1u, 0x20000000u | 0x80000000u | (4u << 24u));
+        DUET_CHECK(takeWord(h, 1u) == 0x813AC5FFu);  // reset stream unchanged
+        skipWords(h, 1u, 1023u);
+        DUET_CHECK(!h.gc.transferBusy());
+        // ARM7 sets its own seeds and applies them; next KEY1 dummy uses the
+        // custom seed stream from byte 0 (stream was 0x1000 bytes further).
+        h.gc.writeSeedLow(1u, 0u, 0xE6F7E08Fu);
+        h.gc.writeSeedHigh(1u, 0u, 0x0055u);
+        h.gc.writeSeedLow(1u, 1u, 0x879B9B05u);
+        h.gc.writeSeedHigh(1u, 1u, 0x005Cu);
+        h.gc.writeRomCtrl(1u, 0x00008000u);
+        programCommand(h, 1u, kCipher1x);
+        h.gc.writeRomCtrl(1u, 0x20000000u | 0x80000000u | (4u << 24u));
+        DUET_CHECK(takeWord(h, 1u) == 0x7E954BFFu);
+    }
+}
+
+void testTimingAndFifo() {
+    Harness h(false);
+
+    // Zero-length transfer: completion at byteClock * cmdDelay; gap2 is not
+    // included when the data length is zero.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u);
+    programCommand(h, 0u, kCmd9F);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (5u << 16u));
+    DUET_CHECK(h.gc.transferBusy());
+    h.runTo(39u);
+    DUET_CHECK(h.gc.transferBusy());
+    DUET_CHECK(h.events.empty());
+    h.tick();
+    DUET_CHECK(h.now == 40u);
+    DUET_CHECK(!h.gc.transferBusy());
+    DUET_CHECK(h.events.size() == 1u);
+    DUET_CHECK(h.events[0].slot == 0u && h.events[0].bit == 19u);
+    DUET_CHECK(h.gc.readData(0u) == 0xFFFFFFFFu);
+
+    // gap1 is included; gap2 still excluded for length 0.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u);
+    programCommand(h, 0u, kCmd9F);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (5u << 16u) | 3u);
+    h.runTo(54u);
+    DUET_CHECK(h.gc.transferBusy());
+    DUET_CHECK(h.events.empty());
+    h.tick();
+    DUET_CHECK(h.now == 55u);
+    DUET_CHECK(!h.gc.transferBusy());
+    DUET_CHECK(h.events.size() == 1u);
+
+    // ROMCTRL bit 27 selects the 8-cycle byte clock.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u);
+    programCommand(h, 0u, kCmd9F);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | 0x08000000u);
+    h.runTo(63u);
+    DUET_CHECK(h.gc.transferBusy());
+    h.tick();
+    DUET_CHECK(h.now == 64u);
+    DUET_CHECK(!h.gc.transferBusy());
+    DUET_CHECK(h.events.size() == 1u);
+
+    // Length-0 with IRQ disabled completes with no interrupt.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd9F);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u);
+    h.runTo(40u);
+    DUET_CHECK(!h.gc.transferBusy());
+    DUET_CHECK(h.events.empty());
+
+    // Four-byte transfer: first word due at byteClock * (cmdDelay + 4).
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+    DUET_CHECK((h.gc.readRomCtrl(0u) & 0x80000000u) != 0u);
+    h.runTo(59u);
+    DUET_CHECK(!h.gc.dataReady(0u));
+    DUET_CHECK(h.gc.transferBusy());
+    DUET_CHECK(h.events.empty());
+    h.tick();
+    DUET_CHECK(h.now == 60u);
+    DUET_CHECK(h.gc.dataReady(0u));
+    DUET_CHECK((h.gc.readRomCtrl(0u) & 0x00800000u) != 0u);
+    DUET_CHECK(h.events.empty());  // completion IRQ waits for final read
+    DUET_CHECK(h.gc.readData(0u) == 0x12345678u);
+    DUET_CHECK(!h.gc.transferBusy());
+    DUET_CHECK(h.events.size() == 1u);
+    DUET_CHECK(h.events[0].slot == 0u && h.events[0].bit == 19u);
+    DUET_CHECK((h.gc.readRomCtrl(0u) & 0x80800000u) == 0u);
+    DUET_CHECK(h.gc.readData(0u) == 0xFFFFFFFFu);
+
+    // gap1 and gap2 are both included in cmdDelay for nonzero lengths.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u,
+                      0x20000000u | 0x80000000u | (1u << 24u) |
+                          (3u << 16u) | 2u);
+    h.runTo(84u);
+    DUET_CHECK(!h.gc.dataReady(0u));
+    h.tick();
+    DUET_CHECK(h.now == 85u);
+    DUET_CHECK(h.gc.dataReady(0u));
+
+    // 8-cycle byte clock first word.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u,
+                      0x20000000u | 0x80000000u | (1u << 24u) |
+                          0x08000000u);
+    h.runTo(95u);
+    DUET_CHECK(!h.gc.dataReady(0u));
+    h.tick();
+    DUET_CHECK(h.now == 96u);
+    DUET_CHECK(h.gc.dataReady(0u));
+
+    // gap2 is re-inserted whenever the next byte position is a multiple of
+    // 0x200. For N=2 (0x400 bytes), word k is due at 80 + 20k for k<=127 and
+    // at 80 + 20*127 + 40 for word 128.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u,
+                      0x20000000u | 0x80000000u | (2u << 24u) |
+                          (4u << 16u));
+    for (unsigned k = 0u; k < 256u; ++k) {
+        const std::uint64_t expected =
+            k <= 127u ? 80u + 20u * k
+                      : 2660u + 20u * static_cast<std::uint64_t>(k - 128u);
+        std::uint64_t guard = 0u;
+        while (!h.gc.dataReady(0u) && guard < 20000u) {
+            h.tick();
+            ++guard;
+        }
+        DUET_CHECK(h.gc.dataReady(0u));
+        DUET_CHECK(h.now == expected);
+        DUET_CHECK(h.gc.readData(0u) == 0x12345678u);
+    }
+    DUET_CHECK(!h.gc.transferBusy());
+
+    // FIFO holds at most two words; production stalls and later catches up
+    // using the original schedule. The transfer completes only after the
+    // final FIFO read, raising IRQ 19 at that moment.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (1u << 24u));
+    h.runTo(200u);
+    DUET_CHECK(h.gc.dataReady(0u));
+    DUET_CHECK((h.gc.readRomCtrl(0u) & 0x00800000u) != 0u);
+    DUET_CHECK(h.gc.readData(0u) == 0x12345678u);
+    DUET_CHECK(h.gc.readData(0u) == 0x12345678u);
+    DUET_CHECK(!h.gc.dataReady(0u));
+    DUET_CHECK(h.gc.transferBusy());
+    h.tick();  // cycle 201: two overdue words become available
+    DUET_CHECK(h.gc.dataReady(0u));
+    unsigned readCount = 2u;
+    std::uint64_t guard = 0u;
+    while (readCount < 128u && guard < 100000u) {
+        if (h.gc.dataReady(0u)) {
+            const std::uint32_t word = h.gc.readData(0u);
+            DUET_CHECK(word == 0x12345678u);
+            ++readCount;
+            if (readCount < 128u) {
+                DUET_CHECK(h.events.empty());
+                DUET_CHECK(h.gc.transferBusy());
+            } else {
+                DUET_CHECK(h.events.size() == 1u);
+                DUET_CHECK(h.events[0].slot == 0u && h.events[0].bit == 19u);
+            }
+        } else {
+            h.tick();
+            ++guard;
+        }
+    }
+    DUET_CHECK(readCount == 128u);
+    DUET_CHECK(!h.gc.transferBusy());
+    DUET_CHECK(h.gc.readData(0u) == 0xFFFFFFFFu);
+
+    // WR=1 (write transfer) is unsupported: deterministic no-data completion
+    // at cmdDelay with no fabricated response and no data port handshake.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u);
+    programCommand(h, 0u, kCmd90);
+    h.gc.writeRomCtrl(0u,
+                      0x20000000u | 0x80000000u | (1u << 24u) |
+                          (2u << 16u) | 0x40000000u);
+    h.runTo(49u);
+    DUET_CHECK(h.gc.transferBusy());
+    DUET_CHECK(!h.gc.dataReady(0u));
+    DUET_CHECK(h.events.empty());
+    h.tick();
+    DUET_CHECK(h.now == 50u);
+    DUET_CHECK(!h.gc.transferBusy());
+    DUET_CHECK(!h.gc.dataReady(0u));
+    DUET_CHECK(h.gc.readData(0u) == 0xFFFFFFFFu);
+    DUET_CHECK(h.events.size() == 1u);
+    DUET_CHECK(h.events[0].slot == 0u && h.events[0].bit == 19u);
+}
+
+void testInterruptsAndOwnership() {
+    // IRQ 19 goes only to the transfer-owning slot.
+    {
+        Harness h(false);
+        resetController(h);
+        h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u);
+        h.gc.writeAuxSpiCnt(1u, 0x8000u | 0x4000u);
+        programCommand(h, 0u, kCmd90);
+        h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+        h.runTo(60u);
+        DUET_CHECK(h.gc.readData(0u) == 0x12345678u);
+        DUET_CHECK(h.events.size() == 1u);
+        DUET_CHECK(h.events[0].slot == 0u && h.events[0].bit == 19u);
+
+        resetController(h);
+        h.gc.writeExmemCnt(0u, 0x0800u);
+        h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u);
+        h.gc.writeAuxSpiCnt(1u, 0x8000u | 0x4000u);
+        programCommand(h, 1u, kCmd90);
+        h.gc.writeRomCtrl(1u, 0x20000000u | 0x80000000u | (7u << 24u));
+        h.runTo(60u);
+        DUET_CHECK(h.gc.readData(1u) == 0x12345678u);
+        DUET_CHECK(h.events.size() == 1u);
+        DUET_CHECK(h.events[0].slot == 1u && h.events[0].bit == 19u);
+    }
+
+    // Clearing bit 14 before completion suppresses IRQ 19.
+    {
+        Harness h(false);
+        resetController(h);
+        h.gc.writeAuxSpiCnt(0u, 0x8000u | 0x4000u);
+        programCommand(h, 0u, kCmd90);
+        h.gc.writeRomCtrl(0u, 0x20000000u | 0x80000000u | (7u << 24u));
+        h.runTo(60u);
+        h.gc.writeAuxSpiCnt(0u, 0x8000u);  // clear bit 14 before final read
+        DUET_CHECK(h.gc.readData(0u) == 0x12345678u);
+        DUET_CHECK(!h.gc.transferBusy());
+        DUET_CHECK(h.events.empty());
+    }
+
+    // Mount/unmount raise IRQ 20 on both slots; reset does not.
+    {
+        GameCardController gc;
+        std::vector<IrqEvent> events;
+        gc.attachIrq(
+            [](void* context, unsigned slot, unsigned bit) {
+                static_cast<std::vector<IrqEvent>*>(context)->push_back({slot, bit});
+            },
+            &events);
+        TestCartridge cart;
+        fillSyntheticRom(cart.rom);
+        gc.tick(0u);
+        gc.mount(&cart);
+        DUET_CHECK(events.size() == 2u);
+        DUET_CHECK(events[0].slot == 0u && events[0].bit == 20u);
+        DUET_CHECK(events[1].slot == 1u && events[1].bit == 20u);
+        events.clear();
+        gc.mount(&cart);
+        DUET_CHECK(events.size() == 2u);
+        events.clear();
+        gc.reset();
+        DUET_CHECK(events.empty());
+        gc.unmount();
+        DUET_CHECK(events.size() == 2u);
+        DUET_CHECK(events[0].slot == 0u && events[0].bit == 20u);
+        DUET_CHECK(events[1].slot == 1u && events[1].bit == 20u);
+        events.clear();
+        gc.unmount();  // unmounting an empty slot still signals media change
+        DUET_CHECK(events.size() == 2u);
+        events.clear();
+        gc.mount(nullptr);
+        DUET_CHECK(events.size() == 2u);
+    }
+}
+
+void testSpiTransport() {
+    Harness h(false);
+
+    // Baud 1 => 128 cycles; busy bit visible until completion; exchange
+    // happens on completion; data read returns the received byte.
+    resetController(h);
+    h.cart.backup.selectLog.clear();
+    h.cart.backup.transfers.clear();
+    h.gc.writeAuxSpiCnt(0u, 0xA001u);  // enable, SPI mode, baud 1, no hold
+    h.gc.writeAuxSpiData(0u, 0xA5u);
+    DUET_CHECK(h.gc.spiBusy(0u));
+    DUET_CHECK((h.gc.readAuxSpiCnt(0u) & 0x80u) != 0u);
+    DUET_CHECK(h.gc.readAuxSpiData(0u) == 0xA5u);
+    h.runTo(127u);
+    DUET_CHECK(h.gc.spiBusy(0u));
+    DUET_CHECK(h.cart.backup.transfers.empty());
+    h.tick();
+    DUET_CHECK(h.now == 128u);
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    DUET_CHECK((h.gc.readAuxSpiCnt(0u) & 0x80u) == 0u);
+    DUET_CHECK(h.cart.backup.transfers.size() == 1u);
+    DUET_CHECK(h.cart.backup.transfers[0] == 0xA5u);
+    DUET_CHECK(h.gc.readAuxSpiData(0u) == static_cast<std::uint8_t>(0xA5u ^ 0xAAu));
+    DUET_CHECK(!h.cart.backup.selected);
+    DUET_CHECK(h.events.empty());  // AUXSPI transfer raises no IRQ 19
+
+    // Baud 0 = 64 cycles, baud 3 = 512 cycles.
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0xA000u);
+    h.gc.writeAuxSpiData(0u, 0x11u);
+    h.runTo(63u);
+    DUET_CHECK(h.gc.spiBusy(0u));
+    h.tick();
+    DUET_CHECK(h.now == 64u);
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    resetController(h);
+    h.gc.writeAuxSpiCnt(0u, 0xA003u);
+    h.gc.writeAuxSpiData(0u, 0x22u);
+    h.runTo(511u);
+    DUET_CHECK(h.gc.spiBusy(0u));
+    h.tick();
+    DUET_CHECK(h.now == 512u);
+    DUET_CHECK(!h.gc.spiBusy(0u));
+
+    // Hold chip select (bit 6) keeps the device selected between bytes;
+    // clearing bit 6 before the last transfer deselects after it.
+    resetController(h);
+    h.cart.backup.selectLog.clear();
+    h.cart.backup.transfers.clear();
+    h.gc.writeAuxSpiCnt(0u, 0xA040u);
+    h.gc.writeAuxSpiData(0u, 0x11u);
+    h.runTo(64u);
+    DUET_CHECK(h.cart.backup.selected);
+    DUET_CHECK(h.cart.backup.selectLog.size() == 1u);
+    DUET_CHECK(h.cart.backup.selectLog[0] == true);
+    h.gc.writeAuxSpiData(0u, 0x22u);
+    DUET_CHECK(h.gc.spiBusy(0u));
+    h.runTo(128u);
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    DUET_CHECK(h.cart.backup.selected);
+    DUET_CHECK(h.cart.backup.selectLog.size() == 1u);  // stays selected
+    DUET_CHECK(h.cart.backup.transfers.size() == 2u);
+    h.gc.writeAuxSpiCnt(0u, 0xA000u);  // hold cleared while idle
+    DUET_CHECK(h.cart.backup.selected);
+    h.gc.writeAuxSpiData(0u, 0x33u);
+    h.runTo(h.now + 63u);
+    DUET_CHECK(h.gc.spiBusy(0u));
+    h.tick();
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    DUET_CHECK(!h.cart.backup.selected);
+    DUET_CHECK(h.cart.backup.selectLog.size() == 2u);
+    DUET_CHECK(h.cart.backup.selectLog[1] == false);
+    DUET_CHECK(h.cart.backup.transfers.size() == 3u);
+
+    // Writing data while an SPI byte is busy is ignored.
+    resetController(h);
+    h.cart.backup.transfers.clear();
+    h.gc.writeAuxSpiCnt(0u, 0xA000u);
+    h.gc.writeAuxSpiData(0u, 0x44u);
+    h.gc.writeAuxSpiData(0u, 0x55u);
+    h.runTo(64u);
+    DUET_CHECK(h.cart.backup.transfers.size() == 1u);
+    DUET_CHECK(h.cart.backup.transfers[0] == 0x44u);
+
+    // Disabling the slot cancels a busy transfer and releases chip select.
+    resetController(h);
+    h.cart.backup.selectLog.clear();
+    h.cart.backup.transfers.clear();
+    h.gc.writeAuxSpiCnt(0u, 0xA040u);
+    h.gc.writeAuxSpiData(0u, 0x11u);
+    h.runTo(64u);
+    DUET_CHECK(h.cart.backup.selected);
+    h.gc.writeAuxSpiCnt(0u, 0xA000u);
+    h.gc.writeAuxSpiData(0u, 0x22u);
+    DUET_CHECK(h.gc.spiBusy(0u));
+    h.gc.writeAuxSpiCnt(0u, 0x2000u);  // clear slot enable
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    DUET_CHECK(!h.cart.backup.selected);
+    const std::size_t transfersBefore = h.cart.backup.transfers.size();
+    h.runTo(h.now + 500u);
+    DUET_CHECK(h.cart.backup.transfers.size() == transfersBefore);
+
+    // Leaving SPI mode cancels a busy transfer and releases chip select.
+    resetController(h);
+    h.cart.backup.selectLog.clear();
+    h.cart.backup.transfers.clear();
+    h.gc.writeAuxSpiCnt(0u, 0xA040u);
+    h.gc.writeAuxSpiData(0u, 0x11u);
+    h.runTo(64u);
+    DUET_CHECK(h.cart.backup.selected);
+    h.gc.writeAuxSpiCnt(0u, 0xA000u);
+    h.gc.writeAuxSpiData(0u, 0x22u);
+    h.gc.writeAuxSpiCnt(0u, 0x8000u);  // leave SPI mode (bit 13 clear)
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    DUET_CHECK(!h.cart.backup.selected);
+    h.runTo(h.now + 500u);
+    DUET_CHECK(h.cart.backup.transfers.size() == 1u);
+
+    // Disabling the slot while a held chip select is idle deselects it.
+    resetController(h);
+    h.cart.backup.selectLog.clear();
+    h.gc.writeAuxSpiCnt(0u, 0xA040u);
+    h.gc.writeAuxSpiData(0u, 0x11u);
+    h.runTo(64u);
+    DUET_CHECK(h.cart.backup.selected);
+    h.gc.writeAuxSpiCnt(0u, 0x2000u);
+    DUET_CHECK(!h.cart.backup.selected);
+
+    // Ownership change cancels SPI and deselects without IRQ 19.
+    resetController(h);
+    h.cart.backup.selectLog.clear();
+    h.cart.backup.transfers.clear();
+    h.gc.writeAuxSpiCnt(0u, 0xA040u);
+    h.gc.writeAuxSpiData(0u, 0x11u);
+    h.runTo(64u);
+    DUET_CHECK(h.cart.backup.selected);
+    h.gc.writeAuxSpiCnt(0u, 0xA000u);
+    h.gc.writeAuxSpiData(0u, 0x22u);
+    h.gc.writeExmemCnt(0u, 0x0800u);
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    DUET_CHECK(!h.cart.backup.selected);
+    DUET_CHECK(h.events.empty());
+    h.runTo(h.now + 500u);
+    DUET_CHECK(h.cart.backup.transfers.size() == 1u);
+
+    // Non-owner writes to AUXSPIDATA are ignored; the owner can transfer.
+    resetController(h);
+    h.gc.writeExmemCnt(0u, 0x0800u);
+    h.cart.backup.transfers.clear();
+    h.gc.writeAuxSpiCnt(0u, 0xA000u);
+    h.gc.writeAuxSpiData(0u, 0x77u);
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    h.gc.writeAuxSpiCnt(1u, 0xA000u);
+    h.gc.writeAuxSpiData(1u, 0x66u);
+    DUET_CHECK(h.gc.spiBusy(1u));
+    h.runTo(h.now + 64u);
+    DUET_CHECK(h.cart.backup.transfers.size() == 1u);
+    DUET_CHECK(h.cart.backup.transfers[0] == 0x66u);
+    DUET_CHECK(h.gc.readAuxSpiData(1u) ==
+               static_cast<std::uint8_t>(0x66u ^ 0xAAu));
+
+    // Cartridge without a backup device and empty slot both return 0xFF.
+    {
+        resetController(h);
+        TestCartridge noBackup;
+        fillSyntheticRom(noBackup.rom);
+        noBackup.hasBackup = false;
+        h.gc.mount(&noBackup);
+        h.events.clear();
+        h.gc.writeAuxSpiCnt(0u, 0xA000u);
+        h.gc.writeAuxSpiData(0u, 0x99u);
+        const std::uint64_t due = h.now + 64u;
+        h.runTo(due);
+        DUET_CHECK(!h.gc.spiBusy(0u));
+        DUET_CHECK(h.gc.readAuxSpiData(0u) == 0xFFu);
+
+        h.gc.unmount();
+        h.events.clear();
+        h.gc.writeAuxSpiCnt(0u, 0xA000u);
+        h.gc.writeAuxSpiData(0u, 0x99u);
+        h.runTo(h.now + 64u);
+        DUET_CHECK(!h.gc.spiBusy(0u));
+        DUET_CHECK(h.gc.readAuxSpiData(0u) == 0xFFu);
+    }
+}
+
+void testMountUnmountResetSemantics() {
+    Harness h;
+    // Constructor mount resets the cartridge and backup, raises IRQ 20 twice.
+    DUET_CHECK(h.cart.resets == 1);
+    DUET_CHECK(h.cart.backup.resets == 1);
+    DUET_CHECK(h.gc.mounted());
+    DUET_CHECK(h.gc.cartridge() == &h.cart);
+
+    // Start a KEY1 transfer with data waiting and SPI selected; mounting a
+    // new cartridge resets both cartridges, deselects the old backup, cancels
+    // the transfer and raises only IRQ 20.
+    enterKey1(h);
+    startKey1Command(h, kCipher1x, 1u);
+    h.runTo(h.now + 100u);
+    DUET_CHECK(h.gc.transferBusy());
+    DUET_CHECK(h.gc.dataReady(0u));
+
+    // Also hold an AUXSPI backup selection on the old cartridge.
+    h.gc.writeAuxSpiCnt(0u, 0xA040u);
+    h.gc.writeAuxSpiData(0u, 0x12u);
+    h.runTo(h.now + 64u);
+    DUET_CHECK(h.cart.backup.selected);
+
+    h.events.clear();
+    TestCartridge other;
+    fillSyntheticRom(other.rom);
+    const int oldCartResets = h.cart.resets;
+    const int oldBackupResets = h.cart.backup.resets;
+    h.gc.mount(&other);
+    DUET_CHECK(h.gc.cartridge() == &other);
+    DUET_CHECK(!h.gc.transferBusy());
+    DUET_CHECK(!h.gc.dataReady(0u));
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    DUET_CHECK(!h.cart.backup.selected);
+    DUET_CHECK(h.cart.resets == oldCartResets + 1);
+    DUET_CHECK(h.cart.backup.resets == oldBackupResets + 1);
+    DUET_CHECK(other.resets == 1);
+    DUET_CHECK(other.backup.resets == 1);
+    DUET_CHECK(h.events.size() == 2u);
+    DUET_CHECK(h.events[0].slot == 0u && h.events[0].bit == 20u);
+    DUET_CHECK(h.events[1].slot == 1u && h.events[1].bit == 20u);
+    // Key table retained and KEY2 state/phase reset: a fresh 3C + 1x starts
+    // with the reset stream again.
+    DUET_CHECK(h.gc.hasKeyTable());
+    enterKey1(h);
+    startKey1Command(h, kCipher1x, 4u);
+    DUET_CHECK(takeWord(h, 0u) == 0x813AC5FFu);
+
+    // reset() retains the cartridge and key table, resets the protocol state
+    // and calls cartridge + backup reset on the mounted cartridge.
+    const int mountedResetsBefore = other.resets;
+    const int mountedBackupResetsBefore = other.backup.resets;
+    resetController(h);
+    DUET_CHECK(other.resets == mountedResetsBefore + 1);
+    DUET_CHECK(other.backup.resets == mountedBackupResetsBefore + 1);
+    DUET_CHECK(h.gc.mounted());
+    DUET_CHECK(h.gc.cartridge() == &other);
+    DUET_CHECK(h.gc.hasKeyTable());
+
+    // unmount resets and deselects the mounted cartridge/backup, clears the
+    // slot and raises IRQ 20 on both CPUs.
+    const int otherCartResets = other.resets;
+    const int otherBackupResets = other.backup.resets;
+    h.gc.writeAuxSpiCnt(0u, 0xA040u);
+    h.gc.writeAuxSpiData(0u, 0x34u);
+    h.runTo(h.now + 64u);
+    DUET_CHECK(other.backup.selected);
+    h.events.clear();
+    h.gc.unmount();
+    DUET_CHECK(!h.gc.mounted());
+    DUET_CHECK(h.gc.cartridge() == nullptr);
+    DUET_CHECK(other.resets == otherCartResets + 1);
+    DUET_CHECK(other.backup.resets == otherBackupResets + 1);
+    DUET_CHECK(!other.backup.selected);
+    DUET_CHECK(h.events.size() == 2u);
+    DUET_CHECK(h.events[0].slot == 0u && h.events[0].bit == 20u);
+    DUET_CHECK(h.events[1].slot == 1u && h.events[1].bit == 20u);
+
+    // mountRom validation rejects null/empty/too-large views and leaves the
+    // current mount unchanged.
+    DUET_CHECK(!h.gc.mountRom(nullptr, 16u));
+    DUET_CHECK(!h.gc.mountRom(other.rom.data(), 0u));
+    DUET_CHECK(!h.gc.mounted());
+    DUET_CHECK(h.gc.mountRom(other.rom.data(), other.rom.size()));
+    DUET_CHECK(h.gc.mounted());
+    DUET_CHECK(h.gc.cartridge() != nullptr);
+    DUET_CHECK(h.gc.cartridge()->size() == 0x10000u);
+    DUET_CHECK(h.gc.cartridge()->readByte(0x0Cu) == 0x41u);
+    if (sizeof(std::size_t) > 4u) {
+        DUET_CHECK(!h.gc.mountRom(other.rom.data(),
+                                  static_cast<std::size_t>(0x100000000ull)));
+        DUET_CHECK(h.gc.mounted());  // failed mount leaves existing view
+        DUET_CHECK(h.gc.cartridge()->size() == 0x10000u);
+    }
+    // User key table still loaded after unmount/mountRom.
+    DUET_CHECK(h.gc.hasKeyTable());
+    // Mounting a view then unmounting clears the view bytes reference safely.
+    h.gc.unmount();
+    DUET_CHECK(!h.gc.mounted());
+    DUET_CHECK(h.gc.cartridge() == nullptr);
+}
+
+}  // namespace
+
+int main() {
+    testRomImageAndCartridge();
+    testKeyTableLoading();
+    testRegisterBanksAndMasks();
+    testExmemCntBehaviour();
+    testStartGatingAndReset();
+    testUnencryptedCommands();
+    testKey1VectorsAndStreams();
+    testKey1SecureBlocks();
+    testKey2CommandsAndStuck();
+    testSeedPortApplication();
+    testTimingAndFifo();
+    testInterruptsAndOwnership();
+    testSpiTransport();
+    testMountUnmountResetSemantics();
+
+    std::printf("duet_cart_tests: %d checks, %d failures\n",
+                duet::test::checks, duet::test::failures);
+    return duet::test::failures == 0 ? 0 : 1;
+}

@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "duet/audio/sound.h"
+#include "duet/cart/game_card.h"
 #include "duet/cpu/cpu.h"
 #include "duet/memory/memory_bus.h"
 #include "duet/system/dma.h"
@@ -40,6 +41,14 @@ namespace duet::system {
 //   0x04000180             IPCSYNC, both CPUs, 16-bit per-CPU view
 //   0x04000184             IPCFIFOCNT, both CPUs, 16-bit per-CPU copy
 //   0x04000188             IPCFIFOSEND, both CPUs, 32-bit write-only
+//   0x040001A0             AUXSPICNT, per CPU, 16-bit read/write
+//   0x040001A2             AUXSPIDATA, per CPU, 8-bit read/write
+//   0x040001A4             ROMCTRL, per CPU, 32-bit read/write
+//   0x040001A8-0x040001AF  CARD_COMMAND, per CPU, 8-bit write-only (reads zero)
+//   0x040001B0/0x040001B4  KEY2 seed low, per CPU, 32-bit read/write
+//   0x040001B8/0x040001BA  KEY2 seed high, per CPU, 16-bit read/write
+//   0x04000204             EXMEMCNT, both CPUs, 16-bit read/write
+//   0x04100010             Game Card data port, per CPU, 32-bit read/write
 //   0x04000208             IME, per CPU, 16-bit and 32-bit read/write
 //   0x04000210             IE, per CPU, 32-bit read/write
 //   0x04000214             IF, per CPU, 32-bit read/write (write-1-to-clear)
@@ -66,7 +75,8 @@ public:
               DmaController& arm9Dma,
               DmaController& arm7Dma,
               Ipc& ipc,
-              audio::SoundUnit& sound);
+              audio::SoundUnit& sound,
+              cart::GameCardController& gameCard);
     SystemBus(const SystemBus&) = delete;
     SystemBus& operator=(const SystemBus&) = delete;
     SystemBus(SystemBus&&) = delete;
@@ -132,6 +142,23 @@ private:
         unsigned bank = 0u;
     };
 
+    struct GameCardSlot {
+        cart::GameCardController* controller = nullptr;
+        unsigned slot = 0u;
+    };
+
+    struct GameCardCommandSlot {
+        cart::GameCardController* controller = nullptr;
+        unsigned slot = 0u;
+        unsigned index = 0u;
+    };
+
+    struct GameCardSeedSlot {
+        cart::GameCardController* controller = nullptr;
+        unsigned slot = 0u;
+        unsigned seedIndex = 0u;
+    };
+
     struct SoundChannelSlot {
         audio::SoundUnit* sound = nullptr;
         unsigned channel = 0u;
@@ -155,6 +182,7 @@ private:
     };
 
     void addInterruptRegisters(InterruptController& controller, cpu::CpuModel cpu);
+    void addGameCardRegisters(cart::GameCardController& gameCard);
     void addTimerRegisters(TimerBank& bank, cpu::CpuModel cpu);
     void addDmaRegisters(DmaController& controller, cpu::CpuModel cpu);
     void addIpcRegisters(Ipc& ipc);
@@ -163,6 +191,23 @@ private:
     void addSoundRegisters(audio::SoundUnit& sound);
 
     // MMIO handlers. Register handlers never fail.
+    static void readExmemCnt(const void* context, std::uint32_t& value);
+    static void writeExmemCnt(void* context, std::uint32_t value);
+    static void readAuxSpiCnt(const void* context, std::uint32_t& value);
+    static void writeAuxSpiCnt(void* context, std::uint32_t value);
+    static void readAuxSpiData(const void* context, std::uint32_t& value);
+    static void writeAuxSpiData(void* context, std::uint32_t value);
+    static void readRomCtrl(const void* context, std::uint32_t& value);
+    static void writeRomCtrl(void* context, std::uint32_t value);
+    static void readCardCommand(const void* context, std::uint32_t& value);
+    static void writeCardCommand(void* context, std::uint32_t value);
+    static void readSeedLow(const void* context, std::uint32_t& value);
+    static void writeSeedLow(void* context, std::uint32_t value);
+    static void readSeedHigh(const void* context, std::uint32_t& value);
+    static void writeSeedHigh(void* context, std::uint32_t value);
+    static void readCardData(const void* context, std::uint32_t& value);
+    static void writeCardData(void* context, std::uint32_t value);
+
     static void readIme(const void* context, std::uint32_t& value);
     static void writeIme(void* context, std::uint32_t value);
     static void readIe(const void* context, std::uint32_t& value);
@@ -234,6 +279,9 @@ private:
     memory::MemoryBus& memory_;
     video::VideoMemory& videoMemory_;
     MmioBus mmio_;
+    GameCardSlot gameCardSlots_[2]{};
+    GameCardCommandSlot gameCardCommandSlots_[2][8]{};
+    GameCardSeedSlot gameCardSeedSlots_[2][2]{};
     TimerSlot timerSlots_[2][TimerBank::kTimerCount]{};
     KeyCntSlot keyCntSlots_[2]{};
     DmaSlot dmaSlots_[2][DmaController::kChannelCount]{};
