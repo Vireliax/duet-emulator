@@ -71,6 +71,16 @@ public:
     virtual bool write8(CpuModel cpu, std::uint32_t address, std::uint8_t value) = 0;
     virtual bool write16(CpuModel cpu, std::uint32_t address, std::uint16_t value) = 0;
     virtual bool write32(CpuModel cpu, std::uint32_t address, std::uint32_t value) = 0;
+
+    // Advisory hook used by Cpu::step() to publish the address of the
+    // instruction currently executing for this CPU. Buses that model
+    // BIOS read-protection use it; other buses inherit this no-op. After a
+    // step completes (or when no instruction is executing) the address is
+    // reported as 0xFFFFFFFF.
+    virtual void setExecutionPc(CpuModel cpu, std::uint32_t address) {
+        (void)cpu;
+        (void)address;
+    }
 };
 
 class Arm9System;
@@ -136,6 +146,17 @@ public:
     // Address of the next instruction to execute.
     std::uint32_t pc() const noexcept { return pc_; }
     void setPc(std::uint32_t address) noexcept;
+
+    // Host-side ARM946E-S CP15 access for boot configuration. Both return
+    // false on an ARM7TDMI, an unimplemented encoding, or a rejected access;
+    // writeArm9Cp15() performs the same register updates a privileged guest
+    // MCR would, without an instruction fetch.
+    bool writeArm9Cp15(std::uint32_t crn, std::uint32_t crm,
+                       std::uint32_t opcode1, std::uint32_t opcode2,
+                       std::uint32_t value) noexcept;
+    bool readArm9Cp15(std::uint32_t crn, std::uint32_t crm,
+                      std::uint32_t opcode1, std::uint32_t opcode2,
+                      std::uint32_t& value) noexcept;
 
     std::uint32_t cpsr() const noexcept { return cpsr_; }
     // Reserved bits read as zero. An invalid mode field leaves the previous

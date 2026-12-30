@@ -1,0 +1,150 @@
+# Firmware and boot sequence (Milestone 10)
+
+This document is the reference for Duet's platform-neutral firmware abstraction, SPI firmware flash and host, POSTFLG/BIOSPROT registers, and the two supported boot paths. The implementation lives in `native/include/duet/firmware/`, `native/include/duet/system/spi.h`, `native/include/duet/system/boot.h`, and their `native/src/` counterparts; `SystemBus` maps the registers and `Machine` ticks the SPI host on the shared master clock.
+
+Duet bundles no firmware, BIOS images, ROMs, or keys. Every image is supplied at runtime by the host.
+
+## Clean-room scope and evidence
+
+Behavior is implemented from public Nintendo DS hardware documentation (principally GBATEK's DS Firmware, SPI, and POSTFLG/BIOSPROT sections) and exercised with synthetic firmware and cartridge fixtures. Other emulators (melonDS) were consulted only as a behavioral reference for direct-boot register/RAM values, not as a source to copy code or as proof of hardware accuracy. Nothing here claims that a commercial game boots.
+
+## Firmware image
+
+`duet::firmware::Firmware` holds one validated user-supplied image of exactly 256 KiB (`kImageSize = 0x40000`), the capacity of the original DS SPI firmware flash. Hosts read their own file and pass bytes to `load()`; no file I/O lives in the core. A failed `load()` records the error in `validationError()` and leaves any previously loaded image untouched.
+
+`Firmware::validateImage(data, size)` checks:
+
+- **Size:** non-null and exactly `0x40000` bytes (512 KiB DSi/iQue images are rejected).
+- **Identifier:** bytes `0x08..0x0A` are `"MAC"` or bytes `0x08..0x0B` are `"XBOO"`.
+- **Console type:** byte `0x1D` is `0xFF` (original DS), `0x00`, or `0x20`.
+- **Chip size:** the field at `0x14` has chip-size code `2` (2 × 128 KiB = 256 KiB) in bits 12-15.
+- **Boot part addresses:** the part 1 (`0x0C`), part 2 (`0x10`), part 3 (`0x00`), part 4 (`0x02`), and part 5 (`0x16`) address fields, shifted as documented, are nonzero and inside the 256 KiB image.
+- **User-settings offset:** the field at `0x20` shifted left by 3 is exactly `0x3FE00`.
+- **Wi-Fi configuration:** its length field at `0x2C` is nonzero, fits below `0x200`, and the CRC-16 at `0x2A` (seed `0x0000`, covering the length field at `0x2C` for `wifiLength` bytes) matches.
+- **User settings:** at least one of the two areas at `0x3FE00` / `0x3FF00` has version `5`, update counter `<= 0x7F`, and a matching CRC-16 (seed `0xFFFF` over the first `0x70` bytes stored at `+0x72`).
+
+`crc16()` is the reflected CRC-16 with polynomial `0xA001` used by the DS BIOS (`SWI 0Eh`).
+
+User-settings selection follows GBATEK: when both areas are valid, area 1 is newer if and only if `count1 == ((count0 + 1) & 0x7F)`; otherwise area 0 is newer. When only one area is valid, that area is used. `copyUserSettings()` returns the newest area's `0x70` bytes.
+
+## SPI flash device
+
+The `Firmware` object also exposes the SPI flash chip that the guest talks to. `resetFlashDevice()` (and `Machine::reset()` via the SPI host) clears protocol state — deselect, WEL = 0, leave deep power-down, abort any command — while keeping the image and any guest-written bytes. `clear()` discards the image entirely.
+
+`setChipSelect(bool)` drives `/CS` and `transfer(mosi)` performs one byte exchange while selected. Supported commands:
+
+| Opcode | Command | Behavior |
+|---|---|---|
+| `06` | WREN | Sets WEL. |
+| `04` | WRDI | Clears WEL. |
+| `9F` | RDID | Returns `20 40 12` then `FF`. |
+| `05` | RDSR | Returns bit 1 = WEL, bit 0 = WIP (always 0). |
+| `03` | READ | 3-byte address, then endless read wrapping at 256 KiB. |
+| `0B` | FAST READ | As READ with one dummy byte first. |
+| `02` | PP | 3-byte address + up to 256 data bytes; page program (AND with existing bytes), wraps inside the addressed 256-byte page, commits on `/CS` release when WEL is set. |
+| `0A` | PW | 3-byte address + data; page write (unprogrammed page bytes become `0xFF`), same wrap/commit rules. |
+| `DB` | Page erase | Erases the addressed 256-byte page on release. |
+| `D8` | Sector erase | Erases the addressed 64 KiB sector on release. |
+| `B9` | Deep power-down | Ignores everything except `AB`. |
+| `AB` | Release | Leaves deep power-down. |
+
+Extra program bytes beyond 256 are ignored, unknown opcodes return `0xFF` and leave state unchanged, and erase/program release with WEL clear is a no-op. A missing image behaves like an absent chip (`0xFF` reads, no writes).
+
+## SPI host
+
+`duet::system::SpiController` implements the original DS ARM7 SPI host:
+
+| Address | Register | Width | Access |
+|---|---|---|---|
+| `0x040001C0` | `SPICNT` | 16-bit | ARM7 only, read/write; stored mask `0xCF03` (excluding live busy bit 7) |
+| `0x040001C2` | `SPIDATA` | 8-bit | ARM7 only, read/write |
+
+`SPICNT` bits: 0-1 baud, 7 live busy, 8-9 device (0 Powerman, 1 Firmware, 2 Touchscreen, 3 Reserved), 10 16-bit bug flag (stored, no behavior), 11 CS hold, 14 IRQ enable, 15 enable.
+
+- A `SPIDATA` write starts one byte exchange only when the host is enabled and idle; writes while disabled or busy are ignored.
+- The byte takes `64 << baud` master cycles. Completion clears busy, stores the received byte, raises ARM7 IRQ bit 23 (`IF`) when IRQ enable is set, and releases chip select if hold is clear (or the host was disabled / the device changed during the byte).
+- While hold is set, chip select stays asserted across bytes. Clearing hold while idle does not deselect immediately; the next completed transfer releases it. Disabling the host or changing the device while idle deselects immediately.
+- Device 1 with a loaded firmware exchanges bytes with the `Firmware` SPI flash; absent devices (Powerman, Touchscreen, Reserved) and a missing firmware return `0xFF` and accept writes as no-ops.
+- `SPIDATA` reads return the last received byte when enabled and idle, otherwise `0`. Busy reads as bit 7 of `SPICNT`.
+- `reset()` clears host registers/busy and resets the attached flash's protocol state without touching flash contents.
+
+`Machine` attaches its owned `Firmware` to the SPI host, routes the completion IRQ to the ARM7 interrupt controller bit 23, and calls `SpiController::tick(masterCycle)` once per master cycle so transfers complete on the shared timeline. Split `runMasterCycles()` chunks produce identical results.
+
+## POSTFLG and BIOSPROT
+
+### POSTFLG (`0x04000300`, 8-bit, both CPUs)
+
+Owned by `BootController`. Bit 0 is set-only on both CPUs; on ARM9 bit 1 is a normal read/write bit. ARM7 writes are accepted only while ARM7's executing PC is below `0x4000` (inside ARM7 BIOS); `Machine` informs the register through the execution-PC hook that `Cpu::step()` drives. Host direct reads/writes with no executing instruction follow the outside-BIOS rule. Reset clears POSTFLG.
+
+### BIOSPROT (`0x04000308`, 32-bit, ARM7 only)
+
+Implemented in `MemoryBus`. Reset value is 0 (protection disabled; M2 behavior is preserved, so a loaded ARM7 BIOS is readable by ARM7). The first nonzero write locks the register to `value & ~1`; later writes are ignored. While the locked value is nonzero:
+
+- ARM7 reads/fetches below `0x4000` return `0xFF` bytes unless ARM7 is executing inside the BIOS.
+- Code executing below BIOSPROT can read the whole ARM7 BIOS; code executing at or above BIOSPROT can read only addresses at or above BIOSPROT.
+- Code executing outside the BIOS always sees `0xFF`.
+- ARM9 access to its own BIOS is unaffected.
+
+`Machine::reset()` clears BIOSPROT and its lock while keeping uploaded BIOS images.
+
+## Boot controller
+
+`duet::system::BootController` orchestrates the two supported paths and records deterministic diagnostics:
+
+- `BootMode`: `None`, `Firmware`, `Direct`.
+- `BootStage`: `Idle`, `ValidateFirmware`, `ValidateBios`, `ValidateCartridge`, `Reset`, `FirmwareMount`, `MemorySetup`, `CpuInit`, `Handoff`.
+- `BootError`: `None`, `FirmwareMissing`, `FirmwareInvalid`, `BiosMissing`, `BiosInvalid`, `CartridgeMissing`, `CartridgeInvalid`, `MemorySetupFailed`, `CpuInitFailed`.
+- `firmwareError()` carries the `FirmwareError` from the firmware validation step.
+
+`bootStageName()`, `bootErrorName()`, and `bootModeName()` return stable lowercase diagnostic strings for logs and automated tests. `succeeded()` is true only at stage `Handoff` with no error. Every validation failure leaves the running machine untouched: the machine is reset only after all inputs validate.
+
+Host entry points are `Machine::bootFirmware()` and `Machine::bootDirect()`; `BootController` records the last attempt. `Machine::reset()` clears POSTFLG and the diagnostics state.
+
+### Firmware boot
+
+`bootFirmware()` follows the documented DS startup handoff:
+
+1. Validate the loaded firmware (`FirmwareMissing` / `FirmwareInvalid`).
+2. Require both user-supplied BIOS images (`BiosMissing`); an invalid BIOS upload is rejected at upload time by `MemoryBus`.
+3. A mounted cartridge is optional, but if one is mounted its header must validate as below (`CartridgeInvalid`).
+4. Reset the machine, attach the firmware flash to the SPI host, and leave both CPUs at their reset vectors: ARM9 at `0xFFFF0000`, ARM7 at `0x00000000`, Supervisor mode with IRQ/FIQ masked, registers zeroed, POSTFLG 0, BIOSPROT 0, WRAMCNT 0, and `EXMEMCNT` at its reset value.
+
+The BIOS images then execute on the existing CPU/scheduler timeline when the host steps `Machine`; BIOS code is responsible for configuring WRAM, CP15, protection, displays, and cartridge boot. Duet does not emulate the firmware menu or cartridge boot menu.
+
+### Direct boot
+
+`bootDirect()` reproduces the documented direct-boot state. It requires a valid firmware image (for user settings and firmware header CRCs) and a valid mounted cartridge; BIOS images are not required.
+
+Cartridge validation requires:
+
+- a mounted cartridge of at least `0x200` bytes;
+- header CRC at `0x15E` equal to `crc16(cart[0..0x15D], seed 0xFFFF)` (the Nintendo logo bytes are not separately required);
+- ARM9 and ARM7 ROM offsets at least `0x200` with `offset + size` inside the cartridge and nonzero size;
+- ARM9 load range inside main RAM (`0x02000000-0x02FFFFFF`);
+- ARM7 load range inside main RAM or ARM7 private WRAM (`0x03800000-0x0380FFFF`);
+- both entry points inside their loaded ranges.
+
+On success the machine is reset and:
+
+- **Memory:** WRAMCNT = 3; the 512-byte header is copied to `0x027FFE00`; chip IDs to `0x027FF800/804` and `0x027FFC00/004`; header and secure-area CRCs (cart offsets `0x15E` / `0x6C`) to `0x027FF808/80A` and `0x027FFC08/C0A`; `0x5835` to `0x027FF850` and `0x027FFC10`; zero bad-cart/secure-disable flags at `0x027FF80C/80E/812` and `0x027FFC0C/C0E/C12`; `0x027FFC30 = 0xFFFF`; `0x027FFC40 = 1`; `0x027FF864 = 0`; `0x027FF868 = userSettingsOffset`; header CRCs to `0x027FF874` (part 5) and `0x027FF876` (part 3/4); the newest user-settings `0x70` bytes to `0x027FFC80`; and the raw cartridge ARM9/ARM7 binaries to their header RAM addresses.
+- **CP15 (ARM9):** control `0x00052078`; cacheable/bufferable `c2`/`c3` entries `0x42`/`0x02`; access permissions `c5` `0x15111011`/`0x05100011`; protection regions 0-7 `0x04000033`, `0x0200002B`, `0`, `0x08000035`, `0x0300001B`, `0`, `0xFFFF001D`, `0x027FF017`; DTCM region `0x0300000A` and ITCM region `0x00000020`.
+- **Registers and CPUs:** BIOSPROT locked to `0x1204`; POSTFLG = 1 on both CPUs; `EXMEMCNT` written `0xE880` (ARM9) then `0x0080` (ARM7), leaving both views reading `0xE880`; `AUXSPICNT = 0x8000` for both slots; firmware attached to SPI. Both CPUs start in Supervisor mode (`CPSR = 0xD3`) with R0-R11 = 0, R12 = R14 = entry point, System/IRQ/Supervisor stack pointers `0x03002F7C`/`0x03003F80`/`0x03003FC0` (ARM9) and `0x0380FD80`/`0x0380FF80`/`0x0380FFC0` (ARM7), and PC at the cartridge entry points.
+
+**KEY1 limitation:** the ARM9/ARM7 binaries are copied as raw cartridge bytes. The encrypted KEY1 secure area is not decrypted during direct boot, so a cartridge whose entry code is encrypted will not execute correctly under direct boot. Firmware boot is unaffected because the BIOS performs that decryption itself.
+
+## Hardware added and deliberately absent
+
+New hardware in this milestone is limited to what boot requires: the firmware flash and its SPI host, POSTFLG, and BIOSPROT, plus the execution-PC hook that lets those registers observe ARM7's PC. Powerman, Touchscreen, RTC, and Wi-Fi hardware are not modeled and appear only as absent SPI devices returning `0xFF`. The Game Card controller, AUXSPI transport, interrupt controllers, timers, DMA, IPC, display, sound, and master-clock scheduler are the existing M1-M9 implementations; direct boot only writes the documented EXMEMCNT/AUXSPICNT setup values through them.
+
+## Diagnostics and tests
+
+`duet_boot_tests` builds synthetic 256 KiB firmware images and synthetic cartridges (no copyrighted files) and covers:
+
+- firmware validation errors (missing, size, identifier, console, chip size, boot addresses, settings offset, Wi-Fi CRC, user settings) and newest-area selection;
+- SPI flash commands, WEL/commit rules, page wrap, extra program bytes, page/sector erase, deep power-down, and protocol reset;
+- SPI host masks, timing (`64 << baud`), busy/ignored writes, CS hold/selection/deselection, absent devices, IRQ bit 23, and bus/MMIO routing;
+- POSTFLG bit rules and execution-PC gating; BIOSPROT lock and read restrictions; real `Cpu::step()` execution driving both;
+- firmware boot diagnostics, BIOS/cartridge validation, reset state, and deterministic repeated boot;
+- direct-boot diagnostics, every cartridge validation rejection, the full RAM/CP15/register state, handoff execution of both CPUs on the shared timeline, repeated boot, non-default user-settings area, and ARM7 binaries loaded into main RAM.
+
+All tests are synthetic; passing them demonstrates boot plumbing and documented state setup, not compatibility with any commercial firmware or game.

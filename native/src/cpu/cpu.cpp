@@ -84,9 +84,44 @@ public:
         return system_.write32(outer_, address, value);
     }
 
+    void setExecutionPc(CpuModel cpu, std::uint32_t address) override {
+        outer_.setExecutionPc(cpu, address);
+    }
+
 private:
     Arm9System& system_;
     Bus& outer_;
+};
+
+// Bus used only for host-side CP15 register writes during boot setup. Cache
+// maintenance operations that need memory access are rejected.
+class RejectingBus final : public Bus {
+public:
+    bool fetch16(CpuModel, std::uint32_t, std::uint16_t&) const override { return false; }
+    bool fetch32(CpuModel, std::uint32_t, std::uint32_t&) const override { return false; }
+    bool read8(CpuModel, std::uint32_t, std::uint8_t&) const override { return false; }
+    bool read16(CpuModel, std::uint32_t, std::uint16_t&) const override { return false; }
+    bool read32(CpuModel, std::uint32_t, std::uint32_t&) const override { return false; }
+    bool write8(CpuModel, std::uint32_t, std::uint8_t) override { return false; }
+    bool write16(CpuModel, std::uint32_t, std::uint16_t) override { return false; }
+    bool write32(CpuModel, std::uint32_t, std::uint32_t) override { return false; }
+};
+
+class ExecutionPcGuard {
+public:
+    ExecutionPcGuard(Bus& bus, CpuModel model, std::uint32_t pc) noexcept
+        : bus_(bus), model_(model) {
+        bus_.setExecutionPc(model_, pc);
+    }
+    ~ExecutionPcGuard() {
+        bus_.setExecutionPc(model_, 0xFFFFFFFFu);
+    }
+    ExecutionPcGuard(const ExecutionPcGuard&) = delete;
+    ExecutionPcGuard& operator=(const ExecutionPcGuard&) = delete;
+
+private:
+    Bus& bus_;
+    CpuModel model_;
 };
 
 }  // namespace
@@ -406,7 +441,29 @@ void Cpu::setNzFlags(bool negative, bool zero) noexcept {
     cpsr_ = value;
 }
 
+bool Cpu::writeArm9Cp15(std::uint32_t crn, std::uint32_t crm,
+                        std::uint32_t opcode1, std::uint32_t opcode2,
+                        std::uint32_t value) noexcept {
+    if (arm9_ == nullptr) {
+        return false;
+    }
+    RejectingBus bus;
+    return arm9_->cp15Write(crn, crm, opcode1, opcode2, true, value, bus) ==
+           Arm9System::Cp15Result::Ok;
+}
+
+bool Cpu::readArm9Cp15(std::uint32_t crn, std::uint32_t crm,
+                       std::uint32_t opcode1, std::uint32_t opcode2,
+                       std::uint32_t& value) noexcept {
+    if (arm9_ == nullptr) {
+        return false;
+    }
+    return arm9_->cp15Read(crn, crm, opcode1, opcode2, true, value) ==
+           Arm9System::Cp15Result::Ok;
+}
+
 StepResult Cpu::step(Bus& bus) {
+    ExecutionPcGuard executionPc(bus, model_, pc_);
     // Interrupt lines are level-triggered and sampled at the instruction
     // boundary before the next fetch. FIQ has priority over IRQ; a masked
     // line stays pending until software clears the mask.

@@ -15,6 +15,43 @@ void MemoryBus::setWramControl(std::uint8_t value) noexcept {
 
 void MemoryBus::reset() noexcept {
     wramControl_ = 0u;
+    arm7BiosProt_ = 0u;
+    arm7BiosProtLocked_ = false;
+    executionPc_.fill(0xFFFFFFFFu);
+}
+
+void MemoryBus::setExecutionPc(cpu::CpuModel cpu, std::uint32_t address) {
+    const std::size_t slot = cpu == cpu::CpuModel::Arm946eS ? 0u : 1u;
+    executionPc_[slot] = address;
+}
+
+std::uint32_t MemoryBus::executionPc(cpu::CpuModel cpu) const noexcept {
+    const std::size_t slot = cpu == cpu::CpuModel::Arm946eS ? 0u : 1u;
+    return executionPc_[slot];
+}
+
+void MemoryBus::writeArm7BiosProt(std::uint32_t value) noexcept {
+    if (arm7BiosProtLocked_ || value == 0u) {
+        return;
+    }
+    arm7BiosProtLocked_ = true;
+    arm7BiosProt_ = value & ~1u;
+}
+
+bool MemoryBus::readBlockedByBiosProt(cpu::CpuModel cpu,
+                                      std::uint32_t address) const noexcept {
+    if (cpu != cpu::CpuModel::Arm7Tdmi || !arm7BiosLoaded_ ||
+        arm7BiosProt_ == 0u || address >= kArm7BiosSize) {
+        return false;
+    }
+    const std::uint32_t pc = executionPc_[1u];
+    if (pc >= kArm7BiosSize) {
+        return true;  // Code outside the ARM7 BIOS can never read it.
+    }
+    if (pc < arm7BiosProt_) {
+        return false;  // Below BIOSPROT may read the entire BIOS.
+    }
+    return address < arm7BiosProt_;
 }
 
 bool MemoryBus::loadArm7Bios(const std::uint8_t* data, std::size_t size) noexcept {
@@ -195,6 +232,10 @@ bool MemoryBus::read8(cpu::CpuModel cpu, std::uint32_t address, std::uint8_t& va
         value = wramControl_;
         return true;
     }
+    if (readBlockedByBiosProt(cpu, address)) {
+        value = 0xFFu;
+        return true;
+    }
 
     Location location;
     if (!locate(cpu, address, 1u, location)) {
@@ -207,6 +248,10 @@ bool MemoryBus::read8(cpu::CpuModel cpu, std::uint32_t address, std::uint8_t& va
 bool MemoryBus::read16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t& value) const {
     if ((address & 1u) != 0u) {
         return false;
+    }
+    if (readBlockedByBiosProt(cpu, address)) {
+        value = 0xFFFFu;
+        return true;
     }
 
     Location location;
@@ -223,6 +268,10 @@ bool MemoryBus::read16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t& 
 bool MemoryBus::read32(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t& value) const {
     if ((address & 3u) != 0u) {
         return false;
+    }
+    if (readBlockedByBiosProt(cpu, address)) {
+        value = 0xFFFFFFFFu;
+        return true;
     }
 
     Location location;

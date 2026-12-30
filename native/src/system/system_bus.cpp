@@ -14,7 +14,9 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
                      DmaController& arm7Dma,
                      Ipc& ipc,
                      audio::SoundUnit& sound,
-                     cart::GameCardController& gameCard)
+                     cart::GameCardController& gameCard,
+                     SpiController& spi,
+                     BootController& boot)
     : memory_(memory), videoMemory_(videoMemory) {
     (void)display;
     addInterruptRegisters(arm9Interrupts, cpu::CpuModel::Arm946eS);
@@ -28,6 +30,7 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
     addVramControlRegisters(videoMemory);
     addSoundRegisters(sound);
     addGameCardRegisters(gameCard);
+    addSpiAndBootRegisters(spi, boot);
 
     MmioRegister keyInput;
     keyInput.address = Keypad::kKeyInputAddress;
@@ -154,6 +157,79 @@ void SystemBus::addGameCardRegisters(cart::GameCardController& gameCard) {
         add(cart::GameCardController::kExmemCntAddress, MmioWidth::Halfword,
             owner, true, true, &readExmemCnt, &writeExmemCnt, &slot);
     }
+}
+
+void SystemBus::addSpiAndBootRegisters(SpiController& spi, BootController& boot) {
+    auto add = [this](std::uint32_t address, MmioWidth width, std::uint8_t cpus,
+                      bool readable, bool writable, MmioReadHandler read,
+                      MmioWriteHandler write, void* context) {
+        MmioRegister reg;
+        reg.address = address;
+        reg.width = width;
+        reg.cpus = cpus;
+        reg.readable = readable;
+        reg.writable = writable;
+        reg.read = read;
+        reg.write = write;
+        reg.context = context;
+        mmio_.add(reg);
+    };
+
+    add(SpiController::kSpiCntAddress, MmioWidth::Halfword, kCpuArm7,
+        true, true, &readSpiCnt, &writeSpiCnt, &spi);
+    add(SpiController::kSpiDataAddress, MmioWidth::Byte, kCpuArm7,
+        true, true, &readSpiData, &writeSpiData, &spi);
+
+    const cpu::CpuModel models[2] = {cpu::CpuModel::Arm946eS, cpu::CpuModel::Arm7Tdmi};
+    for (std::size_t slotIndex = 0u; slotIndex < 2u; ++slotIndex) {
+        BootSlot& slot = postflgSlots_[slotIndex];
+        slot.boot = &boot;
+        slot.memory = &memory_;
+        slot.cpu = models[slotIndex];
+        add(BootController::kPostflgAddress, MmioWidth::Byte,
+            cpuBit(models[slotIndex]), true, true, &readPostflg, &writePostflg,
+            &slot);
+    }
+
+    add(BootController::kBiosProtAddress, MmioWidth::Word, kCpuArm7,
+        true, true, &readBiosProt, &writeBiosProt, &memory_);
+}
+
+void SystemBus::readSpiCnt(const void* context, std::uint32_t& value) {
+    value = static_cast<const SpiController*>(context)->readSpiCnt();
+}
+
+void SystemBus::writeSpiCnt(void* context, std::uint32_t value) {
+    static_cast<SpiController*>(context)->writeSpiCnt(
+        static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readSpiData(const void* context, std::uint32_t& value) {
+    value = static_cast<const SpiController*>(context)->readSpiData();
+}
+
+void SystemBus::writeSpiData(void* context, std::uint32_t value) {
+    static_cast<SpiController*>(context)->writeSpiData(
+        static_cast<std::uint8_t>(value));
+}
+
+void SystemBus::readPostflg(const void* context, std::uint32_t& value) {
+    const BootSlot* slot = static_cast<const BootSlot*>(context);
+    value = slot->boot->readPostflg(slot->cpu);
+}
+
+void SystemBus::writePostflg(void* context, std::uint32_t value) {
+    const BootSlot* slot = static_cast<const BootSlot*>(context);
+    slot->boot->writePostflg(slot->cpu, static_cast<std::uint8_t>(value),
+                             slot->memory->executionPc(slot->cpu));
+}
+
+void SystemBus::readBiosProt(const void* context, std::uint32_t& value) {
+    value = static_cast<const memory::MemoryBus*>(context)->arm7BiosProt();
+}
+
+void SystemBus::writeBiosProt(void* context, std::uint32_t value) {
+    static_cast<memory::MemoryBus*>(context)->writeArm7BiosProt(value);
 }
 
 void SystemBus::readExmemCnt(const void* context, std::uint32_t& value) {
@@ -860,6 +936,10 @@ void SystemBus::readSoundBias(const void* context, std::uint32_t& value) {
 void SystemBus::writeSoundBias(void* context, std::uint32_t value) {
     const SoundBiasSlot* slot = static_cast<const SoundBiasSlot*>(context);
     slot->sound->writeSoundBias(static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::setExecutionPc(cpu::CpuModel cpu, std::uint32_t address) {
+    memory_.setExecutionPc(cpu, address);
 }
 
 bool SystemBus::fetch16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t& value) const {

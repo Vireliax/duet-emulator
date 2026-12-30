@@ -1,0 +1,103 @@
+#include "duet/system/spi.h"
+
+namespace duet::system {
+
+void SpiController::attachFirmware(firmware::Firmware* firmware) noexcept {
+    if (firmware_ != nullptr && firmwareSelected_) {
+        releaseFirmware();
+    }
+    firmware_ = firmware;
+}
+
+void SpiController::attachIrq(IrqCallback callback, void* context) noexcept {
+    irqCallback_ = callback;
+    irqContext_ = context;
+}
+
+void SpiController::releaseFirmware() noexcept {
+    if (firmware_ != nullptr && firmwareSelected_) {
+        firmware_->setChipSelect(false);
+    }
+    firmwareSelected_ = false;
+}
+
+void SpiController::reset() noexcept {
+    if (firmware_ != nullptr) {
+        firmware_->resetFlashDevice();
+    }
+    firmwareSelected_ = false;
+    cnt_ = 0u;
+    busy_ = false;
+    transferDevice_ = 0u;
+    lastReceived_ = 0u;
+    currentCycle_ = 0u;
+    busyUntil_ = 0u;
+}
+
+void SpiController::writeSpiCnt(std::uint16_t value) noexcept {
+    const std::uint16_t next = static_cast<std::uint16_t>(value & kSpiCntWriteMask);
+    cnt_ = static_cast<std::uint16_t>((cnt_ & kSpiCntBusy) | next);
+
+    // Disabling the host or selecting a different device deselects an idle
+    // firmware chip so any held command is committed. Merely clearing the
+    // hold bit while idle does not immediately deselect it.
+    if (!busy_ && firmwareSelected_) {
+        const bool enabled = (cnt_ & kSpiCntEnable) != 0u;
+        if (!enabled || device() != kFirmwareDevice) {
+            releaseFirmware();
+        }
+    }
+}
+
+std::uint8_t SpiController::readSpiData() const noexcept {
+    if ((cnt_ & kSpiCntEnable) == 0u || busy_) {
+        return 0u;
+    }
+    return lastReceived_;
+}
+
+void SpiController::writeSpiData(std::uint8_t value) noexcept {
+    if ((cnt_ & kSpiCntEnable) == 0u || busy_) {
+        return;
+    }
+
+    busy_ = true;
+    transferDevice_ = static_cast<std::uint8_t>(device());
+    lastReceived_ = 0xFFu;
+
+    const std::uint32_t delay = 64u << (cnt_ & 0x3u);
+    busyUntil_ = currentCycle_ + delay;
+
+    if (transferDevice_ == kFirmwareDevice && firmware_ != nullptr &&
+        firmware_->loaded()) {
+        if (!firmwareSelected_ || !firmware_->chipSelected()) {
+            firmware_->setChipSelect(true);
+            firmwareSelected_ = true;
+        }
+        lastReceived_ = firmware_->transfer(value);
+    }
+}
+
+void SpiController::tick(std::uint64_t cycle) noexcept {
+    currentCycle_ = cycle;
+    if (!busy_ || cycle < busyUntil_) {
+        return;
+    }
+    busy_ = false;
+
+    if (firmwareSelected_) {
+        const bool enabled = (cnt_ & kSpiCntEnable) != 0u;
+        const bool hold = (cnt_ & 0x0800u) != 0u;
+        const bool sameDevice =
+            device() == kFirmwareDevice && transferDevice_ == kFirmwareDevice;
+        if (!enabled || !hold || !sameDevice) {
+            releaseFirmware();
+        }
+    }
+
+    if ((cnt_ & 0x4000u) != 0u && irqCallback_ != nullptr) {
+        irqCallback_(irqContext_);
+    }
+}
+
+}  // namespace duet::system

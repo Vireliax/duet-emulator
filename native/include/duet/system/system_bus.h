@@ -6,11 +6,13 @@
 #include "duet/cart/game_card.h"
 #include "duet/cpu/cpu.h"
 #include "duet/memory/memory_bus.h"
+#include "duet/system/boot.h"
 #include "duet/system/dma.h"
 #include "duet/system/interrupt_controller.h"
 #include "duet/system/ipc.h"
 #include "duet/system/keypad.h"
 #include "duet/system/mmio_bus.h"
+#include "duet/system/spi.h"
 #include "duet/system/timers.h"
 #include "duet/video/display.h"
 #include "duet/video/video_memory.h"
@@ -47,6 +49,10 @@ namespace duet::system {
 //   0x040001A8-0x040001AF  CARD_COMMAND, per CPU, 8-bit write-only (reads zero)
 //   0x040001B0/0x040001B4  KEY2 seed low, per CPU, 32-bit read/write
 //   0x040001B8/0x040001BA  KEY2 seed high, per CPU, 16-bit read/write
+//   0x040001C0             SPICNT, ARM7 only, 16-bit read/write
+//   0x040001C2             SPIDATA, ARM7 only, 8-bit read/write
+//   0x04000300             POSTFLG, both CPUs, 8-bit read/write
+//   0x04000308             BIOSPROT, ARM7 only, 32-bit read/write
 //   0x04000204             EXMEMCNT, both CPUs, 16-bit read/write
 //   0x04100010             Game Card data port, per CPU, 32-bit read/write
 //   0x04000208             IME, per CPU, 16-bit and 32-bit read/write
@@ -76,7 +82,9 @@ public:
               DmaController& arm7Dma,
               Ipc& ipc,
               audio::SoundUnit& sound,
-              cart::GameCardController& gameCard);
+              cart::GameCardController& gameCard,
+              SpiController& spi,
+              BootController& boot);
     SystemBus(const SystemBus&) = delete;
     SystemBus& operator=(const SystemBus&) = delete;
     SystemBus(SystemBus&&) = delete;
@@ -98,6 +106,10 @@ public:
     bool write8(cpu::CpuModel cpu, std::uint32_t address, std::uint8_t value) override;
     bool write16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t value) override;
     bool write32(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t value) override;
+
+    // Forwards the executing instruction address used by ARM7 BIOSPROT and
+    // POSTFLG write restrictions to the memory bus.
+    void setExecutionPc(cpu::CpuModel cpu, std::uint32_t address) override;
 
 private:
     struct TimerSlot {
@@ -159,6 +171,12 @@ private:
         unsigned seedIndex = 0u;
     };
 
+    struct BootSlot {
+        BootController* boot = nullptr;
+        const memory::MemoryBus* memory = nullptr;
+        cpu::CpuModel cpu = cpu::CpuModel::Arm7Tdmi;
+    };
+
     struct SoundChannelSlot {
         audio::SoundUnit* sound = nullptr;
         unsigned channel = 0u;
@@ -183,6 +201,7 @@ private:
 
     void addInterruptRegisters(InterruptController& controller, cpu::CpuModel cpu);
     void addGameCardRegisters(cart::GameCardController& gameCard);
+    void addSpiAndBootRegisters(SpiController& spi, BootController& boot);
     void addTimerRegisters(TimerBank& bank, cpu::CpuModel cpu);
     void addDmaRegisters(DmaController& controller, cpu::CpuModel cpu);
     void addIpcRegisters(Ipc& ipc);
@@ -207,6 +226,15 @@ private:
     static void writeSeedHigh(void* context, std::uint32_t value);
     static void readCardData(const void* context, std::uint32_t& value);
     static void writeCardData(void* context, std::uint32_t value);
+
+    static void readSpiCnt(const void* context, std::uint32_t& value);
+    static void writeSpiCnt(void* context, std::uint32_t value);
+    static void readSpiData(const void* context, std::uint32_t& value);
+    static void writeSpiData(void* context, std::uint32_t value);
+    static void readPostflg(const void* context, std::uint32_t& value);
+    static void writePostflg(void* context, std::uint32_t value);
+    static void readBiosProt(const void* context, std::uint32_t& value);
+    static void writeBiosProt(void* context, std::uint32_t value);
 
     static void readIme(const void* context, std::uint32_t& value);
     static void writeIme(void* context, std::uint32_t value);
@@ -282,6 +310,7 @@ private:
     GameCardSlot gameCardSlots_[2]{};
     GameCardCommandSlot gameCardCommandSlots_[2][8]{};
     GameCardSeedSlot gameCardSeedSlots_[2][2]{};
+    BootSlot postflgSlots_[2]{};
     TimerSlot timerSlots_[2][TimerBank::kTimerCount]{};
     KeyCntSlot keyCntSlots_[2]{};
     DmaSlot dmaSlots_[2][DmaController::kChannelCount]{};
