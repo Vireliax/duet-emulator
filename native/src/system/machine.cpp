@@ -8,6 +8,18 @@ void raiseDisplayIrq(void* context, std::uint16_t irqBits) noexcept {
     static_cast<InterruptController*>(context)->raise(irqBits);
 }
 
+// Game Card IRQ routing: slot 0 is ARM9, slot 1 is ARM7. The controller has
+// already decided whether the event applies to a slot; this forwards the
+// single interrupt bit to that CPU's interrupt controller.
+void raiseGameCardIrq(void* context, unsigned slot, unsigned bit) noexcept {
+    Machine* machine = static_cast<Machine*>(context);
+    if (slot == 0u) {
+        machine->arm9Interrupts().raise(1u << bit);
+    } else if (slot == 1u) {
+        machine->arm7Interrupts().raise(1u << bit);
+    }
+}
+
 // Internal sound-DMA fetch path: reads ARM7-addressable memory through the
 // same system bus used by ARM7, so permissions and memory regions stay
 // consistent. The SoundUnit enforces the ARM7 BIOS restriction itself.
@@ -26,8 +38,10 @@ Machine::Machine()
       arm7Interrupts_(cpu::CpuModel::Arm7Tdmi),
       arm9Dma_(cpu::CpuModel::Arm946eS),
       arm7Dma_(cpu::CpuModel::Arm7Tdmi),
+      gameCard_(),
       bus_(memory_, videoMemory_, display_, arm9Interrupts_, arm7Interrupts_,
-           arm9Timers_, arm7Timers_, keypad_, arm9Dma_, arm7Dma_, ipc_, audio_) {
+           arm9Timers_, arm7Timers_, keypad_, arm9Dma_, arm7Dma_, ipc_, audio_,
+           gameCard_) {
     display_.attachIrqSinks(&raiseDisplayIrq, &arm9Interrupts_, &raiseDisplayIrq,
                             &arm7Interrupts_);
     arm9Interrupts_.attach(&arm9_);
@@ -43,6 +57,7 @@ Machine::Machine()
     keypad_.attach(cpu::CpuModel::Arm946eS, &arm9Interrupts_);
     keypad_.attach(cpu::CpuModel::Arm7Tdmi, &arm7Interrupts_);
     audio_.attachMemory(&readArm7SoundMemory, &bus_);
+    gameCard_.attachIrq(&raiseGameCardIrq, this);
     reset();
 }
 
@@ -61,6 +76,7 @@ void Machine::reset() {
     display_.reset();
     videoMemory_.reset();
     audio_.reset();
+    gameCard_.reset();
     masterCycles_ = 0u;
 }
 
@@ -116,6 +132,18 @@ void Machine::stepMasterCycle() {
     // the CPUs are sampled for interrupts on the same tick.
     arm9Timers_.tick(1u);
     arm7Timers_.tick(1u);
+
+    // Game Card advances before DMA so cartridges whose data word is due on
+    // this tick can request a transfer immediately. DRQ is level-like: while
+    // data is ready, repeat-mode cartridge DMA channels are (re)started; the
+    // existing DMA controller still owns all priorities and scheduling.
+    gameCard_.tick(cycle);
+    if (gameCard_.dataReady(cart::GameCardController::kArm9Slot)) {
+        arm9Dma_.trigger(DmaController::Trigger::DsCartridge, cycle);
+    }
+    if (gameCard_.dataReady(cart::GameCardController::kArm7Slot)) {
+        arm7Dma_.trigger(DmaController::Trigger::DsCartridge, cycle);
+    }
 
     // Display edges and DMA run before CPU slots. A DMA write performed in a
     // CPU slot schedules its work for a later tick, and the CPU is skipped

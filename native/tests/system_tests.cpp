@@ -4596,6 +4596,631 @@ void testM8SoundPlaybackThroughMachine() {
     DUET_CHECK(m.audio().samplesProduced() == produced + 4u);
 }
 
+// ---------------------------------------------------------------------------
+// M9: Game Card hardware through SystemBus / Machine
+// ---------------------------------------------------------------------------
+
+namespace cart = duet::cart;
+
+constexpr std::uint32_t kCardAuxSpiCnt = cart::GameCardController::kAuxSpiCntAddress;
+constexpr std::uint32_t kCardAuxSpiData = cart::GameCardController::kAuxSpiDataAddress;
+constexpr std::uint32_t kCardRomCtrl = cart::GameCardController::kRomCtrlAddress;
+constexpr std::uint32_t kCardCommand = cart::GameCardController::kCommandAddress;
+constexpr std::uint32_t kCardSeed0Low = cart::GameCardController::kSeed0LowAddress;
+constexpr std::uint32_t kCardSeed1Low = cart::GameCardController::kSeed1LowAddress;
+constexpr std::uint32_t kCardSeed0High = cart::GameCardController::kSeed0HighAddress;
+constexpr std::uint32_t kCardSeed1High = cart::GameCardController::kSeed1HighAddress;
+constexpr std::uint32_t kCardData = cart::GameCardController::kDataAddress;
+constexpr std::uint32_t kExmemCnt = cart::GameCardController::kExmemCntAddress;
+
+class SystemTestBackup final : public cart::BackupMemory {
+public:
+    int resets = 0;
+    bool selected = false;
+    std::size_t transfers = 0u;
+    std::uint8_t responseXor = 0xAAu;
+
+    void reset() noexcept override {
+        ++resets;
+        selected = false;
+    }
+
+    void setChipSelect(bool value) noexcept override { selected = value; }
+
+    std::uint8_t transfer(std::uint8_t out) noexcept override {
+        ++transfers;
+        return static_cast<std::uint8_t>(out ^ responseXor);
+    }
+};
+
+class SystemTestCartridge final : public cart::Cartridge {
+public:
+    std::vector<std::uint8_t> rom;
+    SystemTestBackup backup;
+    int resets = 0;
+    bool withBackup = true;
+
+    std::uint32_t size() const noexcept override {
+        return static_cast<std::uint32_t>(rom.size());
+    }
+
+    std::uint8_t readByte(std::uint32_t offset) const noexcept override {
+        return offset < rom.size() ? rom[offset] : 0xFFu;
+    }
+
+    std::uint32_t chipId() const noexcept override {
+        if (rom.size() < 0x64u) {
+            return 0xFFFFFFFFu;
+        }
+        return cartWord(rom, 0x60u);
+    }
+
+    void reset() noexcept override { ++resets; }
+
+    cart::BackupMemory* backupMemory() noexcept override {
+        return withBackup ? &backup : nullptr;
+    }
+
+    static std::uint32_t cartWord(const std::vector<std::uint8_t>& bytes,
+                                  std::size_t offset) {
+        std::uint32_t value = 0u;
+        for (unsigned b = 0u; b < 4u; ++b) {
+            const std::size_t index = offset + b;
+            const std::uint8_t byte = index < bytes.size() ? bytes[index] : 0xFFu;
+            value |= static_cast<std::uint32_t>(byte) << (b * 8u);
+        }
+        return value;
+    }
+};
+
+void fillGameCardTestRom(std::vector<std::uint8_t>& rom,
+                         std::size_t size = 0x10000u) {
+    rom.resize(size);
+    for (std::size_t i = 0u; i < size; ++i) {
+        rom[i] = static_cast<std::uint8_t>(
+            (i * 29u + (i >> 8) * 7u + 3u) & 0xFFu);
+    }
+    if (size > 0x14u) {
+        rom[0x0Cu] = 0x41u;  // "ABCD" gamecode
+        rom[0x0Du] = 0x42u;
+        rom[0x0Eu] = 0x43u;
+        rom[0x0Fu] = 0x44u;
+        rom[0x13u] = 0x05u;  // seed table index 5
+    }
+    if (size > 0x64u) {
+        rom[0x60u] = 0x78u;  // chip ID 0x12345678
+        rom[0x61u] = 0x56u;
+        rom[0x62u] = 0x34u;
+        rom[0x63u] = 0x12u;
+    }
+}
+
+void programCardCommand(Machine& m, CpuModel cpu,
+                        const std::array<std::uint8_t, 8>& command) {
+    for (unsigned i = 0u; i < 8u; ++i) {
+        DUET_CHECK(m.bus().write8(cpu, kCardCommand + i, command[i]));
+    }
+}
+
+bool stepUntilCardReady(Machine& m, unsigned slot,
+                        std::uint32_t maxCycles = 100000u) {
+    for (std::uint32_t i = 0u; i < maxCycles; ++i) {
+        if (m.gameCard().dataReady(slot)) {
+            return true;
+        }
+        m.stepMasterCycle();
+    }
+    return m.gameCard().dataReady(slot);
+}
+
+const std::array<std::uint8_t, 8> kSystemCmdHeaderZero = {
+    0x00u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+const std::array<std::uint8_t, 8> kSystemCmdHeader10 = {
+    0x00u, 0u, 0u, 0u, 0x10u, 0u, 0u, 0u};
+const std::array<std::uint8_t, 8> kSystemCmd90 = {
+    0x90u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+
+void testGameCardRegistersThroughSystemBus() {
+    auto spin9 = makeArm9SpinBios();
+    auto spin7 = makeArm7SpinBios();
+    Machine m;
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+
+    std::uint8_t byte = 0u;
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+
+    // Native widths only for the Game Card window.
+    DUET_CHECK(!m.bus().read8(kArm9, kCardAuxSpiCnt, byte));
+    DUET_CHECK(!m.bus().write8(kArm9, kCardAuxSpiCnt, 0u));
+    DUET_CHECK(!m.bus().read32(kArm9, kCardAuxSpiCnt, word));
+    DUET_CHECK(!m.bus().write32(kArm9, kCardAuxSpiCnt, 0u));
+    DUET_CHECK(!m.bus().read16(kArm9, kCardAuxSpiData, half));
+    DUET_CHECK(!m.bus().write16(kArm9, kCardAuxSpiData, 0u));
+    DUET_CHECK(!m.bus().read16(kArm9, kCardRomCtrl, half));
+    DUET_CHECK(!m.bus().write16(kArm9, kCardRomCtrl, 0u));
+    DUET_CHECK(!m.bus().read16(kArm9, kCardCommand, half));
+    DUET_CHECK(!m.bus().write16(kArm9, kCardCommand, 0u));
+    DUET_CHECK(!m.bus().read8(kArm9, kCardSeed0Low, byte));
+    DUET_CHECK(!m.bus().read32(kArm9, kCardSeed0High, word));
+    DUET_CHECK(!m.bus().read16(kArm9, kCardData, half));
+    DUET_CHECK(!m.bus().write16(kArm9, kCardData, 0u));
+
+    // Command bytes are write-only and read back as zero.
+    for (unsigned i = 0u; i < 8u; ++i) {
+        DUET_CHECK(m.bus().write8(kArm9, kCardCommand + i,
+                                  static_cast<std::uint8_t>(0xA0u + i)));
+    }
+    for (unsigned i = 0u; i < 8u; ++i) {
+        DUET_CHECK(m.bus().read8(kArm9, kCardCommand + i, byte));
+        DUET_CHECK(byte == 0u);
+    }
+
+    // Both CPUs have private copies of AUXSPICNT/AUXSPIDATA/ROMCTRL/seeds.
+    DUET_CHECK(m.bus().write16(kArm9, kCardAuxSpiCnt, 0xFFFFu));
+    DUET_CHECK(m.bus().read16(kArm9, kCardAuxSpiCnt, half));
+    DUET_CHECK(half == 0xE043u);
+    DUET_CHECK(m.bus().write16(kArm7, kCardAuxSpiCnt, 0x8001u));
+    DUET_CHECK(m.bus().read16(kArm7, kCardAuxSpiCnt, half));
+    DUET_CHECK(half == 0x8001u);
+    DUET_CHECK(m.bus().read16(kArm9, kCardAuxSpiCnt, half));
+    DUET_CHECK(half == 0xE043u);
+
+    DUET_CHECK(m.bus().write32(kArm9, kCardRomCtrl, 0xFFFFFFFFu));
+    DUET_CHECK(m.bus().read32(kArm9, kCardRomCtrl, word));
+    DUET_CHECK(word == 0x7F7F7FFFu);  // Bit 15 is write-only, bit 31 idle, mask applied.
+    DUET_CHECK(m.bus().read32(kArm7, kCardRomCtrl, word));
+    DUET_CHECK(word == 0u);
+    DUET_CHECK(m.bus().write32(kArm7, kCardRomCtrl, 0x00000000u));
+    DUET_CHECK(m.bus().read32(kArm9, kCardRomCtrl, word));
+    DUET_CHECK(word == 0x7F7F7FFFu);
+
+    DUET_CHECK(m.bus().write32(kArm9, kCardSeed0Low, 0x12345678u));
+    DUET_CHECK(m.bus().write32(kArm9, kCardSeed1Low, 0x9ABCDEF0u));
+    DUET_CHECK(m.bus().read32(kArm9, kCardSeed0Low, word));
+    DUET_CHECK(word == 0x12345678u);
+    DUET_CHECK(m.bus().read32(kArm9, kCardSeed1Low, word));
+    DUET_CHECK(word == 0x9ABCDEF0u);
+    DUET_CHECK(m.bus().read32(kArm7, kCardSeed0Low, word));
+    DUET_CHECK(word == 0u);
+    DUET_CHECK(m.bus().write16(kArm9, kCardSeed0High, 0xFFFFu));
+    DUET_CHECK(m.bus().write16(kArm9, kCardSeed1High, 0x0081u));
+    DUET_CHECK(m.bus().read16(kArm9, kCardSeed0High, half));
+    DUET_CHECK(half == 0x007Fu);
+    DUET_CHECK(m.bus().read16(kArm9, kCardSeed1High, half));
+    DUET_CHECK(half == 0x0001u);
+    DUET_CHECK(m.bus().read16(kArm7, kCardSeed0High, half));
+    DUET_CHECK(half == 0u);
+
+    // EXMEMCNT: low local bits of each CPU, upper shared bits owned by ARM9.
+    DUET_CHECK(m.bus().read16(kArm9, kExmemCnt, half));
+    DUET_CHECK(half == 0x6000u);
+    DUET_CHECK(m.bus().read16(kArm7, kExmemCnt, half));
+    DUET_CHECK(half == 0x6000u);
+    DUET_CHECK(m.bus().write16(kArm9, kExmemCnt, 0xFFFFu));
+    DUET_CHECK(m.bus().read16(kArm9, kExmemCnt, half));
+    DUET_CHECK(half == 0xE8FFu);
+    DUET_CHECK(m.bus().read16(kArm7, kExmemCnt, half));
+    DUET_CHECK(half == 0xE880u);
+    DUET_CHECK(m.bus().write16(kArm7, kExmemCnt, 0x0055u));
+    DUET_CHECK(m.bus().read16(kArm7, kExmemCnt, half));
+    DUET_CHECK(half == 0xE8D5u);
+    DUET_CHECK(m.bus().read16(kArm9, kExmemCnt, half));
+    DUET_CHECK(half == 0xE8FFu);
+    DUET_CHECK(m.bus().write16(kArm9, kExmemCnt, 0x0000u));
+    DUET_CHECK(m.bus().read16(kArm9, kExmemCnt, half));
+    DUET_CHECK(half == 0x6000u);
+    DUET_CHECK(m.bus().read16(kArm7, kExmemCnt, half));
+    DUET_CHECK(half == 0x6055u);
+
+    // No transfer active: data reads are open-bus 0xFFFFFFFF and writes are ignored.
+    DUET_CHECK(m.bus().read32(kArm9, kCardData, word));
+    DUET_CHECK(word == 0xFFFFFFFFu);
+    DUET_CHECK(m.bus().read32(kArm7, kCardData, word));
+    DUET_CHECK(word == 0xFFFFFFFFu);
+    DUET_CHECK(m.bus().write32(kArm9, kCardData, 0xDEADBEEFu));
+    DUET_CHECK(m.bus().read32(kArm9, kCardData, word));
+    DUET_CHECK(word == 0xFFFFFFFFu);
+}
+
+void testGameCardInterruptsMountAndOwnershipThroughMachine() {
+    auto spin9 = makeArm9SpinBios();
+    auto spin7 = makeArm7SpinBios();
+    Machine m;
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+
+    SystemTestCartridge cart;
+    fillGameCardTestRom(cart.rom);
+    DUET_CHECK(!m.gameCard().mounted());
+
+    // Mount raises media-change IRQ20 on both CPUs and resets the cartridge.
+    m.gameCard().mount(&cart);
+    DUET_CHECK(m.gameCard().mounted());
+    DUET_CHECK(m.gameCard().cartridge() == &cart);
+    DUET_CHECK(cart.resets == 1);
+    DUET_CHECK(cart.backup.resets == 1);
+    DUET_CHECK(m.arm9Interrupts().pending() == (1u << 20));
+    DUET_CHECK(m.arm7Interrupts().pending() == (1u << 20));
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 20));
+    DUET_CHECK(m.bus().write32(kArm7, kIf, 1u << 20));
+    DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+    DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+
+    // ARM9 owns the card after reset. A 4-byte header read raises IRQ19 only
+    // when the owning CPU enabled AUXSPICNT bit 14.
+    DUET_CHECK(m.bus().write16(kArm9, kCardAuxSpiCnt, 0xC000u));
+    programCardCommand(m, kArm9, kSystemCmdHeaderZero);
+    DUET_CHECK(m.bus().write32(kArm9, kCardRomCtrl,
+                               0x20000000u | 0x80000000u | (7u << 24u)));
+    DUET_CHECK(m.gameCard().transferBusy());
+    DUET_CHECK(m.bus().read32(kArm9, kCardRomCtrl, word));
+    DUET_CHECK((word & 0x80000000u) != 0u);
+    DUET_CHECK(stepUntilCardReady(m, 0u));
+    DUET_CHECK(m.bus().read32(kArm9, kCardData, word));
+    DUET_CHECK(word == SystemTestCartridge::cartWord(cart.rom, 0u));
+    DUET_CHECK(!m.gameCard().transferBusy());
+    DUET_CHECK(m.arm9Interrupts().pending() == (1u << 19));
+    DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 19));
+
+    // With bit 14 clear, completion still finishes but raises no IRQ.
+    DUET_CHECK(m.bus().write16(kArm9, kCardAuxSpiCnt, 0x8000u));
+    programCardCommand(m, kArm9, kSystemCmdHeader10);
+    DUET_CHECK(m.bus().write32(kArm9, kCardRomCtrl,
+                               0x20000000u | 0x80000000u | (7u << 24u)));
+    DUET_CHECK(stepUntilCardReady(m, 0u));
+    DUET_CHECK(m.bus().read32(kArm9, kCardData, word));
+    DUET_CHECK(word == SystemTestCartridge::cartWord(cart.rom, 0x10u));
+    DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+    DUET_CHECK(m.arm7Interrupts().pending() == 0u);
+
+    // Hand the card to ARM7 through EXMEMCNT bit 11. ARM9 sees no data and
+    // cannot start a transfer; ARM7 owns IRQ19 and the data port.
+    DUET_CHECK(m.bus().write16(kArm9, kExmemCnt, 0x6800u));
+    DUET_CHECK(m.gameCard().slotOwnsCard(1u));
+    DUET_CHECK(!m.gameCard().slotOwnsCard(0u));
+    DUET_CHECK(m.bus().write16(kArm7, kCardAuxSpiCnt, 0xC000u));
+    programCardCommand(m, kArm7, kSystemCmd90);
+    DUET_CHECK(m.bus().write32(kArm9, kCardRomCtrl,
+                               0x20000000u | 0x80000000u | (7u << 24u)));
+    DUET_CHECK(!m.gameCard().transferBusy());
+    DUET_CHECK(m.bus().write32(kArm7, kCardRomCtrl,
+                               0x20000000u | 0x80000000u | (7u << 24u)));
+    DUET_CHECK(m.gameCard().transferBusy());
+    DUET_CHECK(!m.gameCard().dataReady(0u));
+    DUET_CHECK(m.bus().read32(kArm9, kCardData, word));
+    DUET_CHECK(word == 0xFFFFFFFFu);
+    DUET_CHECK(stepUntilCardReady(m, 1u));
+    DUET_CHECK(m.bus().read32(kArm7, kCardData, word));
+    DUET_CHECK(word == 0x12345678u);  // Chip ID bytes repeat every four bytes.
+    DUET_CHECK(m.arm7Interrupts().pending() == (1u << 19));
+    DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+    DUET_CHECK(m.bus().write32(kArm7, kIf, 1u << 19));
+
+    // Unmount raises IRQ20 on both CPUs and reaches both CPU IRQ lines.
+    DUET_CHECK(m.bus().write16(kArm9, kIme, 1u));
+    DUET_CHECK(m.bus().write16(kArm7, kIme, 1u));
+    DUET_CHECK(m.bus().write32(kArm9, kIe, 1u << 20));
+    DUET_CHECK(m.bus().write32(kArm7, kIe, 1u << 20));
+    const int cartResetsBefore = cart.resets;
+    const int backupResetsBefore = cart.backup.resets;
+    m.gameCard().unmount();
+    DUET_CHECK(!m.gameCard().mounted());
+    DUET_CHECK(m.gameCard().cartridge() == nullptr);
+    DUET_CHECK(cart.resets == cartResetsBefore + 1);
+    DUET_CHECK(cart.backup.resets == backupResetsBefore + 1);
+    DUET_CHECK(m.arm9Interrupts().pending() == (1u << 20));
+    DUET_CHECK(m.arm7Interrupts().pending() == (1u << 20));
+    DUET_CHECK(m.arm9().irqLine());
+    DUET_CHECK(m.arm7().irqLine());
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 20));
+    DUET_CHECK(m.bus().write32(kArm7, kIf, 1u << 20));
+    DUET_CHECK(!m.arm9().irqLine());
+    DUET_CHECK(!m.arm7().irqLine());
+
+    // Mounting again after unmount works and does not require a reset.
+    m.gameCard().mount(&cart);
+    DUET_CHECK(m.gameCard().mounted());
+    DUET_CHECK(m.arm9Interrupts().pending() == (1u << 20));
+    DUET_CHECK(m.arm7Interrupts().pending() == (1u << 20));
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 20));
+    DUET_CHECK(m.bus().write32(kArm7, kIf, 1u << 20));
+    (void)half;
+}
+
+void testGameCardDmaIntegrationThroughMachine() {
+    auto spin9 = makeArm9SpinBios();
+    auto spin7 = makeArm7SpinBios();
+    Machine m;
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+
+    SystemTestCartridge cart;
+    fillGameCardTestRom(cart.rom);
+    m.gameCard().mount(&cart);
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 20));
+    DUET_CHECK(m.bus().write32(kArm7, kIf, 1u << 20));
+
+    std::uint32_t word = 0u;
+
+    // --- ARM9 DMA1 drains a full 0x200-byte header read (128 DRQ passes) ---
+    constexpr std::uint32_t kArm9Dest = 0x02001000u;
+    DUET_CHECK(m.bus().write16(kArm9, kCardAuxSpiCnt, 0xC000u));
+    programCardCommand(m, kArm9, kSystemCmdHeaderZero);
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 0u), kCardData));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 4u), kArm9Dest));
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 8u),
+                               1u | kDmaSrcFixed | kDmaRepeat | kDmaUnit32 |
+                                   kDmaArm9DsCart | kDmaEnable));
+    DUET_CHECK(m.arm9Dma().enabled(1u));
+    DUET_CHECK(!m.arm9Dma().busy());
+    // ROMCTRL N=1 -> 0x200 bytes, RESB released, start.
+    DUET_CHECK(m.bus().write32(kArm9, kCardRomCtrl,
+                               0x20000000u | 0x80000000u | (1u << 24u)));
+    DUET_CHECK(m.gameCard().transferBusy());
+    bool completed = false;
+    for (unsigned i = 0u; i < 10000u; ++i) {
+        if (!m.gameCard().transferBusy()) {
+            completed = true;
+            break;
+        }
+        m.stepMasterCycle();
+    }
+    DUET_CHECK(completed);
+    DUET_CHECK(m.arm9Dma().enabled(1u));  // Repeat keeps the channel armed.
+    DUET_CHECK(!m.arm9Dma().busy());
+    DUET_CHECK((m.arm9Interrupts().pending() & (1u << 19)) != 0u);
+    for (unsigned i = 0u; i < 128u; ++i) {
+        DUET_CHECK(m.bus().read32(kArm9, kArm9Dest + i * 4u, word));
+        DUET_CHECK(word == SystemTestCartridge::cartWord(cart.rom, i * 4u));
+    }
+    DUET_CHECK(m.bus().read32(kArm9, kArm9Dest + 128u * 4u, word));
+    DUET_CHECK(word == 0u);  // No overrun past the final word.
+    DUET_CHECK(m.bus().read32(kArm9, dmaReg(1u, 8u), word));
+    DUET_CHECK(word == (1u | kDmaSrcFixed | kDmaRepeat | kDmaUnit32 |
+                        kDmaArm9DsCart | kDmaEnable));
+    DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 19));
+    // Disable DMA1 before reusing it.
+    DUET_CHECK(m.bus().write32(kArm9, dmaReg(1u, 8u), 0u));
+    DUET_CHECK(!m.arm9Dma().enabled(1u));
+
+    // --- ARM7 DMA2 drains a 4-byte chip-ID read ---
+    DUET_CHECK(m.bus().write16(kArm9, kExmemCnt, 0x6800u));
+    constexpr std::uint32_t kArm7Dest = 0x02002000u;
+    DUET_CHECK(m.bus().write16(kArm7, kCardAuxSpiCnt, 0xC000u));
+    programCardCommand(m, kArm7, kSystemCmd90);
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(2u, 0u), kCardData));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(2u, 4u), kArm7Dest));
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(2u, 8u),
+                               1u | kDmaSrcFixed | kDmaRepeat | kDmaUnit32 |
+                                   kDmaArm7DsCart | kDmaEnable));
+    DUET_CHECK(m.bus().write32(kArm7, kCardRomCtrl,
+                               0x20000000u | 0x80000000u | (7u << 24u)));
+    completed = false;
+    for (unsigned i = 0u; i < 1000u; ++i) {
+        if (!m.gameCard().transferBusy()) {
+            completed = true;
+            break;
+        }
+        m.stepMasterCycle();
+    }
+    DUET_CHECK(completed);
+    DUET_CHECK(m.bus().read32(kArm7, kArm7Dest, word));
+    DUET_CHECK(word == 0x12345678u);
+    DUET_CHECK(m.arm7Dma().enabled(2u));
+    DUET_CHECK(m.arm7Dma().busy() == false);
+    // A repeat cartridge DMA channel moves nothing while no word is ready.
+    m.runMasterCycles(100u);
+    DUET_CHECK(m.bus().read32(kArm7, kArm7Dest + 4u, word));
+    DUET_CHECK(word == 0u);
+    DUET_CHECK(m.bus().write32(kArm7, dmaReg(2u, 8u), 0u));
+
+    // --- A higher-priority pass pauses cartridge DMA on a lower channel ---
+    // Fresh machine: ARM9 DMA1 is armed for cartridge DRQ and DMA0 (higher
+    // priority) starts a two-word immediate pass just before the first card
+    // word becomes due. DMA0 holds the controller for cycles 60-61, so the
+    // ready word is not copied until cycle 62 even though DRQ is asserted.
+    {
+        Machine p;
+        SystemTestCartridge priorityCart;
+        DUET_CHECK(p.memory().loadArm9Bios(spin9.data(), spin9.size()));
+        DUET_CHECK(p.memory().loadArm7Bios(spin7.data(), spin7.size()));
+        fillGameCardTestRom(priorityCart.rom);
+        p.gameCard().mount(&priorityCart);
+        DUET_CHECK(p.bus().write32(kArm9, kIf, 1u << 20));
+        DUET_CHECK(p.bus().write16(kArm9, kCardAuxSpiCnt, 0xC000u));
+        programCardCommand(p, kArm9, kSystemCmdHeaderZero);
+        DUET_CHECK(p.bus().write32(kArm9, 0x02000500u, 0x11223344u));
+        DUET_CHECK(p.bus().write32(kArm9, 0x02000504u, 0x55667788u));
+        DUET_CHECK(p.bus().write32(kArm9, 0x02000600u, 0u));
+        DUET_CHECK(p.bus().write32(kArm9, 0x02000604u, 0u));
+        DUET_CHECK(p.bus().write32(kArm9, 0x02001000u, 0u));
+        DUET_CHECK(p.bus().write32(kArm9, 0x02001004u, 0u));
+        // DMA1: cartridge DRQ, count 1, fixed source, repeat, 32-bit.
+        DUET_CHECK(p.bus().write32(kArm9, dmaReg(1u, 0u), kCardData));
+        DUET_CHECK(p.bus().write32(kArm9, dmaReg(1u, 4u), 0x02001000u));
+        DUET_CHECK(p.bus().write32(kArm9, dmaReg(1u, 8u),
+                                   1u | kDmaSrcFixed | kDmaRepeat | kDmaUnit32 |
+                                       kDmaArm9DsCart | kDmaEnable));
+        // Length 4 (N=7), RESB released, start. Start cycle is 0 (no tick yet),
+        // first word is due at cycle 60.
+        DUET_CHECK(p.bus().write32(kArm9, kCardRomCtrl,
+                                   0x20000000u | 0x80000000u | (7u << 24u)));
+        p.runMasterCycles(58u);  // Ticks 0..57; DMA current cycle is 57.
+        // DMA0: count 2, 32-bit, immediate. Start due at cycle 59.
+        DUET_CHECK(p.bus().write32(kArm9, dmaReg(0u, 0u), 0x02000500u));
+        DUET_CHECK(p.bus().write32(kArm9, dmaReg(0u, 4u), 0x02000600u));
+        DUET_CHECK(p.bus().write32(kArm9, dmaReg(0u, 8u),
+                                   2u | kDmaUnit32 | kDmaEnable));
+        std::uint32_t value = 0u;
+        p.stepMasterCycle();  // Cycle 58: DMA0 start pending.
+        DUET_CHECK(p.bus().read32(kArm9, 0x02000600u, value));
+        DUET_CHECK(value == 0u);
+        p.stepMasterCycle();  // Cycle 59: DMA0 unit 1; next unit due at 61.
+        DUET_CHECK(p.bus().read32(kArm9, 0x02000600u, value));
+        DUET_CHECK(value == 0x11223344u);
+        DUET_CHECK(p.bus().read32(kArm9, 0x02000604u, value));
+        DUET_CHECK(value == 0u);
+        p.stepMasterCycle();  // Cycle 60: card word ready; DRQ starts DMA1,
+                              // but DMA0 is still active and blocks it.
+        DUET_CHECK(p.gameCard().dataReady(0u));
+        DUET_CHECK(p.arm9Dma().channelActive(0u));
+        DUET_CHECK(p.arm9Dma().channelActive(1u));
+        DUET_CHECK(p.bus().read32(kArm9, 0x02001000u, value));
+        DUET_CHECK(value == 0u);
+        p.stepMasterCycle();  // Cycle 61: DMA0 unit 2 finishes; DMA1 still paused.
+        DUET_CHECK(p.bus().read32(kArm9, 0x02000604u, value));
+        DUET_CHECK(value == 0x55667788u);
+        DUET_CHECK(!p.arm9Dma().channelActive(0u));
+        DUET_CHECK(p.gameCard().dataReady(0u));
+        DUET_CHECK(p.bus().read32(kArm9, 0x02001000u, value));
+        DUET_CHECK(value == 0u);
+        p.stepMasterCycle();  // Cycle 62: DMA1 runs and pops the card word.
+        DUET_CHECK(p.bus().read32(kArm9, 0x02001000u, value));
+        DUET_CHECK(value == SystemTestCartridge::cartWord(priorityCart.rom, 0u));
+        DUET_CHECK(!p.gameCard().transferBusy());
+        DUET_CHECK((p.arm9Interrupts().pending() & (1u << 19)) != 0u);
+        DUET_CHECK(p.arm9Dma().enabled(1u));
+        DUET_CHECK(!p.arm9Dma().busy());
+    }
+}
+
+void testGameCardResetOwnershipAndSchedulerDeterminism() {
+    auto spin9 = makeArm9SpinBios();
+    auto spin7 = makeArm7SpinBios();
+
+    auto makeMachine = [&](Machine& m, SystemTestCartridge& cart) {
+        DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+        DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+        fillGameCardTestRom(cart.rom);
+        m.gameCard().mount(&cart);
+        DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 20));
+        DUET_CHECK(m.bus().write32(kArm7, kIf, 1u << 20));
+    };
+
+    // --- Ownership change mid-transfer cancels the transfer without IRQ19 ---
+    {
+        Machine m;
+        SystemTestCartridge cart;
+        makeMachine(m, cart);
+        DUET_CHECK(m.bus().write16(kArm9, kCardAuxSpiCnt, 0xC000u));
+        programCardCommand(m, kArm9, kSystemCmdHeaderZero);
+        DUET_CHECK(m.bus().write32(kArm9, kCardRomCtrl,
+                                   0x20000000u | 0x80000000u | (1u << 24u)));
+        DUET_CHECK(m.gameCard().transferBusy());
+        DUET_CHECK(m.bus().write16(kArm9, kExmemCnt, 0x6800u));
+        DUET_CHECK(!m.gameCard().transferBusy());
+        DUET_CHECK(!m.gameCard().dataReady(0u));
+        DUET_CHECK(m.arm9Interrupts().pending() == 0u);
+        std::uint32_t romCtrl = 0u;
+        DUET_CHECK(m.bus().read32(kArm9, kCardRomCtrl, romCtrl));
+        DUET_CHECK((romCtrl & 0x80000000u) == 0u);
+    }
+
+    // --- Machine reset cancels transfers, retains cartridge/key table and
+    // resets the mounted cartridge and backup ---
+    {
+        Machine m;
+        SystemTestCartridge cart;
+        makeMachine(m, cart);
+        const std::array<std::uint8_t, cart::GameCardController::kKeyTableSize>
+            keyTable{};
+        DUET_CHECK(m.bus().write16(kArm9, kCardAuxSpiCnt, 0xC000u));
+        programCardCommand(m, kArm9, kSystemCmdHeaderZero);
+        DUET_CHECK(m.bus().write32(kArm9, kCardRomCtrl,
+                                   0x20000000u | 0x80000000u | (1u << 24u)));
+        DUET_CHECK(m.gameCard().transferBusy());
+        const int cartResetsBefore = cart.resets;
+        const int backupResetsBefore = cart.backup.resets;
+        m.reset();
+        DUET_CHECK(!m.gameCard().transferBusy());
+        DUET_CHECK(m.gameCard().mounted());
+        DUET_CHECK(m.gameCard().cartridge() == &cart);
+        DUET_CHECK(cart.resets == cartResetsBefore + 1);
+        DUET_CHECK(cart.backup.resets == backupResetsBefore + 1);
+        DUET_CHECK(m.bus().write32(kArm9, kCardRomCtrl,
+                                   0x20000000u | 0x80000000u | (1u << 24u)));
+        // After reset, slot registers (including enabled) are clear.
+        DUET_CHECK(!m.gameCard().transferBusy());
+        DUET_CHECK(m.gameCard().readAuxSpiCnt(0u) == 0u);
+        DUET_CHECK(m.gameCard().readAuxSpiCnt(1u) == 0u);
+        // Key table API accepts only 0x1048 bytes and survives reset.
+        const auto* raw = reinterpret_cast<const std::uint8_t*>(keyTable.data());
+        DUET_CHECK(m.gameCard().loadKeyTable(raw, keyTable.size()));
+        m.reset();
+        DUET_CHECK(m.gameCard().hasKeyTable());
+        m.gameCard().clearKeyTable();
+        DUET_CHECK(!m.gameCard().hasKeyTable());
+    }
+
+    // --- Split-scheduler determinism: one-shot vs varied chunks with DMA ---
+    {
+        SystemTestCartridge cartA;
+        SystemTestCartridge cartB;
+        Machine a;
+        Machine b;
+        makeMachine(a, cartA);
+        makeMachine(b, cartB);
+        for (Machine* m : {&a, &b}) {
+            DUET_CHECK(m->bus().write16(kArm9, kCardAuxSpiCnt, 0xC000u));
+            programCardCommand(*m, kArm9, kSystemCmdHeaderZero);
+            DUET_CHECK(m->bus().write32(kArm9, dmaReg(2u, 0u), kCardData));
+            DUET_CHECK(m->bus().write32(kArm9, dmaReg(2u, 4u), 0x02003000u));
+            DUET_CHECK(m->bus().write32(kArm9, dmaReg(2u, 8u),
+                                        1u | kDmaSrcFixed | kDmaRepeat |
+                                            kDmaUnit32 | kDmaArm9DsCart |
+                                            kDmaEnable));
+            DUET_CHECK(m->bus().write32(kArm9, kCardRomCtrl,
+                                        0x20000000u | 0x80000000u | (1u << 24u)));
+        }
+        const std::uint64_t total = 3200u;
+        a.runMasterCycles(total);
+        const std::uint64_t chunks[] = {1u,   2u,   7u,   13u,  64u,  127u,
+                                        256u, 333u, 512u, 777u, 1000u, 8u};
+        std::uint64_t remaining = total;
+        for (std::uint64_t chunk : chunks) {
+            const std::uint64_t step = chunk < remaining ? chunk : remaining;
+            b.runMasterCycles(step);
+            remaining -= step;
+            if (remaining == 0u) {
+                break;
+            }
+        }
+        if (remaining > 0u) {
+            b.runMasterCycles(remaining);
+        }
+        DUET_CHECK(a.masterCycles() == total);
+        DUET_CHECK(b.masterCycles() == total);
+        DUET_CHECK(a.gameCard().transferBusy() == b.gameCard().transferBusy());
+        DUET_CHECK(!a.gameCard().transferBusy());
+        DUET_CHECK(a.arm9Interrupts().pending() == b.arm9Interrupts().pending());
+        DUET_CHECK((a.arm9Interrupts().pending() & (1u << 19)) != 0u);
+        DUET_CHECK(a.arm9().pc() == b.arm9().pc());
+        DUET_CHECK(a.arm9().cpsr() == b.arm9().cpsr());
+        DUET_CHECK(a.arm7().pc() == b.arm7().pc());
+        DUET_CHECK(a.arm7().cpsr() == b.arm7().cpsr());
+        for (unsigned i = 0u; i < 128u; ++i) {
+            std::uint32_t wa = 0u;
+            std::uint32_t wb = 0u;
+            DUET_CHECK(a.bus().read32(kArm9, 0x02003000u + i * 4u, wa));
+            DUET_CHECK(b.bus().read32(kArm9, 0x02003000u + i * 4u, wb));
+            DUET_CHECK(wa == wb);
+            DUET_CHECK(wa == SystemTestCartridge::cartWord(cartA.rom, i * 4u));
+        }
+        std::uint32_t overrunA = 0u;
+        std::uint32_t overrunB = 0u;
+        DUET_CHECK(a.bus().read32(kArm9, 0x02003000u + 128u * 4u, overrunA));
+        DUET_CHECK(b.bus().read32(kArm9, 0x02003000u + 128u * 4u, overrunB));
+        DUET_CHECK(overrunA == 0u);
+        DUET_CHECK(overrunB == 0u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4630,6 +5255,10 @@ int main() {
     testM7FrameDeliveryThroughMachine();
     testM8SoundRegistersThroughSystemBus();
     testM8SoundPlaybackThroughMachine();
+    testGameCardRegistersThroughSystemBus();
+    testGameCardInterruptsMountAndOwnershipThroughMachine();
+    testGameCardDmaIntegrationThroughMachine();
+    testGameCardResetOwnershipAndSchedulerDeterminism();
 
     std::printf("duet_system_tests: %d checks, %d failures\n",
                 duet::test::checks, duet::test::failures);

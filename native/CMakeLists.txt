@@ -52,10 +52,19 @@ add_library(duet_audio STATIC
 target_include_directories(duet_audio PUBLIC include)
 target_compile_options(duet_audio PRIVATE -Wall -Wextra -Wpedantic)
 
+# Platform-neutral Game Card controller, cartridge/ROM view and backup
+# transport hook. No Android, JNI, OS, or system-layer dependencies.
+add_library(duet_cart STATIC
+    src/cart/cartridge.cpp
+    src/cart/game_card.cpp
+)
+target_include_directories(duet_cart PUBLIC include)
+target_compile_options(duet_cart PRIVATE -Wall -Wextra -Wpedantic)
+
 # Platform-neutral system infrastructure: MMIO register table, interrupt
-# controllers, timers, keypad, DMA, IPC, sound registers, system bus, and the
-# deterministic machine scheduler. Depends only on the CPU, memory, video, and
-# audio libraries.
+# controllers, timers, keypad, DMA, IPC, sound registers, Game Card registers,
+# system bus, and the deterministic machine scheduler. Depends only on the CPU,
+# memory, video, audio, and cartridge libraries.
 add_library(duet_system STATIC
     src/system/dma.cpp
     src/system/interrupt_controller.cpp
@@ -68,11 +77,11 @@ add_library(duet_system STATIC
 )
 target_include_directories(duet_system PUBLIC include)
 target_compile_options(duet_system PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(duet_system PUBLIC duet_memory duet_video duet_audio duet_cpu)
+target_link_libraries(duet_system PUBLIC duet_memory duet_video duet_audio duet_cart duet_cpu)
 
-# Android JNI library. The CPU, memory, video, audio, and system libraries are
-# linked in so the Android adapter can own a Machine and receive completed
-# frames and audio samples.
+# Android JNI library. The CPU, memory, video, audio, cartridge, and system
+# libraries are linked in so the Android adapter can own a Machine and receive
+# completed frames and audio samples.
 # jnigraphics provides AndroidBitmap_lockPixels for copying straight into the
 # caller's ARGB_8888 Bitmap.
 if(ANDROID)
@@ -83,7 +92,7 @@ if(ANDROID)
     target_include_directories(duet_core PRIVATE include)
     target_compile_definitions(duet_core PRIVATE "DUET_VERSION=\"${DUET_VERSION}\"")
     target_compile_options(duet_core PRIVATE -Wall -Wextra -Wpedantic)
-    target_link_libraries(duet_core PRIVATE duet_cpu duet_memory duet_video duet_audio duet_system jnigraphics log)
+    target_link_libraries(duet_core PRIVATE duet_cpu duet_memory duet_video duet_audio duet_cart duet_system jnigraphics log)
 endif()
 
 if(DUET_BUILD_TESTS AND NOT ANDROID)
@@ -108,6 +117,11 @@ if(DUET_BUILD_TESTS AND NOT ANDROID)
     target_link_libraries(duet_audio_tests PRIVATE duet_audio)
     target_compile_options(duet_audio_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME duet_audio_tests COMMAND duet_audio_tests)
+
+    add_executable(duet_cart_tests tests/cart_tests.cpp)
+    target_link_libraries(duet_cart_tests PRIVATE duet_cart duet_cpu)
+    target_compile_options(duet_cart_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME duet_cart_tests COMMAND duet_cart_tests)
 
     add_executable(duet_system_tests tests/system_tests.cpp)
     target_link_libraries(duet_system_tests PRIVATE duet_system duet_memory duet_video duet_audio duet_cpu)

@@ -13,7 +13,8 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
                      DmaController& arm9Dma,
                      DmaController& arm7Dma,
                      Ipc& ipc,
-                     audio::SoundUnit& sound)
+                     audio::SoundUnit& sound,
+                     cart::GameCardController& gameCard)
     : memory_(memory), videoMemory_(videoMemory) {
     (void)display;
     addInterruptRegisters(arm9Interrupts, cpu::CpuModel::Arm946eS);
@@ -26,6 +27,7 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
     addDisplayRegisters(display);
     addVramControlRegisters(videoMemory);
     addSoundRegisters(sound);
+    addGameCardRegisters(gameCard);
 
     MmioRegister keyInput;
     keyInput.address = Keypad::kKeyInputAddress;
@@ -94,6 +96,147 @@ void SystemBus::addInterruptRegisters(InterruptController& controller, cpu::CpuM
     pending.write = &writeIf;
     pending.context = &controller;
     mmio_.add(pending);
+}
+
+void SystemBus::addGameCardRegisters(cart::GameCardController& gameCard) {
+    const cpu::CpuModel models[2] = {cpu::CpuModel::Arm946eS, cpu::CpuModel::Arm7Tdmi};
+    auto add = [this](std::uint32_t address, MmioWidth width, std::uint8_t cpus,
+                      bool readable, bool writable, MmioReadHandler read,
+                      MmioWriteHandler write, void* context) {
+        MmioRegister reg;
+        reg.address = address;
+        reg.width = width;
+        reg.cpus = cpus;
+        reg.readable = readable;
+        reg.writable = writable;
+        reg.read = read;
+        reg.write = write;
+        reg.context = context;
+        mmio_.add(reg);
+    };
+
+    for (std::size_t slotIndex = 0u; slotIndex < 2u; ++slotIndex) {
+        GameCardSlot& slot = gameCardSlots_[slotIndex];
+        slot.controller = &gameCard;
+        slot.slot = static_cast<unsigned>(slotIndex);
+        const std::uint8_t owner = cpuBit(models[slotIndex]);
+
+        add(cart::GameCardController::kAuxSpiCntAddress, MmioWidth::Halfword,
+            owner, true, true, &readAuxSpiCnt, &writeAuxSpiCnt, &slot);
+        add(cart::GameCardController::kAuxSpiDataAddress, MmioWidth::Byte,
+            owner, true, true, &readAuxSpiData, &writeAuxSpiData, &slot);
+        add(cart::GameCardController::kRomCtrlAddress, MmioWidth::Word,
+            owner, true, true, &readRomCtrl, &writeRomCtrl, &slot);
+
+        for (unsigned index = 0u; index < 8u; ++index) {
+            GameCardCommandSlot& commandSlot = gameCardCommandSlots_[slotIndex][index];
+            commandSlot.controller = &gameCard;
+            commandSlot.slot = static_cast<unsigned>(slotIndex);
+            commandSlot.index = index;
+            add(cart::GameCardController::kCommandAddress + index, MmioWidth::Byte,
+                owner, true, true, &readCardCommand, &writeCardCommand, &commandSlot);
+        }
+
+        for (unsigned seedIndex = 0u; seedIndex < 2u; ++seedIndex) {
+            GameCardSeedSlot& seedSlot = gameCardSeedSlots_[slotIndex][seedIndex];
+            seedSlot.controller = &gameCard;
+            seedSlot.slot = static_cast<unsigned>(slotIndex);
+            seedSlot.seedIndex = seedIndex;
+            add(cart::GameCardController::kSeed0LowAddress + seedIndex * 4u,
+                MmioWidth::Word, owner, true, true, &readSeedLow, &writeSeedLow, &seedSlot);
+            add(cart::GameCardController::kSeed0HighAddress + seedIndex * 2u,
+                MmioWidth::Halfword, owner, true, true, &readSeedHigh, &writeSeedHigh,
+                &seedSlot);
+        }
+
+        add(cart::GameCardController::kDataAddress, MmioWidth::Word,
+            owner, true, true, &readCardData, &writeCardData, &slot);
+        add(cart::GameCardController::kExmemCntAddress, MmioWidth::Halfword,
+            owner, true, true, &readExmemCnt, &writeExmemCnt, &slot);
+    }
+}
+
+void SystemBus::readExmemCnt(const void* context, std::uint32_t& value) {
+    const GameCardSlot* slot = static_cast<const GameCardSlot*>(context);
+    value = slot->controller->readExmemCnt(slot->slot);
+}
+
+void SystemBus::writeExmemCnt(void* context, std::uint32_t value) {
+    GameCardSlot* slot = static_cast<GameCardSlot*>(context);
+    slot->controller->writeExmemCnt(slot->slot, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readAuxSpiCnt(const void* context, std::uint32_t& value) {
+    const GameCardSlot* slot = static_cast<const GameCardSlot*>(context);
+    value = slot->controller->readAuxSpiCnt(slot->slot);
+}
+
+void SystemBus::writeAuxSpiCnt(void* context, std::uint32_t value) {
+    GameCardSlot* slot = static_cast<GameCardSlot*>(context);
+    slot->controller->writeAuxSpiCnt(slot->slot, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readAuxSpiData(const void* context, std::uint32_t& value) {
+    const GameCardSlot* slot = static_cast<const GameCardSlot*>(context);
+    value = slot->controller->readAuxSpiData(slot->slot);
+}
+
+void SystemBus::writeAuxSpiData(void* context, std::uint32_t value) {
+    GameCardSlot* slot = static_cast<GameCardSlot*>(context);
+    slot->controller->writeAuxSpiData(slot->slot, static_cast<std::uint8_t>(value));
+}
+
+void SystemBus::readRomCtrl(const void* context, std::uint32_t& value) {
+    const GameCardSlot* slot = static_cast<const GameCardSlot*>(context);
+    value = slot->controller->readRomCtrl(slot->slot);
+}
+
+void SystemBus::writeRomCtrl(void* context, std::uint32_t value) {
+    GameCardSlot* slot = static_cast<GameCardSlot*>(context);
+    slot->controller->writeRomCtrl(slot->slot, value);
+}
+
+void SystemBus::readCardCommand(const void* context, std::uint32_t& value) {
+    const GameCardCommandSlot* slot =
+        static_cast<const GameCardCommandSlot*>(context);
+    value = slot->controller->readCommand(slot->slot, slot->index);
+}
+
+void SystemBus::writeCardCommand(void* context, std::uint32_t value) {
+    GameCardCommandSlot* slot = static_cast<GameCardCommandSlot*>(context);
+    slot->controller->writeCommand(slot->slot, slot->index,
+                                   static_cast<std::uint8_t>(value));
+}
+
+void SystemBus::readSeedLow(const void* context, std::uint32_t& value) {
+    const GameCardSeedSlot* slot = static_cast<const GameCardSeedSlot*>(context);
+    value = slot->controller->readSeedLow(slot->slot, slot->seedIndex);
+}
+
+void SystemBus::writeSeedLow(void* context, std::uint32_t value) {
+    GameCardSeedSlot* slot = static_cast<GameCardSeedSlot*>(context);
+    slot->controller->writeSeedLow(slot->slot, slot->seedIndex, value);
+}
+
+void SystemBus::readSeedHigh(const void* context, std::uint32_t& value) {
+    const GameCardSeedSlot* slot = static_cast<const GameCardSeedSlot*>(context);
+    value = slot->controller->readSeedHigh(slot->slot, slot->seedIndex);
+}
+
+void SystemBus::writeSeedHigh(void* context, std::uint32_t value) {
+    GameCardSeedSlot* slot = static_cast<GameCardSeedSlot*>(context);
+    slot->controller->writeSeedHigh(slot->slot, slot->seedIndex,
+                                    static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readCardData(const void* context, std::uint32_t& value) {
+    const GameCardSlot* slot = static_cast<const GameCardSlot*>(context);
+    value = slot->controller->readData(slot->slot);
+}
+
+void SystemBus::writeCardData(void* context, std::uint32_t value) {
+    GameCardSlot* slot = static_cast<GameCardSlot*>(context);
+    slot->controller->writeData(slot->slot, value);
 }
 
 void SystemBus::addTimerRegisters(TimerBank& bank, cpu::CpuModel cpu) {
