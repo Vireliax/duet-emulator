@@ -566,6 +566,115 @@ void testConcurrentInputDuringPauseResume() {
     }
 }
 
+void testTouchPressureAndKeyTable() {
+    EmulatorSession session;
+    constexpr std::size_t kKeyTableSize = 0x1048u;
+    std::vector<std::uint8_t> keyTable(kKeyTableSize);
+    std::vector<std::uint8_t> otherTable(kKeyTableSize);
+    for (std::size_t i = 0u; i < kKeyTableSize; ++i) {
+        keyTable[i] = static_cast<std::uint8_t>((i * 29u + 7u) & 0xFFu);
+        otherTable[i] = static_cast<std::uint8_t>((i * 53u + 11u) & 0xFFu);
+    }
+    DUET_CHECK(session.touchPressure() == 128u);
+    DUET_CHECK(!session.hasKeyTable());
+
+    // Key-table validation while idle; rejected loads leave state unchanged.
+    DUET_CHECK(session.loadKeyTable(nullptr, kKeyTableSize) ==
+               SessionError::NullData);
+    DUET_CHECK(session.loadKeyTable(keyTable.data(), kKeyTableSize - 1u) ==
+               SessionError::KeyTableWrongSize);
+    DUET_CHECK(session.loadKeyTable(keyTable.data(), 0u) ==
+               SessionError::KeyTableWrongSize);
+    DUET_CHECK(!session.hasKeyTable());
+    DUET_CHECK(session.loadKeyTable(keyTable.data(), keyTable.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.hasKeyTable());
+    session.clearKeyTable();
+    DUET_CHECK(!session.hasKeyTable());
+    DUET_CHECK(session.loadKeyTable(keyTable.data(), keyTable.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.hasKeyTable());
+
+    const std::vector<std::uint8_t> firmware = makeFirmware();
+    const std::vector<std::uint8_t> rom = makeCartridgeBytes();
+    DUET_CHECK(session.loadFirmware(firmware.data(), firmware.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.loadRom(rom.data(), rom.size()) == SessionError::None);
+
+    // A touch set while idle is discarded by start() and is not applied.
+    session.setTouch(true, 10u, 20u, 200u);
+    DUET_CHECK(!session.touchActive());
+    DUET_CHECK(session.touchPressure() == 128u);
+
+    DUET_CHECK(session.start(BootMode::Direct) == SessionError::None);
+
+    // Key-table changes are rejected while running; clearing is ignored.
+    DUET_CHECK(session.loadKeyTable(otherTable.data(), otherTable.size()) ==
+               SessionError::Busy);
+    DUET_CHECK(session.hasKeyTable());
+    session.clearKeyTable();
+    DUET_CHECK(session.hasKeyTable());
+
+    DUET_CHECK(waitFor([&] { return session.frameSequence() >= 1u; }, 2000u));
+    DUET_CHECK(!session.touchActive());
+    DUET_CHECK(session.touchPressure() == 128u);
+
+    // Pressure, coordinates and clamping are forwarded to applied input.
+    session.setTouch(true, 10u, 20u, 200u);
+    DUET_CHECK(waitFor([&] {
+        return session.touchActive() && session.touchX() == 10u &&
+               session.touchY() == 20u && session.touchPressure() == 200u;
+    }, 1000u));
+    session.setTouch(true, 10u, 20u, 0u);  // zero becomes minimum contact
+    DUET_CHECK(waitFor([&] { return session.touchPressure() == 1u; }, 1000u));
+    session.setTouch(true, 300u, 500u, 77u);
+    DUET_CHECK(waitFor([&] {
+        return session.touchX() == 255u && session.touchY() == 191u &&
+               session.touchPressure() == 77u;
+    }, 1000u));
+    session.setTouch(false, 0u, 0u, 0u);  // release keeps last pressure reading
+    DUET_CHECK(waitFor([&] { return !session.touchActive(); }, 1000u));
+    DUET_CHECK(session.touchPressure() == 77u);
+    session.setTouch(true, 5u, 6u, 255u);
+    DUET_CHECK(waitFor([&] {
+        return session.touchActive() && session.touchX() == 5u &&
+               session.touchY() == 6u && session.touchPressure() == 255u;
+    }, 1000u));
+
+    // Pause releases the touch; resume does not restore it.
+    DUET_CHECK(session.pause() == SessionError::None);
+    DUET_CHECK(!session.touchActive());
+    DUET_CHECK(session.touchPressure() == 255u);
+    DUET_CHECK(session.resume() == SessionError::None);
+    sleepMs(10u);
+    DUET_CHECK(!session.touchActive());
+    DUET_CHECK(session.touchPressure() == 255u);
+
+    // Fully stopped, input is released and the key table is retained.
+    DUET_CHECK(session.stop() == SessionError::None);
+    DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+    DUET_CHECK(!session.touchActive());
+    DUET_CHECK(session.hasKeyTable());
+
+    // A fresh start resets the applied pressure to its default.
+    DUET_CHECK(session.start(BootMode::Direct) == SessionError::None);
+    DUET_CHECK(waitFor([&] { return session.frameSequence() >= 1u; }, 2000u));
+    DUET_CHECK(session.touchPressure() == 128u);
+    DUET_CHECK(session.stop() == SessionError::None);
+    DUET_CHECK(session.hasKeyTable());
+
+    // Idle key-table replacement/clear works after a run and a table can be
+    // loaded again for same-session restarts.
+    DUET_CHECK(session.loadKeyTable(otherTable.data(), otherTable.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.hasKeyTable());
+    session.clearKeyTable();
+    DUET_CHECK(!session.hasKeyTable());
+    DUET_CHECK(session.loadKeyTable(keyTable.data(), keyTable.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.hasKeyTable());
+}
+
 }  // namespace
 
 int main() {
@@ -575,6 +684,7 @@ int main() {
     testDirectBootEnginesInputAndRepeatedCycles();
     testAudioStreamingAndOverflow();
     testConcurrentInputDuringPauseResume();
+    testTouchPressureAndKeyTable();
 
     std::printf("session tests: %d checks, %d failures\n",
                 duet::test::checks, duet::test::failures);

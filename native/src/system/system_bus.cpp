@@ -16,7 +16,8 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
                      audio::SoundUnit& sound,
                      cart::GameCardController& gameCard,
                      SpiController& spi,
-                     BootController& boot)
+                     BootController& boot,
+                     Touchscreen& touchscreen)
     : memory_(memory), videoMemory_(videoMemory) {
     (void)display;
     addInterruptRegisters(arm9Interrupts, cpu::CpuModel::Arm946eS);
@@ -42,6 +43,17 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
     keyInput.write = &ignoreWrite;
     keyInput.context = &keypad;
     mmio_.add(keyInput);
+
+    MmioRegister extKeyIn;
+    extKeyIn.address = Touchscreen::kExtKeyInAddress;
+    extKeyIn.width = MmioWidth::Halfword;
+    extKeyIn.cpus = kCpuArm7;
+    extKeyIn.readable = true;
+    extKeyIn.writable = true;  // Writes are accepted and ignored (read-only register).
+    extKeyIn.read = &readExtKeyIn;
+    extKeyIn.write = &ignoreWrite;
+    extKeyIn.context = &touchscreen;
+    mmio_.add(extKeyIn);
 
     const cpu::CpuModel models[2] = {cpu::CpuModel::Arm946eS, cpu::CpuModel::Arm7Tdmi};
     for (std::size_t slot = 0u; slot < 2u; ++slot) {
@@ -876,6 +888,10 @@ void SystemBus::writeTimerWord(void* context, std::uint32_t value) {
 
 void SystemBus::readKeyInput(const void* context, std::uint32_t& value) {
     value = static_cast<const Keypad*>(context)->keyInput();
+}
+
+void SystemBus::readExtKeyIn(const void* context, std::uint32_t& value) {
+    value = static_cast<const Touchscreen*>(context)->extKeyIn();
 }
 
 void SystemBus::ignoreWrite(void* context, std::uint32_t value) {

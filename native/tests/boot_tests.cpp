@@ -7,8 +7,10 @@
 #include <vector>
 
 #include "duet/cart/cartridge.h"
+#include "duet/cart/game_card.h"
 #include "duet/firmware/firmware.h"
 #include "duet/system/spi.h"
+#include "key1_fixture.h"
 #include "test_support.h"
 
 namespace {
@@ -1211,6 +1213,202 @@ void testDirectBootValidationMemoryAndHandoff() {
     DUET_CHECK(machine.arm7().reg(1u) == 0x55u);
 }
 
+std::array<std::uint8_t, duet::cart::GameCardController::kKeyTableSize>
+syntheticBootKeyTable() {
+    std::array<std::uint8_t,
+               duet::cart::GameCardController::kKeyTableSize> table{};
+    for (std::size_t i = 0u; i < table.size(); ++i) {
+        table[i] = static_cast<std::uint8_t>(
+            (i * 73u + (i >> 8) * 19u + 5u) & 0xFFu);
+    }
+    return table;
+}
+
+// Builds a valid cartridge whose ARM9 image starts at ROM 0x4000 with the
+// given 2 KiB secure area placed at 0x4000..0x47FF. The ROM is large enough
+// to also cover ARM7 at 0x300 and any requested trailing bytes.
+CartFixture makeSecureAreaCartridge(
+    const std::array<std::uint8_t, 0x800>& secureArea,
+    std::size_t romSize = 0x5000u, std::uint32_t arm9Size = 0x40u) {
+    CartFixture fixture = makeCartridge();
+    fixture.rom.assign(romSize, 0x5Au);
+    put32(fixture.rom, 0x0Cu, 0x44434241u);  // "ABCD" game code
+    put32(fixture.rom, 0x20u, 0x4000u);      // ARM9 ROM offset (secure area)
+    put32(fixture.rom, 0x24u, 0x02000000u);  // ARM9 entry
+    put32(fixture.rom, 0x28u, 0x02000000u);  // ARM9 RAM
+    put32(fixture.rom, 0x2Cu, arm9Size);     // ARM9 size
+    put32(fixture.rom, 0x30u, 0x300u);       // ARM7 ROM offset
+    put32(fixture.rom, 0x34u, 0x03800000u);  // ARM7 entry
+    put32(fixture.rom, 0x38u, 0x03800000u);  // ARM7 RAM
+    put32(fixture.rom, 0x3Cu, 0x20u);        // ARM7 size
+    fixture.rom[0x60] = 0x34u;
+    fixture.rom[0x61] = 0x12u;
+    fixture.rom[0x62] = 0xCDu;
+    fixture.rom[0x63] = 0xABu;
+    std::memcpy(fixture.rom.data() + 0x4000u, secureArea.data(),
+                secureArea.size());
+    // ARM7: MOV r1,#0x55 ; B .
+    put32(fixture.rom, 0x300u, 0xE3A01055u);
+    put32(fixture.rom, 0x304u, 0xEAFFFFFEu);
+    const std::uint16_t crc = duet::firmware::crc16(
+        fixture.rom.data(), 0x15Eu, 0xFFFFu);
+    put16(fixture.rom, 0x15Eu, crc);
+    fixture.view.setImage(fixture.rom.data(), fixture.rom.size());
+    return fixture;
+}
+
+void testDirectBootSecureAreaDecryption() {
+    std::vector<std::uint8_t> fwBytes = makeFirmware();
+    const auto table = syntheticBootKeyTable();
+    const auto plain = duet::test::key1::makePlainSecureArea();
+    const auto encrypted = duet::test::key1::encryptSecureArea(
+        plain, 0x44434241u, table);
+    const std::array<std::uint8_t, 8> destroyed = {
+        0xFFu, 0xDEu, 0xFFu, 0xE7u, 0xFFu, 0xDEu, 0xFFu, 0xE7u};
+
+    // Encrypted secure area with a loaded key table: direct boot decrypts the
+    // first 2 KiB, replaces the verified ID, and copies the payload.
+    {
+        Machine machine;
+        DUET_CHECK(machine.firmware().load(fwBytes.data(), fwBytes.size()) ==
+                   duet::firmware::FirmwareError::None);
+        DUET_CHECK(machine.gameCard().loadKeyTable(table.data(), table.size()));
+        CartFixture cart = makeSecureAreaCartridge(encrypted);
+        DUET_CHECK(machine.gameCard().mountRom(cart.rom.data(),
+                                               cart.rom.size()));
+        DUET_CHECK(machine.bootDirect());
+        DUET_CHECK(machine.boot().succeeded());
+        DUET_CHECK(machine.arm9().pc() == 0x02000000u);
+        for (std::uint32_t i = 0u; i < 0x40u; ++i) {
+            std::uint8_t byte = 0u;
+            DUET_CHECK(machine.bus().read8(kArm9, 0x02000000u + i, byte));
+            if (i < 8u) {
+                DUET_CHECK(byte == destroyed[i]);
+            } else {
+                DUET_CHECK(byte == plain[i]);
+            }
+        }
+        // The cartridge image itself is read-only and stays encrypted.
+        for (std::uint32_t i = 0u; i < 0x40u; ++i) {
+            DUET_CHECK(cart.rom[0x4000u + i] == encrypted[i]);
+        }
+        // ARM7 still receives its raw image.
+        for (std::uint32_t i = 0u; i < 0x20u; ++i) {
+            std::uint8_t byte = 0u;
+            DUET_CHECK(machine.bus().read8(kArm7, 0x03800000u + i, byte));
+            DUET_CHECK(byte == cart.rom[0x300u + i]);
+        }
+    }
+
+    // Without a key table the same ROM copies the encrypted bytes unchanged.
+    {
+        Machine machine;
+        DUET_CHECK(machine.firmware().load(fwBytes.data(), fwBytes.size()) ==
+                   duet::firmware::FirmwareError::None);
+        DUET_CHECK(!machine.gameCard().hasKeyTable());
+        CartFixture cart = makeSecureAreaCartridge(encrypted);
+        DUET_CHECK(machine.gameCard().mountRom(cart.rom.data(),
+                                               cart.rom.size()));
+        DUET_CHECK(machine.bootDirect());
+        for (std::uint32_t i = 0u; i < 0x40u; ++i) {
+            std::uint8_t byte = 0u;
+            DUET_CHECK(machine.bus().read8(kArm9, 0x02000000u + i, byte));
+            DUET_CHECK(byte == encrypted[i]);
+        }
+    }
+
+    // Plain (already decrypted/homebrew) secure area is copied unchanged.
+    {
+        Machine machine;
+        DUET_CHECK(machine.firmware().load(fwBytes.data(), fwBytes.size()) ==
+                   duet::firmware::FirmwareError::None);
+        DUET_CHECK(machine.gameCard().loadKeyTable(table.data(), table.size()));
+        CartFixture cart = makeSecureAreaCartridge(plain);
+        DUET_CHECK(machine.gameCard().mountRom(cart.rom.data(),
+                                               cart.rom.size()));
+        DUET_CHECK(machine.bootDirect());
+        for (std::uint32_t i = 0u; i < 0x40u; ++i) {
+            std::uint8_t byte = 0u;
+            DUET_CHECK(machine.bus().read8(kArm9, 0x02000000u + i, byte));
+            DUET_CHECK(byte == plain[i]);
+        }
+    }
+
+    // An all-zero secure area (homebrew/devkit style) is accepted unchanged
+    // without needing a key table.
+    {
+        Machine machine;
+        DUET_CHECK(machine.firmware().load(fwBytes.data(), fwBytes.size()) ==
+                   duet::firmware::FirmwareError::None);
+        DUET_CHECK(!machine.gameCard().hasKeyTable());
+        auto zero = duet::test::key1::makePlainSecureArea();
+        zero.fill(0u);
+        CartFixture cart = makeSecureAreaCartridge(zero);
+        DUET_CHECK(machine.gameCard().mountRom(cart.rom.data(),
+                                               cart.rom.size()));
+        DUET_CHECK(machine.bootDirect());
+        for (std::uint32_t i = 0u; i < 0x40u; ++i) {
+            std::uint8_t byte = 0xFFu;
+            DUET_CHECK(machine.bus().read8(kArm9, 0x02000000u + i, byte));
+            DUET_CHECK(byte == 0u);
+        }
+    }
+
+    // Only the first 2 KiB (0x4000..0x47FF) is decrypted; bytes after 0x4800
+    // in a larger ARM9 payload are copied raw from the ROM.
+    {
+        Machine machine;
+        DUET_CHECK(machine.firmware().load(fwBytes.data(), fwBytes.size()) ==
+                   duet::firmware::FirmwareError::None);
+        DUET_CHECK(machine.gameCard().loadKeyTable(table.data(), table.size()));
+        CartFixture cart = makeSecureAreaCartridge(encrypted, 0x5400u, 0x1000u);
+        for (std::uint32_t i = 0u; i < 0x800u; ++i) {
+            cart.rom[0x4800u + i] = static_cast<std::uint8_t>(
+                (i * 53u + 17u) & 0xFFu);
+        }
+        const std::uint16_t crc = duet::firmware::crc16(
+            cart.rom.data(), 0x15Eu, 0xFFFFu);
+        put16(cart.rom, 0x15Eu, crc);
+        DUET_CHECK(machine.gameCard().mountRom(cart.rom.data(),
+                                               cart.rom.size()));
+        DUET_CHECK(machine.bootDirect());
+        std::uint8_t byte = 0u;
+        DUET_CHECK(machine.bus().read8(kArm9, 0x02000000u, byte));
+        DUET_CHECK(byte == 0xFFu);
+        DUET_CHECK(machine.bus().read8(kArm9, 0x02000008u, byte));
+        DUET_CHECK(byte == plain[8]);
+        for (std::uint32_t i = 0u; i < 0x800u; ++i) {
+            DUET_CHECK(machine.bus().read8(kArm9, 0x02000800u + i, byte));
+            DUET_CHECK(byte == cart.rom[0x4800u + i]);
+        }
+    }
+
+    // A key table for a different game code fails the ID check and leaves
+    // the copied bytes encrypted (no partial write or game-code guesswork).
+    {
+        Machine machine;
+        DUET_CHECK(machine.firmware().load(fwBytes.data(), fwBytes.size()) ==
+                   duet::firmware::FirmwareError::None);
+        DUET_CHECK(machine.gameCard().loadKeyTable(table.data(), table.size()));
+        CartFixture cart = makeSecureAreaCartridge(encrypted);
+        cart.rom[0x0C] = 'W';
+        cart.rom[0x0D] = 'X';
+        cart.rom[0x0E] = 'Y';
+        cart.rom[0x0F] = 'Z';
+        const std::uint16_t crc = duet::firmware::crc16(
+            cart.rom.data(), 0x15Eu, 0xFFFFu);
+        put16(cart.rom, 0x15Eu, crc);
+        DUET_CHECK(machine.gameCard().mountRom(cart.rom.data(),
+                                               cart.rom.size()));
+        DUET_CHECK(machine.bootDirect());
+        for (std::uint32_t i = 0u; i < 0x40u; ++i) {
+            std::uint8_t byte = 0u;
+            DUET_CHECK(machine.bus().read8(kArm9, 0x02000000u + i, byte));
+            DUET_CHECK(byte == encrypted[i]);
+        }
+    }
+}
+
 void testDirectBootWithUserSettingsArea1AndArm7MainRam() {
     std::vector<std::uint8_t> fwBytes = makeFirmware();
     writeUserSettings(fwBytes, duet::firmware::kUserSettingsArea0, 0x10u, 0x30u);
@@ -1249,6 +1447,7 @@ int main() {
     testExecutionPcDrivesBiosProtAndPostflg();
     testFirmwareBootDiagnosticsAndStartup();
     testDirectBootValidationMemoryAndHandoff();
+    testDirectBootSecureAreaDecryption();
     testDirectBootWithUserSettingsArea1AndArm7MainRam();
 
     std::printf("duet_boot_tests: %d checks, %d failures\n",

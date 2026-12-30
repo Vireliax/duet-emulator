@@ -193,6 +193,7 @@ private:
     StepResult executeArmSingleDataTransfer(Bus& bus, std::uint32_t instruction);
     StepResult executeArmHalfwordTransfer(Bus& bus, std::uint32_t instruction);
     StepResult executeArmMultiply(std::uint32_t instruction);
+    StepResult executeArmSwap(Bus& bus, std::uint32_t instruction);
     StepResult executeArmBlockTransfer(Bus& bus, std::uint32_t instruction);
     StepResult executeArmPsrTransfer(std::uint32_t instruction);
     StepResult executeThumb(Bus& bus, std::uint16_t instruction);

@@ -6514,6 +6514,314 @@ void testGameCardResetOwnershipAndSchedulerDeterminism() {
     }
 }
 
+std::uint16_t readTouchChannel(Touchscreen& ts, std::uint8_t control) {
+    ts.transfer(control);
+    const std::uint8_t hi = ts.transfer(0u);
+    const std::uint8_t lo = ts.transfer(0u);
+    return static_cast<std::uint16_t>(((hi & 0x7Fu) << 5) | ((lo >> 3) & 0x1Fu));
+}
+
+void testTouchscreenController() {
+    Touchscreen ts;
+    DUET_CHECK(!ts.touchActive());
+    DUET_CHECK(ts.touchX() == 0u && ts.touchY() == 0u);
+    DUET_CHECK(ts.touchPressure() == 128u);
+    DUET_CHECK(!ts.chipSelected());
+    DUET_CHECK(!ts.conversionPending());
+    DUET_CHECK(ts.controlByte() == 0u);
+    DUET_CHECK(!ts.penDown());
+    DUET_CHECK(ts.extKeyIn() == Touchscreen::kExtKeyInIdleValue);
+    DUET_CHECK(Touchscreen::kExtKeyInIdleValue == 0x007Fu);
+    DUET_CHECK(Touchscreen::kExtKeyInPenDownMask == 0x0040u);
+
+    // A deselected part returns 0xFF and ignores commands.
+    DUET_CHECK(ts.transfer(0xD1u) == 0xFFu);
+    DUET_CHECK(!ts.conversionPending());
+    ts.setChipSelect(true);
+    DUET_CHECK(ts.chipSelected());
+    DUET_CHECK(ts.transfer(0xFFu) == 0x00u);
+    DUET_CHECK(ts.conversionPending());
+    DUET_CHECK(ts.controlByte() == 0xFFu);
+    // Deselecting aborts the reply sequence; a fresh command is required.
+    ts.setChipSelect(false);
+    DUET_CHECK(!ts.chipSelected());
+    DUET_CHECK(!ts.conversionPending());
+    ts.setChipSelect(true);
+    DUET_CHECK(ts.transfer(0x00u) == 0x00u);
+
+    // Host clamping and pressure minimum.
+    ts.setTouch(true, 300u, 400u, 0u);
+    DUET_CHECK(ts.touchActive());
+    DUET_CHECK(ts.touchX() == 255u);
+    DUET_CHECK(ts.touchY() == 191u);
+    DUET_CHECK(ts.touchPressure() == 1u);
+    ts.setTouch(true, 100u, 50u, 128u);
+    DUET_CHECK(ts.touchX() == 100u && ts.touchY() == 50u);
+    DUET_CHECK(ts.touchPressure() == 128u);
+    ts.setTouch(true, 100u, 50u, 255u);
+    DUET_CHECK(ts.touchPressure() == 255u);
+    ts.setTouch(false, 0u, 0u, 200u);
+    DUET_CHECK(!ts.touchActive());
+    DUET_CHECK(ts.touchPressure() == 200u);  // stored even while inactive
+
+    // /PENIRQ and EXTKEYIN follow the touch state and the power-down mode.
+    ts.reset();
+    ts.setTouch(true, 10u, 20u, 100u);
+    DUET_CHECK(ts.penDown());
+    DUET_CHECK(ts.extKeyIn() == 0x003Fu);
+    DUET_CHECK((ts.extKeyIn() & Touchscreen::kExtKeyInPenDownMask) == 0u);
+    ts.setChipSelect(true);
+    ts.transfer(0xD3u);  // mode 3: pen interrupt disabled
+    DUET_CHECK(!ts.penDown());
+    DUET_CHECK(ts.extKeyIn() == 0x007Fu);
+    ts.transfer(0xD1u);  // mode 1: disabled
+    DUET_CHECK(!ts.penDown());
+    DUET_CHECK(ts.extKeyIn() == 0x007Fu);
+    ts.transfer(0xD2u);  // mode 2: enabled
+    DUET_CHECK(ts.penDown());
+    DUET_CHECK(ts.extKeyIn() == 0x003Fu);
+    ts.transfer(0xD0u);  // mode 0: enabled
+    DUET_CHECK(ts.penDown());
+    DUET_CHECK(ts.extKeyIn() == 0x003Fu);
+    ts.setTouch(false, 0u, 0u);
+    DUET_CHECK(!ts.penDown());
+    DUET_CHECK(ts.extKeyIn() == 0x007Fu);
+
+    // Channel conversions while touching (X=100, Y=50, pressure=128).
+    ts.reset();
+    ts.setChipSelect(true);
+    ts.setTouch(true, 100u, 50u, 128u);
+    constexpr std::uint8_t kSE = 0x04u;  // single-ended
+    const auto read = [&](std::uint8_t control) {
+        return readTouchChannel(ts, control);
+    };
+    DUET_CHECK(read(0x80u | (5u << 4) | kSE) == (100u << 4));  // X
+    DUET_CHECK(read(0x80u | (1u << 4) | kSE) == (50u << 4));   // Y
+    DUET_CHECK(read(0x80u | (2u << 4) | kSE) == 0u);           // battery grounded
+    DUET_CHECK(read(0x80u | (0u << 4) | kSE) == 0u);           // temp 0
+    DUET_CHECK(read(0x80u | (7u << 4) | kSE) == 0u);           // temp 1
+    DUET_CHECK(read(0x80u | (6u << 4) | kSE) == 0x800u);       // AUX single-ended
+    DUET_CHECK(read(0x80u | (6u << 4)) == 0xFFFu);             // differential AUX
+
+    // Pressure model: Z1 follows X (minimum 0x100), Z2 moves from Z1 towards
+    // full scale as contact pressure drops.
+    const std::uint32_t z1 = 100u * 16u;
+    DUET_CHECK(read(0x80u | (3u << 4) | kSE) == z1);
+    const std::uint16_t z2 = static_cast<std::uint16_t>(
+        z1 + ((0xFFFu - z1) * (256u - 128u)) / 255u);
+    DUET_CHECK(z2 == 0xB24u);
+    DUET_CHECK(read(0x80u | (4u << 4) | kSE) == z2);
+    // Strongest pressure keeps Z2 close to Z1; the lightest contact
+    // (pressure 1, and 0 clamped to 1) reaches full scale.
+    ts.setTouch(true, 100u, 50u, 255u);
+    DUET_CHECK(read(0x80u | (4u << 4) | kSE) ==
+               static_cast<std::uint16_t>(z1 + ((0xFFFu - z1) * 1u) / 255u));
+    ts.setTouch(true, 100u, 50u, 1u);
+    DUET_CHECK(read(0x80u | (4u << 4) | kSE) == 0xFFFu);
+    ts.setTouch(true, 100u, 50u, 0u);
+    DUET_CHECK(read(0x80u | (4u << 4) | kSE) == 0xFFFu);
+    ts.setTouch(true, 0u, 0u, 128u);  // X=0 clamps the Z1 base to 0x100
+    DUET_CHECK(read(0x80u | (3u << 4) | kSE) == 0x100u);
+
+    // 8-bit conversions keep the reply framing with the low nibble masked.
+    ts.setTouch(true, 100u, 50u, 128u);
+    DUET_CHECK((z2 & 0x0Fu) != 0u);
+    DUET_CHECK(read(0x80u | (4u << 4) | kSE | 0x08u) == (z2 & 0xFF0u));
+    DUET_CHECK(read(0x80u | (1u << 4) | kSE | 0x08u) == ((50u << 4) & 0xFF0u));
+
+    // A command sent while a reply is pending still clocks out the remaining
+    // bits of the previous conversion first.
+    ts.transfer(0x80u | (5u << 4) | kSE);  // X
+    DUET_CHECK(ts.transfer(0x80u | (1u << 4) | kSE) ==
+               static_cast<std::uint8_t>((1600u >> 5) & 0x7Fu));  // X high
+    DUET_CHECK(ts.transfer(0u) ==
+               static_cast<std::uint8_t>((800u >> 5) & 0x7Fu));   // Y high
+    DUET_CHECK(ts.transfer(0u) ==
+               static_cast<std::uint8_t>((800u << 3) & 0xFFu));   // Y low
+    DUET_CHECK(ts.transfer(0u) == 0u);
+    ts.transfer(0x80u | (5u << 4) | kSE);  // X
+    DUET_CHECK(ts.transfer(0u) ==
+               static_cast<std::uint8_t>((1600u >> 5) & 0x7Fu));  // X high
+    DUET_CHECK(ts.transfer(0x80u | (1u << 4) | kSE) ==
+               static_cast<std::uint8_t>((1600u << 3) & 0xFFu));  // X low
+    DUET_CHECK(ts.transfer(0u) ==
+               static_cast<std::uint8_t>((800u >> 5) & 0x7Fu));   // Y high
+
+    // Released readings.
+    ts.setTouch(false, 0u, 0u);
+    DUET_CHECK(read(0x80u | (5u << 4) | kSE) == 0x000u);
+    DUET_CHECK(read(0x80u | (1u << 4) | kSE) == 0xFFFu);
+    DUET_CHECK(read(0x80u | (3u << 4) | kSE) == 0xFFFu);
+    DUET_CHECK(read(0x80u | (4u << 4) | kSE) == 0xFFFu);
+    DUET_CHECK(read(0x80u | (2u << 4) | kSE) == 0u);
+    DUET_CHECK(read(0x80u | (5u << 4) | kSE | 0x08u) == 0x000u);
+    DUET_CHECK(read(0x80u | (1u << 4) | kSE | 0x08u) == 0xFF0u);
+
+    // Reset clears touch, selection and protocol state.
+    ts.setTouch(true, 100u, 50u, 77u);
+    ts.reset();
+    DUET_CHECK(!ts.touchActive());
+    DUET_CHECK(ts.touchX() == 0u && ts.touchY() == 0u);
+    DUET_CHECK(ts.touchPressure() == 128u);
+    DUET_CHECK(!ts.chipSelected());
+    DUET_CHECK(!ts.conversionPending());
+    DUET_CHECK(ts.controlByte() == 0u);
+    DUET_CHECK(!ts.penDown());
+    DUET_CHECK(ts.extKeyIn() == 0x007Fu);
+}
+
+void testTouchscreenSpiAndExtKeyInThroughMachine() {
+    constexpr std::uint32_t kExtKeyIn = Touchscreen::kExtKeyInAddress;
+    constexpr std::uint32_t kSpiCnt = SpiController::kSpiCntAddress;
+    constexpr std::uint32_t kSpiData = SpiController::kSpiDataAddress;
+    Machine m;
+    DUET_CHECK(m.spi().touchscreen() == &m.touchscreen());
+    DUET_CHECK(!m.touchscreen().chipSelected());
+
+    std::uint16_t value16 = 0u;
+    std::uint8_t value8 = 0u;
+    // EXTKEYIN is an ARM7-only halfword register; idle reads 0x7F.
+    DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
+    DUET_CHECK(value16 == 0x007Fu);
+    DUET_CHECK(!m.bus().read16(kArm9, kExtKeyIn, value16));
+    DUET_CHECK(!m.bus().read8(kArm7, kExtKeyIn, value8));
+    DUET_CHECK(!m.bus().write8(kArm7, kExtKeyIn, 0x00u));
+    DUET_CHECK(m.bus().write16(kArm7, kExtKeyIn, 0x0000u));
+    DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
+    DUET_CHECK(value16 == 0x007Fu);
+
+    // Pen down drives bit 6 low immediately.
+    m.touchscreen().setTouch(true, 40u, 30u, 100u);
+    DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
+    DUET_CHECK(value16 == 0x003Fu);
+    DUET_CHECK((value16 & Touchscreen::kExtKeyInPenDownMask) == 0u);
+
+    // Select device 2 with CS hold and clock a complete command/reply on the
+    // shared SPI timeline.
+    constexpr std::uint16_t kTouchSpiCnt =
+        SpiController::kSpiCntEnable | (2u << 8) | 0x0800u;
+    DUET_CHECK(m.bus().write16(kArm7, kSpiCnt, kTouchSpiCnt));
+    DUET_CHECK(m.bus().read16(kArm7, kSpiCnt, value16));
+    DUET_CHECK(value16 == kTouchSpiCnt);
+    DUET_CHECK(!m.spi().touchscreenSelected());
+
+    const auto spiExchange = [&](std::uint8_t out) {
+        DUET_CHECK(m.bus().write8(kArm7, kSpiData, out));
+        DUET_CHECK(m.spi().busy());
+        std::uint64_t guard = 0u;
+        while (m.spi().busy() && guard < 100u) {
+            m.stepMasterCycle();
+            ++guard;
+        }
+        DUET_CHECK(!m.spi().busy());
+        DUET_CHECK(guard <= 66u);
+        DUET_CHECK(m.spi().touchscreenSelected());
+        DUET_CHECK(m.touchscreen().chipSelected());
+        DUET_CHECK(m.bus().read8(kArm7, kSpiData, value8));
+        return value8;
+    };
+
+    constexpr std::uint8_t kReadX = 0x80u | (5u << 4) | 0x04u;
+    constexpr std::uint8_t kReadY = 0x80u | (1u << 4) | 0x04u;
+    constexpr std::uint8_t kReadZ2 = 0x80u | (4u << 4) | 0x04u;
+    DUET_CHECK(spiExchange(kReadX) == 0u);
+    DUET_CHECK(spiExchange(0u) == static_cast<std::uint8_t>((640u >> 5) & 0x7Fu));
+    DUET_CHECK(spiExchange(0u) == static_cast<std::uint8_t>((640u << 3) & 0xFFu));
+
+    DUET_CHECK(spiExchange(kReadY) == 0u);
+    DUET_CHECK(spiExchange(0u) == static_cast<std::uint8_t>((480u >> 5) & 0x7Fu));
+    DUET_CHECK(spiExchange(0u) == static_cast<std::uint8_t>((480u << 3) & 0xFFu));
+
+    // Z2 reflects the host pressure (x=40 -> base 640, pressure 100).
+    const std::uint16_t z2 = static_cast<std::uint16_t>(
+        640u + ((0xFFFu - 640u) * (256u - 100u)) / 255u);
+    DUET_CHECK(z2 == 0xAC1u);
+    DUET_CHECK(spiExchange(kReadZ2) == 0u);
+    DUET_CHECK(spiExchange(0u) == static_cast<std::uint8_t>((z2 >> 5) & 0x7Fu));
+    DUET_CHECK(spiExchange(0u) == static_cast<std::uint8_t>((z2 << 3) & 0xFFu));
+
+    // Lowest contact pressure makes Z2 full-scale (0xFFF -> hi 0x7F, lo 0xF8).
+    m.touchscreen().setTouch(true, 40u, 30u, 1u);
+    DUET_CHECK(spiExchange(kReadZ2) == 0u);
+    DUET_CHECK(spiExchange(0u) == 0x7Fu);
+    DUET_CHECK(spiExchange(0u) == 0xF8u);
+
+    // Releasing the pen updates EXTKEYIN and the released readings.
+    m.touchscreen().setTouch(false, 0u, 0u);
+    DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
+    DUET_CHECK(value16 == 0x007Fu);
+    DUET_CHECK(spiExchange(kReadX) == 0u);
+    DUET_CHECK(spiExchange(0u) == 0u);
+    DUET_CHECK(spiExchange(0u) == 0u);
+    DUET_CHECK(spiExchange(kReadY) == 0u);
+    DUET_CHECK(spiExchange(0u) == 0x7Fu);
+    DUET_CHECK(spiExchange(0u) == 0xF8u);
+
+    // Disabling the SPI host releases the touchscreen chip select.
+    DUET_CHECK(m.spi().touchscreenSelected());
+    DUET_CHECK(m.bus().write16(kArm7, kSpiCnt, 0u));
+    DUET_CHECK(!m.spi().touchscreenSelected());
+    DUET_CHECK(!m.touchscreen().chipSelected());
+    DUET_CHECK(!m.touchscreen().conversionPending());
+    DUET_CHECK(!m.spi().busy());
+    // SPIDATA reads are zero while disabled and writes are ignored.
+    DUET_CHECK(m.bus().read8(kArm7, kSpiData, value8));
+    DUET_CHECK(value8 == 0x00u);
+    m.bus().write8(kArm7, kSpiData, 0x80u);
+    DUET_CHECK(!m.spi().busy());
+    DUET_CHECK(!m.spi().touchscreenSelected());
+
+    // Without CS hold, the chip is deselected when the transfer completes, so
+    // each byte needs a fresh selection and no reply crosses transfers.
+    constexpr std::uint16_t kTouchSpiNoHold =
+        SpiController::kSpiCntEnable | (2u << 8);
+    m.touchscreen().setTouch(true, 40u, 30u, 100u);
+    DUET_CHECK(m.bus().write16(kArm7, kSpiCnt, kTouchSpiNoHold));
+    DUET_CHECK(m.bus().write8(kArm7, kSpiData, kReadX));
+    std::uint64_t guard = 0u;
+    while (m.spi().busy() && guard < 100u) {
+        m.stepMasterCycle();
+        ++guard;
+    }
+    DUET_CHECK(!m.spi().busy());
+    DUET_CHECK(!m.spi().touchscreenSelected());
+    DUET_CHECK(!m.touchscreen().chipSelected());
+    DUET_CHECK(!m.touchscreen().conversionPending());
+    DUET_CHECK(m.bus().read8(kArm7, kSpiData, value8));
+    DUET_CHECK(value8 == 0x00u);
+    // The next byte starts a new command and still returns 0 for it.
+    DUET_CHECK(m.bus().write8(kArm7, kSpiData, 0x00u));
+    guard = 0u;
+    while (m.spi().busy() && guard < 100u) {
+        m.stepMasterCycle();
+        ++guard;
+    }
+    DUET_CHECK(m.bus().read8(kArm7, kSpiData, value8));
+    DUET_CHECK(value8 == 0x00u);
+
+    // Selecting another device deselects the touchscreen.
+    DUET_CHECK(m.bus().write16(kArm7, kSpiCnt, kTouchSpiCnt));
+    (void)spiExchange(kReadX);
+    DUET_CHECK(m.spi().touchscreenSelected());
+    DUET_CHECK(m.bus().write16(kArm7, kSpiCnt,
+                               SpiController::kSpiCntEnable | (1u << 8)));
+    DUET_CHECK(!m.spi().touchscreenSelected());
+    DUET_CHECK(!m.touchscreen().chipSelected());
+
+    // Machine reset clears touch state, selection and EXTKEYIN together.
+    m.touchscreen().setTouch(true, 12u, 34u, 200u);
+    DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
+    DUET_CHECK(value16 == 0x003Fu);
+    m.reset();
+    DUET_CHECK(m.spi().touchscreen() == &m.touchscreen());
+    DUET_CHECK(!m.touchscreen().touchActive());
+    DUET_CHECK(!m.touchscreen().chipSelected());
+    DUET_CHECK(!m.spi().touchscreenSelected());
+    DUET_CHECK(m.touchscreen().touchPressure() == 128u);
+    DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
+    DUET_CHECK(value16 == 0x007Fu);
+}
+
 }  // namespace
 
 int main() {
@@ -6557,6 +6865,8 @@ int main() {
     testGameCardInterruptsMountAndOwnershipThroughMachine();
     testGameCardDmaIntegrationThroughMachine();
     testGameCardResetOwnershipAndSchedulerDeterminism();
+    testTouchscreenController();
+    testTouchscreenSpiAndExtKeyInThroughMachine();
 
     std::printf("duet_system_tests: %d checks, %d failures\n",
                 duet::test::checks, duet::test::failures);

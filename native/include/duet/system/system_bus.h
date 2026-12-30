@@ -14,6 +14,7 @@
 #include "duet/system/mmio_bus.h"
 #include "duet/system/spi.h"
 #include "duet/system/timers.h"
+#include "duet/system/touchscreen.h"
 #include "duet/video/display.h"
 #include "duet/video/video_memory.h"
 
@@ -47,6 +48,8 @@ namespace duet::system {
 //   0x04000100-0x0400010F  TM0-TM3, per CPU, 16-bit lanes and 32-bit word
 //   0x04000130             KEYINPUT, both CPUs, 16-bit read (writes ignored)
 //   0x04000132             KEYCNT, per CPU, 16-bit read/write
+//   0x04000136             EXTKEYIN, ARM7 only, 16-bit read (writes ignored;
+//                           bit 6 is pen-down, 0 while touched)
 //   0x04000180             IPCSYNC, both CPUs, 16-bit per-CPU view
 //   0x04000184             IPCFIFOCNT, both CPUs, 16-bit per-CPU copy
 //   0x04000188             IPCFIFOSEND, both CPUs, 32-bit write-only
@@ -91,7 +94,8 @@ public:
               audio::SoundUnit& sound,
               cart::GameCardController& gameCard,
               SpiController& spi,
-              BootController& boot);
+              BootController& boot,
+              Touchscreen& touchscreen);
     SystemBus(const SystemBus&) = delete;
     SystemBus& operator=(const SystemBus&) = delete;
     SystemBus(SystemBus&&) = delete;
@@ -284,6 +288,7 @@ private:
     static void writeTimerWord(void* context, std::uint32_t value);
 
     static void readKeyInput(const void* context, std::uint32_t& value);
+    static void readExtKeyIn(const void* context, std::uint32_t& value);
     static void ignoreWrite(void* context, std::uint32_t value);
     static void readKeyCnt(const void* context, std::uint32_t& value);
     static void writeKeyCnt(void* context, std::uint32_t value);

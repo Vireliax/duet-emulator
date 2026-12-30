@@ -239,6 +239,7 @@ const char* sessionErrorName(SessionError error) noexcept {
     case SessionError::FirmwareInvalid: return "firmware-invalid";
     case SessionError::Bios7WrongSize: return "bios7-wrong-size";
     case SessionError::Bios9WrongSize: return "bios9-wrong-size";
+    case SessionError::KeyTableWrongSize: return "key-table-wrong-size";
     case SessionError::Busy: return "busy";
     case SessionError::NotRunning: return "not-running";
     case SessionError::NotPaused: return "not-paused";
@@ -284,10 +285,12 @@ struct EmulatorSession::Impl {
     std::uint8_t pendingTouchActive = 0u;
     std::uint16_t pendingTouchX = 0u;
     std::uint16_t pendingTouchY = 0u;
+    std::uint8_t pendingTouchPressure = 128u;
     std::uint16_t appliedButtons = 0u;
     std::uint8_t appliedTouchActive = 0u;
     std::uint16_t appliedTouchX = 0u;
     std::uint16_t appliedTouchY = 0u;
+    std::uint8_t appliedTouchPressure = 128u;
 
     // Frame staging (two engines, one snapshot buffer each).
     OsMutex frameMutex;
@@ -333,18 +336,24 @@ struct EmulatorSession::Impl {
         if (active) {
             std::uint16_t x = atomicLoad(pendingTouchX, __ATOMIC_ACQUIRE);
             std::uint16_t y = atomicLoad(pendingTouchY, __ATOMIC_ACQUIRE);
+            std::uint8_t pressure = atomicLoad(pendingTouchPressure, __ATOMIC_ACQUIRE);
             if (x >= video::FrameBuffer::kWidth) x = video::FrameBuffer::kWidth - 1u;
             if (y >= video::FrameBuffer::kHeight) y = video::FrameBuffer::kHeight - 1u;
+            if (pressure == 0u) pressure = 1u;
+            machine.touchscreen().setTouch(true, x, y, pressure);
             atomicStore(appliedTouchActive, static_cast<std::uint8_t>(1u), __ATOMIC_RELEASE);
             atomicStore(appliedTouchX, x, __ATOMIC_RELEASE);
             atomicStore(appliedTouchY, y, __ATOMIC_RELEASE);
+            atomicStore(appliedTouchPressure, pressure, __ATOMIC_RELEASE);
         } else {
+            machine.touchscreen().setTouch(false, 0u, 0u);
             atomicStore(appliedTouchActive, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
         }
     }
 
     void clearMachineInput() noexcept {
         machine.keypad().setPressedMask(0u);
+        machine.touchscreen().setTouch(false, 0u, 0u);
         atomicStore(appliedButtons, static_cast<std::uint16_t>(0u), __ATOMIC_RELEASE);
         atomicStore(appliedTouchActive, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
     }
@@ -538,6 +547,25 @@ SessionError EmulatorSession::loadArm9Bios(const std::uint8_t* data,
     return SessionError::None;
 }
 
+SessionError EmulatorSession::loadKeyTable(const std::uint8_t* data,
+                                           std::size_t size) noexcept {
+    if (impl_ == nullptr) return SessionError::NullData;
+    if (state() != State::Idle) return SessionError::Busy;
+    if (data == nullptr) return SessionError::NullData;
+    if (size != cart::GameCardController::kKeyTableSize) {
+        return SessionError::KeyTableWrongSize;
+    }
+    if (!impl_->machine.gameCard().loadKeyTable(data, size)) {
+        return SessionError::KeyTableWrongSize;
+    }
+    return SessionError::None;
+}
+
+void EmulatorSession::clearKeyTable() noexcept {
+    if (impl_ == nullptr || state() != State::Idle) return;
+    impl_->machine.gameCard().clearKeyTable();
+}
+
 bool EmulatorSession::hasRom() const noexcept {
     return impl_ != nullptr && impl_->romData != nullptr;
 }
@@ -552,6 +580,10 @@ bool EmulatorSession::hasArm7Bios() const noexcept {
 
 bool EmulatorSession::hasArm9Bios() const noexcept {
     return impl_ != nullptr && impl_->machine.memory().hasArm9Bios();
+}
+
+bool EmulatorSession::hasKeyTable() const noexcept {
+    return impl_ != nullptr && impl_->machine.gameCard().hasKeyTable();
 }
 
 firmware::FirmwareError EmulatorSession::lastFirmwareError() const noexcept {
@@ -623,6 +655,7 @@ SessionError EmulatorSession::start(BootMode mode) noexcept {
     releaseInputs();
     atomicStore(impl_->appliedButtons, static_cast<std::uint16_t>(0u), __ATOMIC_RELEASE);
     atomicStore(impl_->appliedTouchActive, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
+    atomicStore(impl_->appliedTouchPressure, static_cast<std::uint8_t>(128u), __ATOMIC_RELEASE);
     clearAudio();
 
     {
@@ -829,15 +862,18 @@ void EmulatorSession::setButtons(std::uint16_t pressedMask) noexcept {
 }
 
 void EmulatorSession::setTouch(bool active, std::uint16_t x,
-                               std::uint16_t y) noexcept {
+                               std::uint16_t y,
+                               std::uint8_t pressure) noexcept {
     if (impl_ == nullptr) return;
     atomicStore(impl_->pendingTouchActive,
                 static_cast<std::uint8_t>(active ? 1u : 0u), __ATOMIC_RELEASE);
     if (active) {
         if (x >= video::FrameBuffer::kWidth) x = video::FrameBuffer::kWidth - 1u;
         if (y >= video::FrameBuffer::kHeight) y = video::FrameBuffer::kHeight - 1u;
+        if (pressure == 0u) pressure = 1u;
         atomicStore(impl_->pendingTouchX, x, __ATOMIC_RELEASE);
         atomicStore(impl_->pendingTouchY, y, __ATOMIC_RELEASE);
+        atomicStore(impl_->pendingTouchPressure, pressure, __ATOMIC_RELEASE);
     }
 }
 
@@ -864,6 +900,11 @@ std::uint16_t EmulatorSession::touchX() const noexcept {
 
 std::uint16_t EmulatorSession::touchY() const noexcept {
     return impl_ == nullptr ? 0u : atomicLoad(impl_->appliedTouchY, __ATOMIC_ACQUIRE);
+}
+
+std::uint8_t EmulatorSession::touchPressure() const noexcept {
+    return impl_ == nullptr ? 128u
+                            : atomicLoad(impl_->appliedTouchPressure, __ATOMIC_ACQUIRE);
 }
 
 }  // namespace duet::system

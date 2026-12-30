@@ -1,5 +1,7 @@
 #include "duet/cart/game_card.h"
 
+#include <cstring>
+
 namespace duet::cart {
 
 namespace {
@@ -20,6 +22,13 @@ constexpr std::uint32_t loadLe32(const std::uint8_t* bytes) noexcept {
            (static_cast<std::uint32_t>(bytes[1]) << 8) |
            (static_cast<std::uint32_t>(bytes[2]) << 16) |
            (static_cast<std::uint32_t>(bytes[3]) << 24);
+}
+
+constexpr void storeLe32(std::uint8_t* bytes, std::uint32_t value) noexcept {
+    bytes[0] = static_cast<std::uint8_t>(value & 0xFFu);
+    bytes[1] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+    bytes[2] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
+    bytes[3] = static_cast<std::uint8_t>((value >> 24) & 0xFFu);
 }
 
 constexpr bool isPowerOfTwo(std::uint32_t value) noexcept {
@@ -155,6 +164,82 @@ void GameCardController::clearKeyTable() noexcept {
     }
     keyTableLoaded_ = false;
     key1Available_ = false;
+}
+
+bool GameCardController::decryptSecureArea(std::uint8_t* secureArea,
+                                         std::size_t size,
+                                         std::uint32_t gameCode) noexcept {
+    constexpr std::size_t kEncryptedSize = 0x800u;
+    if (secureArea == nullptr || size < kEncryptedSize) {
+        return false;
+    }
+    static constexpr std::uint8_t kPlainId[8] = {
+        'e', 'n', 'c', 'r', 'y', 'O', 'b', 'j'};
+    static constexpr std::uint8_t kDestroyedId[8] = {
+        0xFFu, 0xDEu, 0xFFu, 0xE7u, 0xFFu, 0xDEu, 0xFFu, 0xE7u};
+    if (std::memcmp(secureArea, kPlainId, sizeof(kPlainId)) == 0 ||
+        std::memcmp(secureArea, kDestroyedId, sizeof(kDestroyedId)) == 0) {
+        return true;
+    }
+    bool allZero = true;
+    for (std::size_t i = 0u; i < 8u; ++i) {
+        if (secureArea[i] != 0u) {
+            allZero = false;
+            break;
+        }
+    }
+    if (allZero) {
+        // Homebrew/devkit cartridges commonly leave the encrypted area zeroed.
+        return true;
+    }
+    if (!keyTableLoaded_) {
+        return false;
+    }
+
+    // Work on a copy so a failed ID check leaves the caller's bytes intact.
+    std::array<std::uint8_t, kEncryptedSize> work{};
+    std::memcpy(work.data(), secureArea, kEncryptedSize);
+
+    // Save the live KEY1 command schedule; the direct-boot schedule is
+    // independent of an active KEY1 transfer.
+    const std::array<std::uint32_t, 0x412> savedSchedule = key1Schedule_;
+
+    // Level 2 schedule: decrypt the first 8-byte block and verify the ID.
+    key1Schedule_ = keyTable_;
+    std::uint32_t keycode[3] = {gameCode, gameCode / 2u, gameCode * 2u};
+    key1ApplyKeycode(keycode, 2u);
+    key1ApplyKeycode(keycode, 2u);
+    {
+        std::uint32_t words[2] = {loadLe32(work.data()),
+                                  loadLe32(work.data() + 4u)};
+        key1DecryptBlock(words);
+        storeLe32(work.data(), words[0]);
+        storeLe32(work.data() + 4u, words[1]);
+    }
+    if (std::memcmp(work.data(), kPlainId, sizeof(kPlainId)) != 0) {
+        key1Schedule_ = savedSchedule;
+        return false;
+    }
+
+    // Level 3 schedule: third ApplyKeycode after swapping the shifted
+    // keycode words, then decrypt the remaining 0x7F8 bytes.
+    keycode[1] *= 2u;
+    keycode[2] /= 2u;
+    key1ApplyKeycode(keycode, 2u);
+    for (std::size_t offset = 8u; offset < kEncryptedSize; offset += 8u) {
+        std::uint32_t words[2] = {loadLe32(work.data() + offset),
+                                  loadLe32(work.data() + offset + 4u)};
+        key1DecryptBlock(words);
+        storeLe32(work.data() + offset, words[0]);
+        storeLe32(work.data() + offset + 4u, words[1]);
+    }
+
+    // BIOS overwrites only the verified ID with E7FFDEFFh twice.
+    storeLe32(work.data(), 0xE7FFDEFFu);
+    storeLe32(work.data() + 4u, 0xE7FFDEFFu);
+    std::memcpy(secureArea, work.data(), kEncryptedSize);
+    key1Schedule_ = savedSchedule;
+    return true;
 }
 
 void GameCardController::mount(Cartridge* cartridge) noexcept {

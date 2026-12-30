@@ -9,6 +9,13 @@ void SpiController::attachFirmware(firmware::Firmware* firmware) noexcept {
     firmware_ = firmware;
 }
 
+void SpiController::attachTouchscreen(Touchscreen* touchscreen) noexcept {
+    if (touchscreen_ != nullptr && touchscreenSelected_) {
+        releaseTouchscreen();
+    }
+    touchscreen_ = touchscreen;
+}
+
 void SpiController::attachIrq(IrqCallback callback, void* context) noexcept {
     irqCallback_ = callback;
     irqContext_ = context;
@@ -21,11 +28,22 @@ void SpiController::releaseFirmware() noexcept {
     firmwareSelected_ = false;
 }
 
+void SpiController::releaseTouchscreen() noexcept {
+    if (touchscreen_ != nullptr && touchscreenSelected_) {
+        touchscreen_->setChipSelect(false);
+    }
+    touchscreenSelected_ = false;
+}
+
 void SpiController::reset() noexcept {
     if (firmware_ != nullptr) {
         firmware_->resetFlashDevice();
     }
+    if (touchscreen_ != nullptr) {
+        touchscreen_->reset();
+    }
     firmwareSelected_ = false;
+    touchscreenSelected_ = false;
     cnt_ = 0u;
     busy_ = false;
     transferDevice_ = 0u;
@@ -39,12 +57,16 @@ void SpiController::writeSpiCnt(std::uint16_t value) noexcept {
     cnt_ = static_cast<std::uint16_t>((cnt_ & kSpiCntBusy) | next);
 
     // Disabling the host or selecting a different device deselects an idle
-    // firmware chip so any held command is committed. Merely clearing the
-    // hold bit while idle does not immediately deselect it.
-    if (!busy_ && firmwareSelected_) {
+    // chip so any held command is committed. Merely clearing the hold bit
+    // while idle does not immediately deselect it.
+    if (!busy_) {
         const bool enabled = (cnt_ & kSpiCntEnable) != 0u;
-        if (!enabled || device() != kFirmwareDevice) {
+        if (firmwareSelected_ && (!enabled || device() != kFirmwareDevice)) {
             releaseFirmware();
+        }
+        if (touchscreenSelected_ &&
+            (!enabled || device() != kTouchscreenDevice)) {
+            releaseTouchscreen();
         }
     }
 }
@@ -75,6 +97,13 @@ void SpiController::writeSpiData(std::uint8_t value) noexcept {
             firmwareSelected_ = true;
         }
         lastReceived_ = firmware_->transfer(value);
+    } else if (transferDevice_ == kTouchscreenDevice &&
+               touchscreen_ != nullptr) {
+        if (!touchscreenSelected_ || !touchscreen_->chipSelected()) {
+            touchscreen_->setChipSelect(true);
+            touchscreenSelected_ = true;
+        }
+        lastReceived_ = touchscreen_->transfer(value);
     }
 }
 
@@ -85,13 +114,21 @@ void SpiController::tick(std::uint64_t cycle) noexcept {
     }
     busy_ = false;
 
+    const bool enabled = (cnt_ & kSpiCntEnable) != 0u;
+    const bool hold = (cnt_ & 0x0800u) != 0u;
+
     if (firmwareSelected_) {
-        const bool enabled = (cnt_ & kSpiCntEnable) != 0u;
-        const bool hold = (cnt_ & 0x0800u) != 0u;
         const bool sameDevice =
             device() == kFirmwareDevice && transferDevice_ == kFirmwareDevice;
         if (!enabled || !hold || !sameDevice) {
             releaseFirmware();
+        }
+    }
+    if (touchscreenSelected_) {
+        const bool sameDevice = device() == kTouchscreenDevice &&
+                                transferDevice_ == kTouchscreenDevice;
+        if (!enabled || !hold || !sameDevice) {
+            releaseTouchscreen();
         }
     }
 

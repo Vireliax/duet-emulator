@@ -88,6 +88,7 @@ add_library(duet_system STATIC
     src/system/boot.cpp
     src/system/system_bus.cpp
     src/system/timers.cpp
+    src/system/touchscreen.cpp
 )
 target_include_directories(duet_system PUBLIC include)
 target_compile_options(duet_system PRIVATE -Wall -Wextra -Wpedantic)

@@ -103,6 +103,8 @@ The key schedule follows the documented Blowfish-like NDS variant:
 
 The 8-byte encrypted command is decrypted as one 64-bit block with command byte 0 as its most significant byte.
 
+**Secure-area helper (Milestone 13):** `decryptSecureArea(secureArea, size, gameCode)` decrypts the first `0x800` bytes of a DS cartridge secure area in place for direct boot. It works on a caller-supplied copy (direct boot passes a temporary copy of ROM `0x4000..0x47FF`), builds the gamecode schedule from the header word, decrypts the first 8 bytes with the level-2 schedule, and checks them against `"encryObj"`. An already plain or BIOS-destroyed ID (`"encryObj"` or `E7FFDEFFh` twice) or an all-zero first 8-byte block is accepted and left untouched, returning true even without a key table. Otherwise the remaining `0x7F8` bytes are decrypted with the level-3 schedule (apply the keycode twice more with the documented `keycode[1] <<= 1`, `keycode[2] >>= 1` mutation before the third apply) and the verified ID is replaced with `E7FFDEFFh` twice. Without a loaded key table, or when the decrypted ID check fails, the bytes are left unchanged and the function returns false. The live KEY1 command schedule is saved and restored around the call so an active cartridge protocol state is unaffected.
+
 Every valid KEY1 command first emits the `0x910`-byte dummy stream. Byte 0 of the dummy is HIGH-Z (`0xFF`) and still advances the KEY2 stream; the remaining `0x90F` bytes are KEY2 stream mask bytes. Any phase or seed change scheduled by the command takes effect only after all `0x910` dummy bytes have been generated, so a transfer shorter than the dummy leaves the key state unchanged.
 
 | KEY1 command class | Behavior after dummy |
@@ -184,6 +186,7 @@ Follow-up save-memory work (separate from this milestone):
 ## Accuracy limitations and deliberate choices
 
 - KEY1 assumes the user supplies the raw 0x1048-byte BIOS key table; the controller performs the documented level-2 gamecode initialization itself.
+- `decryptSecureArea()` is a direct-boot helper rather than a card-bus command: it decrypts only the first `0x800` bytes, never rewrites the stored ROM, treats plain/destroyed/all-zero ID blocks as success, and leaves bytes untouched when the key table is missing or the `"encryobj"` check fails. Encrypted direct boot therefore requires a user-supplied key table (firmware boot relies on the user-supplied BIOS).
 - The `00` header command mirrors addresses within 0xFFF, and the `B7` rule for addresses below `0x8000` is an emulator-defined mapping rule; both are deterministic and documented rather than claimed as measured silicon behavior.
 - ROMCTRL bit 28 (1T-ROM/gap-clock repeated-command behavior) is stored but not modeled.
 - IRQ 19 is routed only to the transfer-owning CPU when its `AUXSPICNT` bit 14 is set. This is an emulator choice for ownership handoff; IRQ 20 goes to both CPUs.
@@ -196,7 +199,7 @@ Follow-up save-memory work (separate from this milestone):
 
 ## Tests and vectors
 
-`native/tests/cart_tests.cpp` drives `GameCardController` and `Cartridge` directly with synthetic ROM images, a test backup chip, an independent KEY1/KEY2 vector generator, and an independent KEY2 stream model. It covers register masks and access rules, start gating, bytes/words/timing/FIFO stalls, unencrypted commands and boundaries, KEY1 ciphertext vectors, secure-block layouts, KEY2 seed changes and B7/B8/stuck behavior, mount/unmount/reset/ownership cancellation, SPI timing/CS/cancellation, and backup reset interaction.
+`native/tests/cart_tests.cpp` drives `GameCardController` and `Cartridge` directly with synthetic ROM images, a test backup chip, an independent KEY1/KEY2 vector generator, and an independent KEY2 stream model. It covers register masks and access rules, start gating, bytes/words/timing/FIFO stalls, unencrypted commands and boundaries, KEY1 ciphertext vectors, secure-block layouts, KEY2 seed changes and B7/B8/stuck behavior, mount/unmount/reset/ownership cancellation, SPI timing/CS/cancellation, and backup reset interaction. Milestone 13 adds `testSecureAreaDecryption()` using shared synthetic KEY1 helpers (`native/tests/key1_fixture.h`): plain, BIOS-destroyed, and all-zero blocks are accepted unchanged without a key table; encrypted blocks round-trip when the key table and gamecode are correct; the ID marker is written; wrong gamecode, missing key table, and wrong-size inputs are rejected; and the live KEY1 command schedule is preserved across the helper call (schedule vectors `813AC5FF`, `B72EE3D5`, `FDB31E7B`).
 
 Recorded independent KEY1 ciphertext vectors for the synthetic key table include:
 

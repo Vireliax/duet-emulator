@@ -44,11 +44,12 @@ Machine::Machine()
       arm7Dma_(cpu::CpuModel::Arm7Tdmi),
       gameCard_(),
       firmware_(),
+      touchscreen_(),
       spi_(),
       boot_(),
       bus_(memory_, videoMemory_, display_, arm9Interrupts_, arm7Interrupts_,
            arm9Timers_, arm7Timers_, keypad_, arm9Dma_, arm7Dma_, ipc_, audio_,
-           gameCard_, spi_, boot_) {
+           gameCard_, spi_, boot_, touchscreen_) {
     display_.attachIrqSinks(&raiseDisplayIrq, &arm9Interrupts_, &raiseDisplayIrq,
                             &arm7Interrupts_);
     arm9Interrupts_.attach(&arm9_);
@@ -66,6 +67,7 @@ Machine::Machine()
     audio_.attachMemory(&readArm7SoundMemory, &bus_);
     gameCard_.attachIrq(&raiseGameCardIrq, this);
     spi_.attachFirmware(&firmware_);
+    spi_.attachTouchscreen(&touchscreen_);
     spi_.attachIrq(&raiseSpiIrq, &arm7Interrupts_);
     reset();
 }
@@ -86,6 +88,7 @@ void Machine::reset() {
     videoMemory_.reset();
     audio_.reset();
     gameCard_.reset();
+    touchscreen_.reset();
     spi_.reset();
     boot_.reset();
     masterCycles_ = 0u;

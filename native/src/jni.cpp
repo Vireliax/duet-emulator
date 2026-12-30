@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "duet/cart/game_card.h"
 #include "duet/system/machine.h"
 #include "duet/system/session.h"
 #include "duet/version.h"
@@ -209,6 +210,8 @@ SessionError loadBinaryFromFd(EmulatorSession& session, int fd,
         return session.loadArm7Bios(data.data(), data.size());
     case SessionError::Bios9WrongSize:
         return session.loadArm9Bios(data.data(), data.size());
+    case SessionError::KeyTableWrongSize:
+        return session.loadKeyTable(data.data(), data.size());
     default:
         return SessionError::IoError;
     }
@@ -308,6 +311,17 @@ Java_dev_duet_emulator_MainActivity_nativeLoadBios9(
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeLoadKeyTable(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle, jint fd) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return static_cast<jint>(SessionError::IoError);
+    return static_cast<jint>(loadBinaryFromFd(
+        *native->session, fd, duet::cart::GameCardController::kKeyTableSize,
+        SessionError::KeyTableWrongSize));
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_dev_duet_emulator_MainActivity_nativeAssetMask(
     JNIEnv* /* env */, jobject /* activity */, jlong handle) {
     std::lock_guard<std::mutex> lock(gSessionMutex);
@@ -319,6 +333,7 @@ Java_dev_duet_emulator_MainActivity_nativeAssetMask(
     if (session.hasFirmware()) mask |= 2;
     if (session.hasArm7Bios()) mask |= 4;
     if (session.hasArm9Bios()) mask |= 8;
+    if (session.hasKeyTable()) mask |= 16;
     return mask;
 }
 
@@ -480,7 +495,7 @@ Java_dev_duet_emulator_MainActivity_nativeSetButtons(
 extern "C" JNIEXPORT void JNICALL
 Java_dev_duet_emulator_MainActivity_nativeSetTouch(
     JNIEnv* /* env */, jobject /* activity */, jlong handle, jboolean active,
-    jint x, jint y) {
+    jint x, jint y, jint pressure) {
     std::lock_guard<std::mutex> lock(gSessionMutex);
     NativeSession* native = lookup(handle);
     if (native != nullptr) {
@@ -488,7 +503,10 @@ Java_dev_duet_emulator_MainActivity_nativeSetTouch(
             x < 0 ? 0 : (x > 255 ? 255 : x));
         const std::uint16_t clampedY = static_cast<std::uint16_t>(
             y < 0 ? 0 : (y > 191 ? 191 : y));
-        native->session->setTouch(active == JNI_TRUE, clampedX, clampedY);
+        const std::uint8_t clampedPressure = static_cast<std::uint8_t>(
+            pressure < 1 ? 1 : (pressure > 255 ? 255 : pressure));
+        native->session->setTouch(active == JNI_TRUE, clampedX, clampedY,
+                                  clampedPressure);
     }
 }
 
