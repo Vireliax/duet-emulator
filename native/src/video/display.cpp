@@ -29,6 +29,20 @@ void DisplayController::reset() noexcept {
     for (auto& cnt : bgCnt_) cnt.fill(0u);
     for (auto& hofs : bgHOffset_) hofs.fill(0u);
     for (auto& vofs : bgVOffset_) vofs.fill(0u);
+    for (auto& engineParams : bgParam_) {
+        for (auto& params : engineParams) params.fill(0u);
+    }
+    for (auto& refs : bgRefX_) refs.fill(0u);
+    for (auto& refs : bgRefY_) refs.fill(0u);
+    for (auto& window : winH_) window.fill(0u);
+    for (auto& window : winV_) window.fill(0u);
+    winIn_.fill(0u);
+    winOut_.fill(0u);
+    mosaic_.fill(0u);
+    bldCnt_.fill(0u);
+    bldAlpha_.fill(0u);
+    bldY_.fill(0u);
+    masterBright_.fill(0u);
     dispStat_.fill(0u);
     vcount_ = 0u;
     vcountPending_ = 0u;
@@ -83,6 +97,135 @@ std::uint16_t DisplayController::readBgVOffset(unsigned engine, unsigned bg) con
 void DisplayController::writeBgVOffset(unsigned engine, unsigned bg, std::uint16_t value) noexcept {
     if (engine < 2u && bg < 4u) {
         bgVOffset_[engine][bg] = value;
+    }
+}
+
+std::uint16_t DisplayController::readBgParam(unsigned engine, unsigned affineIndex,
+                                              unsigned param) const noexcept {
+    if (engine >= 2u || affineIndex >= 2u || param >= 4u) {
+        return 0u;
+    }
+    return bgParam_[engine][affineIndex][param];
+}
+
+void DisplayController::writeBgParam(unsigned engine, unsigned affineIndex,
+                                     unsigned param, std::uint16_t value) noexcept {
+    if (engine < 2u && affineIndex < 2u && param < 4u) {
+        bgParam_[engine][affineIndex][param] = value;
+    }
+}
+
+std::uint32_t DisplayController::readBgRefX(unsigned engine, unsigned affineIndex) const noexcept {
+    return (engine < 2u && affineIndex < 2u) ? bgRefX_[engine][affineIndex] : 0u;
+}
+
+void DisplayController::writeBgRefX(unsigned engine, unsigned affineIndex,
+                                    std::uint32_t value) noexcept {
+    if (engine < 2u && affineIndex < 2u) {
+        bgRefX_[engine][affineIndex] = value;
+    }
+}
+
+std::uint32_t DisplayController::readBgRefY(unsigned engine, unsigned affineIndex) const noexcept {
+    return (engine < 2u && affineIndex < 2u) ? bgRefY_[engine][affineIndex] : 0u;
+}
+
+void DisplayController::writeBgRefY(unsigned engine, unsigned affineIndex,
+                                    std::uint32_t value) noexcept {
+    if (engine < 2u && affineIndex < 2u) {
+        bgRefY_[engine][affineIndex] = value;
+    }
+}
+
+std::uint16_t DisplayController::readWinH(unsigned engine, unsigned window) const noexcept {
+    return (engine < 2u && window < 2u) ? winH_[engine][window] : 0u;
+}
+
+void DisplayController::writeWinH(unsigned engine, unsigned window,
+                                  std::uint16_t value) noexcept {
+    if (engine < 2u && window < 2u) {
+        winH_[engine][window] = value;
+    }
+}
+
+std::uint16_t DisplayController::readWinV(unsigned engine, unsigned window) const noexcept {
+    return (engine < 2u && window < 2u) ? winV_[engine][window] : 0u;
+}
+
+void DisplayController::writeWinV(unsigned engine, unsigned window,
+                                  std::uint16_t value) noexcept {
+    if (engine < 2u && window < 2u) {
+        winV_[engine][window] = value;
+    }
+}
+
+std::uint16_t DisplayController::readWinIn(unsigned engine) const noexcept {
+    return engine < 2u ? winIn_[engine] : 0u;
+}
+
+void DisplayController::writeWinIn(unsigned engine, std::uint16_t value) noexcept {
+    if (engine < 2u) {
+        winIn_[engine] = static_cast<std::uint16_t>(value & kWinInOutMask);
+    }
+}
+
+std::uint16_t DisplayController::readWinOut(unsigned engine) const noexcept {
+    return engine < 2u ? winOut_[engine] : 0u;
+}
+
+void DisplayController::writeWinOut(unsigned engine, std::uint16_t value) noexcept {
+    if (engine < 2u) {
+        winOut_[engine] = static_cast<std::uint16_t>(value & kWinInOutMask);
+    }
+}
+
+std::uint16_t DisplayController::readMosaic(unsigned engine) const noexcept {
+    return engine < 2u ? mosaic_[engine] : 0u;
+}
+
+void DisplayController::writeMosaic(unsigned engine, std::uint16_t value) noexcept {
+    if (engine < 2u) {
+        mosaic_[engine] = value;
+    }
+}
+
+std::uint16_t DisplayController::readBldCnt(unsigned engine) const noexcept {
+    return engine < 2u ? bldCnt_[engine] : 0u;
+}
+
+void DisplayController::writeBldCnt(unsigned engine, std::uint16_t value) noexcept {
+    if (engine < 2u) {
+        bldCnt_[engine] = static_cast<std::uint16_t>(value & 0x3FFFu);
+    }
+}
+
+std::uint16_t DisplayController::readBldAlpha(unsigned engine) const noexcept {
+    return engine < 2u ? bldAlpha_[engine] : 0u;
+}
+
+void DisplayController::writeBldAlpha(unsigned engine, std::uint16_t value) noexcept {
+    if (engine < 2u) {
+        bldAlpha_[engine] = static_cast<std::uint16_t>(value & kBldAlphaMask);
+    }
+}
+
+std::uint16_t DisplayController::readBldY(unsigned engine) const noexcept {
+    return engine < 2u ? bldY_[engine] : 0u;
+}
+
+void DisplayController::writeBldY(unsigned engine, std::uint16_t value) noexcept {
+    if (engine < 2u) {
+        bldY_[engine] = static_cast<std::uint16_t>(value & kBldYMask);
+    }
+}
+
+std::uint16_t DisplayController::readMasterBright(unsigned engine) const noexcept {
+    return engine < 2u ? masterBright_[engine] : 0u;
+}
+
+void DisplayController::writeMasterBright(unsigned engine, std::uint16_t value) noexcept {
+    if (engine < 2u) {
+        masterBright_[engine] = static_cast<std::uint16_t>(value & kMasterBrightMask);
     }
 }
 

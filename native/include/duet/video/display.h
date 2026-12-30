@@ -48,9 +48,24 @@ public:
     static constexpr std::uint32_t kVCountAddress = 0x04000006u;
     static constexpr std::uint32_t kBgCntBase[2] = {0x04000008u, 0x04001008u};
     static constexpr std::uint32_t kBgOffsetBase[2] = {0x04000010u, 0x04001010u};
+    // Register offsets relative to each engine's base (0x04000000 / 0x04001000).
+    static constexpr std::uint32_t kBgPAOffset = 0x020u;  // BG2 PA..PD, then BG3 PA..PD
+    static constexpr std::uint32_t kWinHOffset = 0x040u;  // WIN0H, WIN1H
+    static constexpr std::uint32_t kWinVOffset = 0x044u;  // WIN0V, WIN1V
+    static constexpr std::uint32_t kWinInOffset = 0x048u;
+    static constexpr std::uint32_t kWinOutOffset = 0x04Au;
+    static constexpr std::uint32_t kMosaicOffset = 0x04Cu;
+    static constexpr std::uint32_t kBldCntOffset = 0x050u;
+    static constexpr std::uint32_t kBldAlphaOffset = 0x052u;
+    static constexpr std::uint32_t kBldYOffset = 0x054u;
+    static constexpr std::uint32_t kMasterBrightOffset = 0x06Cu;
 
     static constexpr std::uint32_t kDispStatWritableMask = 0xFFB8u;
     static constexpr std::uint32_t kEngineBControlMask = 0xC0B1FFF7u;
+    static constexpr std::uint16_t kWinInOutMask = 0x3F3Fu;
+    static constexpr std::uint16_t kBldAlphaMask = 0x1F1Fu;
+    static constexpr std::uint16_t kBldYMask = 0x001Fu;
+    static constexpr std::uint16_t kMasterBrightMask = 0xC01Fu;
 
     static constexpr std::uint32_t kHBlankFlagCycle = 1606u;
     static constexpr std::uint32_t kVBlankFirstLine = 192u;
@@ -99,6 +114,38 @@ public:
     std::uint16_t readBgVOffset(unsigned engine, unsigned bg) const noexcept;
     void writeBgVOffset(unsigned engine, unsigned bg, std::uint16_t value) noexcept;
 
+    // Affine BG parameters (affineIndex 0 = BG2, 1 = BG3). PA-PD are signed
+    // 16-bit values stored raw; reference points are stored as raw 32-bit
+    // values (the renderer sign-extends the low 28 bits).
+    std::uint16_t readBgParam(unsigned engine, unsigned affineIndex,
+                              unsigned param) const noexcept;
+    void writeBgParam(unsigned engine, unsigned affineIndex, unsigned param,
+                      std::uint16_t value) noexcept;
+    std::uint32_t readBgRefX(unsigned engine, unsigned affineIndex) const noexcept;
+    void writeBgRefX(unsigned engine, unsigned affineIndex, std::uint32_t value) noexcept;
+    std::uint32_t readBgRefY(unsigned engine, unsigned affineIndex) const noexcept;
+    void writeBgRefY(unsigned engine, unsigned affineIndex, std::uint32_t value) noexcept;
+
+    // Window, mosaic, colour-effect and master-brightness registers.
+    std::uint16_t readWinH(unsigned engine, unsigned window) const noexcept;
+    void writeWinH(unsigned engine, unsigned window, std::uint16_t value) noexcept;
+    std::uint16_t readWinV(unsigned engine, unsigned window) const noexcept;
+    void writeWinV(unsigned engine, unsigned window, std::uint16_t value) noexcept;
+    std::uint16_t readWinIn(unsigned engine) const noexcept;
+    void writeWinIn(unsigned engine, std::uint16_t value) noexcept;
+    std::uint16_t readWinOut(unsigned engine) const noexcept;
+    void writeWinOut(unsigned engine, std::uint16_t value) noexcept;
+    std::uint16_t readMosaic(unsigned engine) const noexcept;
+    void writeMosaic(unsigned engine, std::uint16_t value) noexcept;
+    std::uint16_t readBldCnt(unsigned engine) const noexcept;
+    void writeBldCnt(unsigned engine, std::uint16_t value) noexcept;
+    std::uint16_t readBldAlpha(unsigned engine) const noexcept;
+    void writeBldAlpha(unsigned engine, std::uint16_t value) noexcept;
+    std::uint16_t readBldY(unsigned engine) const noexcept;
+    void writeBldY(unsigned engine, std::uint16_t value) noexcept;
+    std::uint16_t readMasterBright(unsigned engine) const noexcept;
+    void writeMasterBright(unsigned engine, std::uint16_t value) noexcept;
+
     // Per-CPU DISPSTAT view (ARM9 = cpuIndex 0, ARM7 = 1).
     std::uint16_t readDispStat(cpu::CpuModel cpu) const noexcept;
     void writeDispStat(cpu::CpuModel cpu, std::uint16_t value) noexcept;
@@ -119,6 +166,18 @@ private:
     std::array<std::array<std::uint16_t, 4>, 2> bgCnt_{};
     std::array<std::array<std::uint16_t, 4>, 2> bgHOffset_{};
     std::array<std::array<std::uint16_t, 4>, 2> bgVOffset_{};
+    std::array<std::array<std::array<std::uint16_t, 4>, 2>, 2> bgParam_{};
+    std::array<std::array<std::uint32_t, 2>, 2> bgRefX_{};
+    std::array<std::array<std::uint32_t, 2>, 2> bgRefY_{};
+    std::array<std::array<std::uint16_t, 2>, 2> winH_{};
+    std::array<std::array<std::uint16_t, 2>, 2> winV_{};
+    std::array<std::uint16_t, 2> winIn_{};
+    std::array<std::uint16_t, 2> winOut_{};
+    std::array<std::uint16_t, 2> mosaic_{};
+    std::array<std::uint16_t, 2> bldCnt_{};
+    std::array<std::uint16_t, 2> bldAlpha_{};
+    std::array<std::uint16_t, 2> bldY_{};
+    std::array<std::uint16_t, 2> masterBright_{};
     std::array<std::uint16_t, 2> dispStat_{};
     std::array<IrqCallback, 2> irqCallbacks_{};
     std::array<void*, 2> irqContexts_{};

@@ -8,57 +8,60 @@
 
 namespace duet::video {
 
-// Deterministic, platform-neutral software renderer for the parts of the
-// Nintendo DS 2D engines implemented in Milestone 7.
+// Deterministic, platform-neutral software renderer for both Nintendo DS 2D
+// engines (Engine A and Engine B), rendered on demand into a 256x192
+// FrameBuffer with no heap allocation or frame-to-frame state.
 //
-// Supported (Engine A only, rendered on demand into a 256x192 FrameBuffer):
-//   * Normal graphics display (DISPCNT display mode 1) with BG0-BG3 text
-//     layers in BG modes 0-5, as far as each layer is a text layer in that
-//     mode. BG0 is skipped when DISPCNT bit 3 selects the 3D engine.
-//   * Text layers: 4bpp (16-color, 16 palette banks) and 8bpp (256-color)
-//     tiles, 16-bit map entries with H/V flip, all four map sizes
-//     (256x256, 512x256, 256x512, 512x512), 9-bit BGxHOFS/BGxVOFS scrolling,
-//     DISPCNT character/screen base extensions and BGxCNT character/screen
-//     bases. Mosaic bits are accepted but not applied.
-//   * OBJ layer: normal (non-affine) 4bpp/8bpp tiled sprites with all
-//     documented shapes and sizes, H/V flip, 2D and 1D tile mapping (including
-//     the DISPCNT 1D boundary), 9-bit signed X, 8-bit Y with wrap-around at
-//     256, palette banks, and index-0 transparency.
-//   * Layer composition by priority: priority 0 is front-most, OBJ is in
-//     front of BGs at equal priority, BG0 is in front of BG1-BG3 at equal
-//     priority, and lower-numbered OBJs are in front of higher-numbered OBJs
-//     at equal priority. Only index 0 transparency is applied.
-//   * Backdrop color is Engine A BG palette entry 0.
-//   * Forced blank (DISPCNT bit 7), display mode 0 (display off), and display
-//     modes 2/3 (VRAM display / main-memory display) produce a white frame.
+// Supported:
+//   * Normal graphics display (DISPCNT display mode 1). Forced blank,
+//     display off, Engine A VRAM/main-memory display modes, and Engine B
+//     display mode 0 produce a white frame.
+//   * BG modes 0-7 layer types: text layers (4bpp/8bpp, all four map sizes,
+//     9-bit scrolling, H/V flip, standard and extended palettes), classic
+//     affine layers (8-bit map entries, 8bpp tiles, wrapping/overflow),
+//     extended affine layers (16-bit map entries with palette banks, wrap and
+//     overflow), 256-color and direct-color bitmap layers (all sizes and
+//     wrapping), mode 6 BG2 large 256-color bitmap, and mode 7 text BG0/BG1.
+//     Engine A BG0 is skipped when DISPCNT bit 3 selects 3D; Engine B BG0 is
+//     always text.
+//   * Extended palettes from VRAM (DISPCNT bit 30 BG, bit 31 OBJ) when the
+//     banks are mapped by VRAMCNT.
+//   * OBJ layer: normal, affine, double-size affine, disabled, 4bpp/8bpp
+//     tiled, bitmap, semi-transparent, and OBJ-window sprites; all shapes and
+//     sizes; 2D and 1D tile/bitmap mapping including the DISPCNT boundaries;
+//     9-bit signed X; 8-bit wrapped Y; palette banks; index-0 transparency;
+//     9-bit priority key (priority then OAM index) and OBJ-in-front-of-BG at
+//     equal priority.
+//   * Windows 0/1 and OBJ window with the documented coordinate quirks,
+//     per-layer enables, and per-pixel special-effect enable.
+//   * BG and OBJ mosaic (BG vertical/horizontal sampling, OBJ vertical
+//     sampling and post-pass horizontal latch).
+//   * Colour special effects: alpha blending with EVA/EVB, brightness
+//     increase/decrease with EVY, semi-transparent tiled OBJ and bitmap OBJ
+//     alpha blending, backdrop participation, and per-engine master
+//     brightness. Colour math operates on 5-bit BGR555 channels rather than
+//     the hardware's 6-bit internal channels.
 //
-// Deferred / not implemented (treated as if the unsupported layer is absent,
-// or documented at the call site):
-//   * Engine B rendering and extended palettes (DISPCNT bits 30-31).
-//   * Affine, extended-affine, and bitmap BG layers (BG modes 2-5 layers of
-//     those types, and BG mode 6/7).
-//   * Affine and bitmap OBJs, semi-transparent OBJ mode, OBJ windows, mosaic,
-//     colour special effects (blending, master brightness), windows, 3D,
-//     display capture, VRAM display, and main-memory display.
-//   * Mid-frame register changes: the renderer samples DISPCNT, BGxCNT,
-//     BGxHOFS/VOFS, OAM, and VRAM once at frame render time (start of
-//     VBlank), so per-scanline effects are not reproduced.
-//   * OBJs with prohibited shape 3 or disabled/prohibited sprite types are
-//     skipped.
-//
-// The renderer is stateless and never modifies VideoMemory or
-// DisplayController state.
+// The renderer samples all registers and memory once per frame at render time
+// (start of VBlank in Machine), so mid-frame register changes are not
+// reproduced. 3D rendering, display capture, and VRAM/main-memory display
+// bitmap output are not implemented (those display modes produce white, as in
+// Milestone 7). The renderer never modifies VideoMemory or DisplayController.
 class Renderer {
 public:
     static constexpr unsigned kEngineA = VideoMemory::kEngineA;
+    static constexpr unsigned kEngineB = VideoMemory::kEngineB;
 
     Renderer() noexcept = default;
 
-    // Renders one full frame from the current video memory and display
-    // registers. Any pixel not covered by an enabled supported layer receives
-    // the Engine A BG palette entry 0 backdrop color.
+    // Renders one full frame for Engine A from the current video memory and
+    // display registers. Equivalent to renderEngine(..., kEngineA, out).
     void render(const VideoMemory& vram, const DisplayController& display,
                 FrameBuffer& out) const noexcept;
+
+    // Renders one full frame for the selected engine.
+    void renderEngine(const VideoMemory& vram, const DisplayController& display,
+                      unsigned engine, FrameBuffer& out) const noexcept;
 
     // Converts BGR555 (0bbbbbgggggrrrrr) to opaque 0xAARRGGBB, replicating the
     // high bits of each 5-bit channel into the low bits of its 8-bit value.

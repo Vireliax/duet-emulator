@@ -478,6 +478,66 @@ void SystemBus::addDisplayRegisters(video::DisplayController& display) {
             add(vofsAddress, MmioWidth::Halfword, kCpuArm9, true, true,
                 &readBgVofs, &writeBgVofs, &bgVofsSlots_[engine][bg]);
         }
+
+        const std::uint32_t base = video::DisplayController::kDispCntAddress[engine];
+        for (unsigned affine = 0u; affine < 2u; ++affine) {
+            for (unsigned param = 0u; param < 4u; ++param) {
+                DisplayAffineSlot& slot = bgParamSlots_[engine][affine][param];
+                slot = {&display, engine, affine, param};
+                add(base + video::DisplayController::kBgPAOffset + affine * 0x10u +
+                        param * 2u,
+                    MmioWidth::Halfword, kCpuArm9, true, true,
+                    &readBgParam, &writeBgParam, &slot);
+            }
+            for (unsigned isY = 0u; isY < 2u; ++isY) {
+                const std::uint32_t refAddress =
+                    base + video::DisplayController::kBgPAOffset + 8u +
+                    affine * 0x10u + isY * 4u;
+                DisplayRefSlot& wordSlot = bgRefWordSlots_[engine][affine][isY];
+                wordSlot = {&display, engine, affine, isY != 0u, 0u};
+                add(refAddress, MmioWidth::Word, kCpuArm9, true, true,
+                    &readBgRefWord, &writeBgRefWord, &wordSlot);
+                for (unsigned half = 0u; half < 2u; ++half) {
+                    DisplayRefSlot& halfSlot = bgRefSlots_[engine][affine][isY][half];
+                    halfSlot = {&display, engine, affine, isY != 0u, half};
+                    add(refAddress + half * 2u, MmioWidth::Halfword, kCpuArm9,
+                        true, true, &readBgRefHalf, &writeBgRefHalf, &halfSlot);
+                }
+            }
+        }
+
+        for (unsigned window = 0u; window < 2u; ++window) {
+            winHSlots_[engine][window] = {&display, engine, window};
+            add(base + video::DisplayController::kWinHOffset + window * 2u,
+                MmioWidth::Halfword, kCpuArm9, true, true, &readWinH, &writeWinH,
+                &winHSlots_[engine][window]);
+            winVSlots_[engine][window] = {&display, engine, window};
+            add(base + video::DisplayController::kWinVOffset + window * 2u,
+                MmioWidth::Halfword, kCpuArm9, true, true, &readWinV, &writeWinV,
+                &winVSlots_[engine][window]);
+        }
+
+        auto addEngineReg = [&](std::uint32_t offset, DisplayRegSlot& slot,
+                                MmioReadHandler read, MmioWriteHandler write) {
+            slot = {&display, engine};
+            add(base + offset, MmioWidth::Halfword, kCpuArm9, true, true, read,
+                write, &slot);
+        };
+        addEngineReg(video::DisplayController::kWinInOffset, winInSlots_[engine],
+                     &readWinIn, &writeWinIn);
+        addEngineReg(video::DisplayController::kWinOutOffset, winOutSlots_[engine],
+                     &readWinOut, &writeWinOut);
+        addEngineReg(video::DisplayController::kMosaicOffset, mosaicSlots_[engine],
+                     &readMosaic, &writeMosaic);
+        addEngineReg(video::DisplayController::kBldCntOffset, bldCntSlots_[engine],
+                     &readBldCnt, &writeBldCnt);
+        addEngineReg(video::DisplayController::kBldAlphaOffset, bldAlphaSlots_[engine],
+                     &readBldAlpha, &writeBldAlpha);
+        addEngineReg(video::DisplayController::kBldYOffset, bldYSlots_[engine],
+                     &readBldY, &writeBldY);
+        addEngineReg(video::DisplayController::kMasterBrightOffset,
+                     masterBrightSlots_[engine], &readMasterBright,
+                     &writeMasterBright);
     }
 
     const cpu::CpuModel models[2] = {cpu::CpuModel::Arm946eS, cpu::CpuModel::Arm7Tdmi};
@@ -578,6 +638,147 @@ void SystemBus::writeBgVofs(void* context, std::uint32_t value) {
     DisplayBgSlot* slot = static_cast<DisplayBgSlot*>(context);
     slot->display->writeBgVOffset(slot->engine, slot->bg,
                                   static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readBgParam(const void* context, std::uint32_t& value) {
+    const DisplayAffineSlot* slot = static_cast<const DisplayAffineSlot*>(context);
+    value = slot->display->readBgParam(slot->engine, slot->affine, slot->param);
+}
+
+void SystemBus::writeBgParam(void* context, std::uint32_t value) {
+    DisplayAffineSlot* slot = static_cast<DisplayAffineSlot*>(context);
+    slot->display->writeBgParam(slot->engine, slot->affine, slot->param,
+                                static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readBgRefWord(const void* context, std::uint32_t& value) {
+    const DisplayRefSlot* slot = static_cast<const DisplayRefSlot*>(context);
+    value = slot->isY ? slot->display->readBgRefY(slot->engine, slot->affine)
+                      : slot->display->readBgRefX(slot->engine, slot->affine);
+}
+
+void SystemBus::writeBgRefWord(void* context, std::uint32_t value) {
+    DisplayRefSlot* slot = static_cast<DisplayRefSlot*>(context);
+    if (slot->isY) {
+        slot->display->writeBgRefY(slot->engine, slot->affine, value);
+    } else {
+        slot->display->writeBgRefX(slot->engine, slot->affine, value);
+    }
+}
+
+void SystemBus::readBgRefHalf(const void* context, std::uint32_t& value) {
+    const DisplayRefSlot* slot = static_cast<const DisplayRefSlot*>(context);
+    const std::uint32_t word =
+        slot->isY ? slot->display->readBgRefY(slot->engine, slot->affine)
+                  : slot->display->readBgRefX(slot->engine, slot->affine);
+    value = (word >> (slot->half * 16u)) & 0xFFFFu;
+}
+
+void SystemBus::writeBgRefHalf(void* context, std::uint32_t value) {
+    DisplayRefSlot* slot = static_cast<DisplayRefSlot*>(context);
+    const unsigned shift = slot->half * 16u;
+    const std::uint32_t laneMask = 0xFFFFu << shift;
+    std::uint32_t word =
+        slot->isY ? slot->display->readBgRefY(slot->engine, slot->affine)
+                  : slot->display->readBgRefX(slot->engine, slot->affine);
+    word = (word & ~laneMask) | ((value & 0xFFFFu) << shift);
+    if (slot->isY) {
+        slot->display->writeBgRefY(slot->engine, slot->affine, word);
+    } else {
+        slot->display->writeBgRefX(slot->engine, slot->affine, word);
+    }
+}
+
+void SystemBus::readWinH(const void* context, std::uint32_t& value) {
+    const DisplayWindowSlot* slot = static_cast<const DisplayWindowSlot*>(context);
+    value = slot->display->readWinH(slot->engine, slot->window);
+}
+
+void SystemBus::writeWinH(void* context, std::uint32_t value) {
+    DisplayWindowSlot* slot = static_cast<DisplayWindowSlot*>(context);
+    slot->display->writeWinH(slot->engine, slot->window,
+                             static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readWinV(const void* context, std::uint32_t& value) {
+    const DisplayWindowSlot* slot = static_cast<const DisplayWindowSlot*>(context);
+    value = slot->display->readWinV(slot->engine, slot->window);
+}
+
+void SystemBus::writeWinV(void* context, std::uint32_t value) {
+    DisplayWindowSlot* slot = static_cast<DisplayWindowSlot*>(context);
+    slot->display->writeWinV(slot->engine, slot->window,
+                             static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readWinIn(const void* context, std::uint32_t& value) {
+    const DisplayRegSlot* slot = static_cast<const DisplayRegSlot*>(context);
+    value = slot->display->readWinIn(slot->engine);
+}
+
+void SystemBus::writeWinIn(void* context, std::uint32_t value) {
+    DisplayRegSlot* slot = static_cast<DisplayRegSlot*>(context);
+    slot->display->writeWinIn(slot->engine, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readWinOut(const void* context, std::uint32_t& value) {
+    const DisplayRegSlot* slot = static_cast<const DisplayRegSlot*>(context);
+    value = slot->display->readWinOut(slot->engine);
+}
+
+void SystemBus::writeWinOut(void* context, std::uint32_t value) {
+    DisplayRegSlot* slot = static_cast<DisplayRegSlot*>(context);
+    slot->display->writeWinOut(slot->engine, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readMosaic(const void* context, std::uint32_t& value) {
+    const DisplayRegSlot* slot = static_cast<const DisplayRegSlot*>(context);
+    value = slot->display->readMosaic(slot->engine);
+}
+
+void SystemBus::writeMosaic(void* context, std::uint32_t value) {
+    DisplayRegSlot* slot = static_cast<DisplayRegSlot*>(context);
+    slot->display->writeMosaic(slot->engine, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readBldCnt(const void* context, std::uint32_t& value) {
+    const DisplayRegSlot* slot = static_cast<const DisplayRegSlot*>(context);
+    value = slot->display->readBldCnt(slot->engine);
+}
+
+void SystemBus::writeBldCnt(void* context, std::uint32_t value) {
+    DisplayRegSlot* slot = static_cast<DisplayRegSlot*>(context);
+    slot->display->writeBldCnt(slot->engine, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readBldAlpha(const void* context, std::uint32_t& value) {
+    const DisplayRegSlot* slot = static_cast<const DisplayRegSlot*>(context);
+    value = slot->display->readBldAlpha(slot->engine);
+}
+
+void SystemBus::writeBldAlpha(void* context, std::uint32_t value) {
+    DisplayRegSlot* slot = static_cast<DisplayRegSlot*>(context);
+    slot->display->writeBldAlpha(slot->engine, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readBldY(const void* context, std::uint32_t& value) {
+    const DisplayRegSlot* slot = static_cast<const DisplayRegSlot*>(context);
+    value = slot->display->readBldY(slot->engine);
+}
+
+void SystemBus::writeBldY(void* context, std::uint32_t value) {
+    DisplayRegSlot* slot = static_cast<DisplayRegSlot*>(context);
+    slot->display->writeBldY(slot->engine, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readMasterBright(const void* context, std::uint32_t& value) {
+    const DisplayRegSlot* slot = static_cast<const DisplayRegSlot*>(context);
+    value = slot->display->readMasterBright(slot->engine);
+}
+
+void SystemBus::writeMasterBright(void* context, std::uint32_t value) {
+    DisplayRegSlot* slot = static_cast<DisplayRegSlot*>(context);
+    slot->display->writeMasterBright(slot->engine, static_cast<std::uint16_t>(value));
 }
 
 void SystemBus::readDispStat(const void* context, std::uint32_t& value) {

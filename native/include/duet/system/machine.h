@@ -43,8 +43,10 @@ namespace duet::system {
 // 560190 cycles per frame). It drives both the M6 display-derived DMA trigger
 // edges and the M7 DisplayController/VCOUNT/DISPSTAT state, and at the start
 // of VBlank (line 192, dot 0) the platform-neutral Renderer draws one
-// completed 256x192 frame into the single reused FrameBuffer and, if set,
-// delivers it synchronously to the registered FrameSink. HBlank DMA triggers
+// completed 256x192 frame for each 2D engine into two reused FrameBuffers
+// (Engine A into frameBuffer(), Engine B into engineBFrameBuffer()) and, if
+// set, delivers the primary Engine A frame synchronously to the registered
+// FrameSink. HBlank DMA triggers
 // at dot 256 of visible lines (cycle 1536); the DISPSTAT HBlank flag/IRQ edge
 // is at cycle 1606 of every line. Display-start DMA triggers at dot 0 of
 // scanlines 2-193 inclusive, and VBlank DMA triggers at the start of line
@@ -130,8 +132,15 @@ public:
     video::Renderer& renderer() noexcept { return renderer_; }
     const video::Renderer& renderer() const noexcept { return renderer_; }
 
+    // Primary (Engine A) rendered frame.
     video::FrameBuffer& frameBuffer() noexcept { return frameBuffer_; }
     const video::FrameBuffer& frameBuffer() const noexcept { return frameBuffer_; }
+
+    // Secondary (Engine B) rendered frame.
+    video::FrameBuffer& engineBFrameBuffer() noexcept { return engineBFrameBuffer_; }
+    const video::FrameBuffer& engineBFrameBuffer() const noexcept {
+        return engineBFrameBuffer_;
+    }
 
     // Registers a non-owning frame sink. Passing nullptr disables delivery.
     // The sink is retained across reset().
@@ -185,6 +194,7 @@ private:
     video::DisplayController display_;
     video::Renderer renderer_;
     video::FrameBuffer frameBuffer_;
+    video::FrameBuffer engineBFrameBuffer_;
     video::FrameSink* frameSink_ = nullptr;
     InterruptController arm9Interrupts_;
     InterruptController arm7Interrupts_;
