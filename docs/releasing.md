@@ -2,6 +2,17 @@
 
 This is the maintainer checklist behind the instruction **“Push the update.”** The maintainer does not edit versions or changelogs by hand.
 
+## Release-notes convention
+
+Every milestone merge and every tagged release updates `CHANGELOG.md` using the same two-layer structure, so ordinary users can understand what changed without reading implementation detail:
+
+1. **`### Highlights` first.** Open the `[Unreleased]` or dated version section with a short plain-language summary written for players and end users. Explain what changed, what it lets them do now, and why they should care. Avoid internal class names, file paths, register names, and unexplained abbreviations here. Say plainly when something is experimental, incomplete, or still cannot do what users might expect (for example, files users must supply themselves or features that are not wired up yet).
+2. **Technical detail second.** Below the highlights, use the standard Keep a Changelog sections (`Added`, `Changed`, `Fixed`, `Removed`, `Notes`) for exact APIs, classes, behavior, diagnostics, tests, and documented limitations. This is where identifiers, paths, and contract details belong.
+3. **Honesty over optimism.** Never describe planned, simulated, or synthetic-fixture behavior as commercial-game compatibility. Mention unverified areas, missing hardware, and test evidence in plain language in the highlights and precisely in the technical notes.
+4. **Same structure for every size of change.** Small releases may use a single highlight sentence, but they still keep the plain-language summary separate from technical detail. Link to the relevant `docs/` page when a feature has a fuller reference.
+
+The `[Unreleased]` section is kept up to date as milestones merge, so preparing a release is only a matter of moving that content into the dated version section and setting the version.
+
 ## Version rules
 
 `gradle.properties` is the source of truth:
@@ -17,7 +28,7 @@ This is the maintainer checklist behind the instruction **“Push the update.”
 2. Review relevant tests and CI/build status. Run the cheapest meaningful validation available.
 3. Choose the version increment from the actual changes.
 4. Update `duet.version` and `duet.versionCode` together.
-5. Add a dated `## [x.y.z] - YYYY-MM-DD` section at the top of `CHANGELOG.md` (below `[Unreleased]`). Use `Added`, `Improved`, `Fixed`, and `Removed` as applicable. Keep it concise and user-facing.
+5. Add a dated `## [x.y.z] - YYYY-MM-DD` section at the top of `CHANGELOG.md` (below `[Unreleased]`). Follow the release-notes convention above: a plain-language `### Highlights` summary first, then concise technical `Added`/`Changed`/`Fixed`/`Removed`/`Notes` sections.
 6. Commit the release preparation with a conventional message, for example `chore(release): prepare v0.2.0`.
 7. Push `main` to `origin` and wait for the **Android CI** run to succeed.
 8. If validation fails, stop. Fix the problem or report it; do not tag or publish.

@@ -5,9 +5,26 @@
 #include "duet/cpu/cpu.h"
 #include "duet/firmware/firmware.h"
 
+namespace duet::cart {
+class Cartridge;
+}
+
 namespace duet::system {
 
 class Machine;
+
+// Detailed cartridge validation shared by boot and the host session loader so
+// a bad ROM is reported before any machine state changes.
+enum class CartridgeIssue : std::uint8_t {
+    None,
+    Missing,
+    TooSmall,
+    HeaderCrc,
+    Layout,
+};
+
+const char* cartridgeIssueName(CartridgeIssue issue) noexcept;
+CartridgeIssue validateCartridgeForBoot(const cart::Cartridge* cartridge) noexcept;
 
 enum class BootMode : std::uint8_t {
     None,

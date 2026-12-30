@@ -10,6 +10,8 @@ if(NOT DEFINED DUET_VERSION OR DUET_VERSION STREQUAL "")
     set(DUET_VERSION "0.0.0-dev")
 endif()
 
+find_package(Threads REQUIRED)
+
 option(DUET_BUILD_TESTS "Build the host native test executables" OFF)
 
 # Platform-neutral CPU library. It has no Android, JNI, or OS dependencies.
@@ -81,6 +83,7 @@ add_library(duet_system STATIC
     src/system/keypad.cpp
     src/system/machine.cpp
     src/system/mmio_bus.cpp
+    src/system/session.cpp
     src/system/spi.cpp
     src/system/boot.cpp
     src/system/system_bus.cpp
@@ -88,7 +91,7 @@ add_library(duet_system STATIC
 )
 target_include_directories(duet_system PUBLIC include)
 target_compile_options(duet_system PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(duet_system PUBLIC duet_memory duet_video duet_audio duet_cart duet_firmware duet_cpu)
+target_link_libraries(duet_system PUBLIC duet_memory duet_video duet_audio duet_cart duet_firmware duet_cpu Threads::Threads)
 
 # Android JNI library. The CPU, memory, video, audio, cartridge, and system
 # libraries are linked in so the Android adapter can own a Machine and receive
@@ -143,4 +146,9 @@ if(DUET_BUILD_TESTS AND NOT ANDROID)
     target_link_libraries(duet_boot_tests PRIVATE duet_system duet_memory duet_video duet_audio duet_cart duet_firmware duet_cpu)
     target_compile_options(duet_boot_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME duet_boot_tests COMMAND duet_boot_tests)
+
+    add_executable(duet_session_tests tests/session_tests.cpp)
+    target_link_libraries(duet_session_tests PRIVATE duet_system duet_memory duet_video duet_audio duet_cart duet_firmware duet_cpu Threads::Threads)
+    target_compile_options(duet_session_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME duet_session_tests COMMAND duet_session_tests)
 endif()

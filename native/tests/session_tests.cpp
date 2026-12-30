@@ -1,0 +1,556 @@
+#include "duet/system/session.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "duet/cart/cartridge.h"
+#include "duet/firmware/firmware.h"
+#include "duet/system/machine.h"
+#include "test_support.h"
+
+#ifdef _WIN32
+extern "C" void Sleep(unsigned long milliseconds);
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+
+using namespace duet::system;
+
+void sleepMs(unsigned milliseconds) {
+#ifdef _WIN32
+    Sleep(milliseconds);
+#else
+    (void)usleep(milliseconds * 1000u);
+#endif
+}
+
+template <typename Predicate>
+bool waitFor(Predicate predicate, unsigned timeoutMilliseconds) {
+    for (unsigned elapsed = 0u; elapsed <= timeoutMilliseconds; elapsed += 2u) {
+        if (predicate()) {
+            return true;
+        }
+        sleepMs(2u);
+    }
+    return predicate();
+}
+
+void put16(std::vector<std::uint8_t>& bytes, std::size_t offset,
+           std::uint16_t value) {
+    bytes[offset] = static_cast<std::uint8_t>(value & 0xFFu);
+    bytes[offset + 1u] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+}
+
+void put32(std::vector<std::uint8_t>& bytes, std::size_t offset,
+           std::uint32_t value) {
+    bytes[offset] = static_cast<std::uint8_t>(value & 0xFFu);
+    bytes[offset + 1u] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+    bytes[offset + 2u] = static_cast<std::uint8_t>((value >> 16) & 0xFFu);
+    bytes[offset + 3u] = static_cast<std::uint8_t>((value >> 24) & 0xFFu);
+}
+
+void writeUserSettings(std::vector<std::uint8_t>& fw, std::size_t area,
+                       std::uint16_t counter, std::uint8_t fill) {
+    fw[area] = 5u;
+    fw[area + 1u] = 0u;
+    for (std::size_t i = 2u; i < 0x70u; ++i) {
+        fw[area + i] = static_cast<std::uint8_t>(fill + i);
+    }
+    put16(fw, area + 0x70u, static_cast<std::uint16_t>(counter & 0x7Fu));
+    const std::uint16_t crc =
+        duet::firmware::crc16(fw.data() + area, 0x70u, 0xFFFFu);
+    put16(fw, area + 0x72u, crc);
+}
+
+std::vector<std::uint8_t> makeFirmware() {
+    using namespace duet::firmware;
+    std::vector<std::uint8_t> fw(kImageSize, 0xFFu);
+    fw[0x08] = 'M';
+    fw[0x09] = 'A';
+    fw[0x0A] = 'C';
+    fw[0x0B] = 0u;
+    put16(fw, 0x00u, 0x0080u);
+    put16(fw, 0x02u, 0x0090u);
+    put16(fw, 0x04u, 0x1234u);
+    put16(fw, 0x0Cu, 0x0100u);
+    put16(fw, 0x10u, 0x0200u);
+    put16(fw, 0x14u, 0x2000u);
+    put16(fw, 0x16u, 0x00A0u);
+    fw[0x1Du] = 0xFFu;
+    put16(fw, 0x20u, 0x7FC0u);
+    put16(fw, 0x26u, 0x5678u);
+    put16(fw, 0x2Au, 0u);
+    put16(fw, 0x2Cu, 8u);
+    for (std::size_t i = 0u; i < 8u; ++i) {
+        fw[0x2Eu + i] = static_cast<std::uint8_t>(0xA0u + i);
+    }
+    put16(fw, 0x2Au, crc16(fw.data() + 0x2Cu, 8u, 0x0000u));
+    writeUserSettings(fw, kUserSettingsArea0, 3u, 0x10u);
+    return fw;
+}
+
+std::vector<std::uint8_t> makeCartridgeBytes(bool validCrc = true,
+                                             std::uint32_t arm9Size = 0x20u) {
+    std::vector<std::uint8_t> rom(0x800u, 0x00u);
+    put32(rom, 0x20u, 0x200u);
+    put32(rom, 0x24u, 0x02000000u);
+    put32(rom, 0x28u, 0x02000000u);
+    put32(rom, 0x2Cu, arm9Size);
+    put32(rom, 0x30u, 0x300u);
+    put32(rom, 0x34u, 0x03800000u);
+    put32(rom, 0x38u, 0x03800000u);
+    put32(rom, 0x3Cu, 0x20u);
+    rom[0x60] = 0x34u;
+    rom[0x61] = 0x12u;
+    rom[0x62] = 0xCDu;
+    rom[0x63] = 0xABu;
+    put16(rom, 0x6Cu, 0xBEEFu);
+    put32(rom, 0x200u, 0xE3A00042u);
+    put32(rom, 0x204u, 0xEAFFFFFEu);
+    put32(rom, 0x300u, 0xE3A01055u);
+    put32(rom, 0x304u, 0xEAFFFFFEu);
+    const std::uint16_t crc =
+        duet::firmware::crc16(rom.data(), 0x15Eu, 0xFFFFu);
+    put16(rom, 0x15Eu,
+          validCrc ? crc : static_cast<std::uint16_t>(crc ^ 0xFFFFu));
+    return rom;
+}
+
+std::vector<std::uint8_t> makeDisplayCartridgeBytes() {
+    std::vector<std::uint8_t> rom = makeCartridgeBytes(true, 0x30u);
+    // ARM9 program: switch Engine A to display mode 1 and set backdrop
+    // palette entry 0 to red. With no BG enabled every pixel is rendered as
+    // the backdrop, which gives the frame check a known pixel value without
+    // depending on VRAM bank configuration.
+    static const std::uint32_t code[] = {
+        0xE59F0018u,  // ldr r0, [pc, #0x18] -> 0x04000000
+        0xE59F1018u,  // ldr r1, [pc, #0x18] -> 0x00010000
+        0xE59F2018u,  // ldr r2, [pc, #0x18] -> 0x05000000
+        0xE59F3018u,  // ldr r3, [pc, #0x18] -> 0x0000001F
+        0xE5801000u,  // str r1, [r0] (DISPCNT engine A: display mode 1)
+        0xE5823000u,  // str r3, [r2] (palette entry 0 -> red)
+        0xEAFFFFFEu,  // b .
+        0x00000000u,  // padding so the literal pool starts at offset 32
+        0x04000000u,
+        0x00010000u,
+        0x05000000u,
+        0x0000001Fu,
+    };
+    for (std::size_t i = 0u; i < sizeof(code) / sizeof(code[0]); ++i) {
+        put32(rom, 0x200u + i * 4u, code[i]);
+    }
+    const std::uint16_t crc =
+        duet::firmware::crc16(rom.data(), 0x15Eu, 0xFFFFu);
+    put16(rom, 0x15Eu, crc);
+    return rom;
+}
+
+void testAssetValidationAndRejection() {
+    EmulatorSession session;
+    DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+    DUET_CHECK(!session.hasRom());
+    DUET_CHECK(!session.hasFirmware());
+    DUET_CHECK(!session.hasArm7Bios());
+    DUET_CHECK(!session.hasArm9Bios());
+    DUET_CHECK(session.frameSequence() == 0u);
+    DUET_CHECK(session.keyInput() == 0x03FFu);
+    DUET_CHECK(!session.touchActive());
+    DUET_CHECK(session.pause() == SessionError::NotRunning);
+    DUET_CHECK(session.resume() == SessionError::NotRunning);
+    DUET_CHECK(session.stop() == SessionError::None);
+
+    std::uint32_t pixels[4] = {0u, 0u, 0u, 0u};
+    DUET_CHECK(!session.copyFrame(0u, pixels, 256u, true));
+    DUET_CHECK(session.drainAudio(nullptr, 10u) == 0u);
+    DUET_CHECK(session.droppedAudioFrames() == 0u);
+
+    const std::vector<std::uint8_t> rom = makeCartridgeBytes();
+    const std::vector<std::uint8_t> firmware = makeFirmware();
+    const std::vector<std::uint8_t> bios7(0x4000u, 0u);
+    const std::vector<std::uint8_t> bios9(0x1000u, 0u);
+    std::uint8_t oneByte = 0u;
+
+    DUET_CHECK(session.loadRom(nullptr, rom.size()) == SessionError::NullData);
+    DUET_CHECK(session.loadRom(rom.data(), 0u) == SessionError::EmptyData);
+    DUET_CHECK(session.loadRom(&oneByte, 0x20000001u) == SessionError::TooLarge);
+    DUET_CHECK(session.loadRom(rom.data(), 0x100u) == SessionError::RomTooSmall);
+    DUET_CHECK(session.loadRom(rom.data(), rom.size()) == SessionError::None);
+    DUET_CHECK(session.hasRom());
+
+    const std::vector<std::uint8_t> badCrc = makeCartridgeBytes(false);
+    DUET_CHECK(session.loadRom(badCrc.data(), badCrc.size()) ==
+               SessionError::RomHeaderCrc);
+    DUET_CHECK(session.hasRom());
+
+    std::vector<std::uint8_t> badLayout = makeCartridgeBytes();
+    put32(badLayout, 0x2Cu, 0x2000u);
+    put16(badLayout, 0x15Eu,
+          duet::firmware::crc16(badLayout.data(), 0x15Eu, 0xFFFFu));
+    DUET_CHECK(session.loadRom(badLayout.data(), badLayout.size()) ==
+               SessionError::RomLayout);
+    DUET_CHECK(session.hasRom());
+
+    DUET_CHECK(session.loadFirmware(nullptr, firmware.size()) ==
+               SessionError::NullData);
+    DUET_CHECK(session.loadFirmware(firmware.data(), firmware.size() - 1u) ==
+               SessionError::FirmwareWrongSize);
+    DUET_CHECK(session.loadFirmware(firmware.data(), firmware.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.hasFirmware());
+
+    std::vector<std::uint8_t> badFirmware = firmware;
+    badFirmware[0x08] = 'Z';
+    DUET_CHECK(session.loadFirmware(badFirmware.data(), badFirmware.size()) ==
+               SessionError::FirmwareInvalid);
+    DUET_CHECK(session.hasFirmware());
+    DUET_CHECK(session.lastFirmwareError() ==
+               duet::firmware::FirmwareError::InvalidIdentifier);
+
+    DUET_CHECK(session.loadArm7Bios(nullptr, bios7.size()) ==
+               SessionError::NullData);
+    DUET_CHECK(session.loadArm7Bios(bios7.data(), bios7.size() - 1u) ==
+               SessionError::Bios7WrongSize);
+    DUET_CHECK(session.loadArm7Bios(bios7.data(), bios7.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.hasArm7Bios());
+    DUET_CHECK(!session.hasArm9Bios());
+
+    DUET_CHECK(session.loadArm9Bios(bios9.data(), bios9.size() - 1u) ==
+               SessionError::Bios9WrongSize);
+    DUET_CHECK(session.loadArm9Bios(bios9.data(), bios9.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.hasArm9Bios());
+}
+
+void testBootValidationFailuresAreClean() {
+    EmulatorSession session;
+    DUET_CHECK(session.checkBoot(BootMode::Direct) ==
+               SessionError::MissingFirmware);
+    DUET_CHECK(session.checkBoot(BootMode::Firmware) ==
+               SessionError::MissingFirmware);
+    DUET_CHECK(session.checkBoot(static_cast<BootMode>(99)) ==
+               SessionError::InvalidBootMode);
+    DUET_CHECK(session.start(BootMode::Direct) ==
+               SessionError::MissingFirmware);
+    DUET_CHECK(session.start(static_cast<BootMode>(99)) ==
+               SessionError::InvalidBootMode);
+    DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+    DUET_CHECK(session.bootMode() == BootMode::None);
+    DUET_CHECK(session.bootStage() == BootStage::Idle);
+    DUET_CHECK(session.bootError() == BootError::None);
+
+    const std::vector<std::uint8_t> firmware = makeFirmware();
+    const std::vector<std::uint8_t> rom = makeCartridgeBytes();
+    const std::vector<std::uint8_t> bios7(0x4000u, 0u);
+    const std::vector<std::uint8_t> bios9(0x1000u, 0u);
+    DUET_CHECK(session.loadFirmware(firmware.data(), firmware.size()) ==
+               SessionError::None);
+
+    DUET_CHECK(session.checkBoot(BootMode::Direct) == SessionError::MissingRom);
+    DUET_CHECK(session.checkBoot(BootMode::Firmware) ==
+               SessionError::MissingBios);
+    DUET_CHECK(session.start(BootMode::Direct) == SessionError::MissingRom);
+    DUET_CHECK(session.start(BootMode::Firmware) ==
+               SessionError::MissingBios);
+    DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+    DUET_CHECK(session.bootMode() == BootMode::None);
+    DUET_CHECK(session.bootStage() == BootStage::Idle);
+    DUET_CHECK(session.bootError() == BootError::None);
+
+    DUET_CHECK(session.loadArm7Bios(bios7.data(), bios7.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.checkBoot(BootMode::Firmware) ==
+               SessionError::MissingBios);
+    DUET_CHECK(session.loadArm9Bios(bios9.data(), bios9.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.checkBoot(BootMode::Firmware) == SessionError::None);
+
+    // Firmware boot does not need a cartridge.
+    DUET_CHECK(session.start(BootMode::Firmware) == SessionError::None);
+    DUET_CHECK(session.isRunning());
+    DUET_CHECK(session.bootMode() == BootMode::Firmware);
+    DUET_CHECK(session.bootStage() == BootStage::Handoff);
+    DUET_CHECK(session.bootError() == BootError::None);
+    DUET_CHECK(session.stop() == SessionError::None);
+    DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+    DUET_CHECK(session.bootMode() == BootMode::None);
+    DUET_CHECK(session.bootStage() == BootStage::Idle);
+
+    // Loading a ROM while running is rejected without disturbing the session.
+    DUET_CHECK(session.start(BootMode::Firmware) == SessionError::None);
+    DUET_CHECK(session.loadRom(rom.data(), rom.size()) == SessionError::Busy);
+    DUET_CHECK(session.loadFirmware(firmware.data(), firmware.size()) ==
+               SessionError::Busy);
+    DUET_CHECK(session.stop() == SessionError::None);
+    DUET_CHECK(!session.hasRom());
+}
+
+void testFirmwareBootFramesPauseResumeAndStop() {
+    EmulatorSession session;
+    const std::vector<std::uint8_t> firmware = makeFirmware();
+    const std::vector<std::uint8_t> bios7(0x4000u, 0u);
+    const std::vector<std::uint8_t> bios9(0x1000u, 0u);
+    DUET_CHECK(session.loadFirmware(firmware.data(), firmware.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.loadArm7Bios(bios7.data(), bios7.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.loadArm9Bios(bios9.data(), bios9.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.start(BootMode::Firmware) == SessionError::None);
+    DUET_CHECK(session.state() == EmulatorSession::State::Running);
+
+    DUET_CHECK(waitFor([&] { return session.frameSequence() >= 3u; }, 2000u));
+    const std::uint64_t firstSequence = session.frameSequence();
+
+    static std::uint32_t buffer[300u * 192u];
+    for (std::size_t i = 0u; i < 300u * 192u; ++i) {
+        buffer[i] = 0xDEADBEEFu;
+    }
+    DUET_CHECK(session.copyFrame(0u, buffer, 300u, true));
+    DUET_CHECK(buffer[0] != 0xDEADBEEFu);
+    DUET_CHECK(buffer[255] != 0xDEADBEEFu);
+    DUET_CHECK(buffer[256] == 0xDEADBEEFu);
+    DUET_CHECK(buffer[300] != 0xDEADBEEFu);
+    DUET_CHECK(buffer[300u * 191u + 255u] != 0xDEADBEEFu);
+    DUET_CHECK(buffer[300u * 192u - 1u] == 0xDEADBEEFu);
+
+    for (std::size_t i = 0u; i < 256u; ++i) {
+        buffer[i] = 0xDEADBEEFu;
+    }
+    DUET_CHECK(session.copyFrame(1u, buffer, 256u, false));
+    DUET_CHECK(buffer[0] != 0xDEADBEEFu);
+    DUET_CHECK(buffer[255] != 0xDEADBEEFu);
+    DUET_CHECK(!session.copyFrame(2u, buffer, 256u, false));
+    DUET_CHECK(!session.copyFrame(0u, nullptr, 256u, false));
+    DUET_CHECK(!session.copyFrame(0u, buffer, 255u, false));
+
+    DUET_CHECK(session.pause() == SessionError::None);
+    DUET_CHECK(session.pause() == SessionError::None);
+    DUET_CHECK(session.state() == EmulatorSession::State::Paused);
+    DUET_CHECK(!session.isRunning());
+    DUET_CHECK(session.keyInput() == 0x03FFu);
+    DUET_CHECK(!session.touchActive());
+    const std::uint64_t pausedSequence = session.frameSequence();
+    sleepMs(70u);
+    DUET_CHECK(session.frameSequence() == pausedSequence);
+
+    DUET_CHECK(session.resume() == SessionError::None);
+    DUET_CHECK(session.resume() == SessionError::None);
+    DUET_CHECK(session.state() == EmulatorSession::State::Running);
+    DUET_CHECK(waitFor([&] {
+        return session.frameSequence() > firstSequence + 1u;
+    }, 2000u));
+    const std::uint64_t resumedSequence = session.frameSequence();
+    DUET_CHECK(resumedSequence > pausedSequence);
+
+    DUET_CHECK(session.stop() == SessionError::None);
+    DUET_CHECK(session.stop() == SessionError::None);
+    DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+    DUET_CHECK(!session.isRunning());
+    DUET_CHECK(session.frameSequence() == 0u);
+    DUET_CHECK(!session.copyFrame(0u, buffer, 256u, false));
+}
+
+void testDirectBootEnginesInputAndRepeatedCycles() {
+    const std::vector<std::uint8_t> firmware = makeFirmware();
+    const std::vector<std::uint8_t> rom = makeDisplayCartridgeBytes();
+    const std::vector<std::uint8_t> bios7(0x4000u, 0u);
+    const std::vector<std::uint8_t> bios9(0x1000u, 0u);
+
+    EmulatorSession session;
+    DUET_CHECK(session.loadFirmware(firmware.data(), firmware.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.loadArm7Bios(bios7.data(), bios7.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.loadArm9Bios(bios9.data(), bios9.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.loadRom(rom.data(), rom.size()) == SessionError::None);
+    DUET_CHECK(session.checkBoot(BootMode::Direct) == SessionError::None);
+
+    for (unsigned cycle = 0u; cycle < 4u; ++cycle) {
+        DUET_CHECK(session.start(BootMode::Direct) == SessionError::None);
+        DUET_CHECK(session.state() == EmulatorSession::State::Running);
+        DUET_CHECK(session.bootMode() == BootMode::Direct);
+        DUET_CHECK(session.bootStage() == BootStage::Handoff);
+        DUET_CHECK(session.bootError() == BootError::None);
+        DUET_CHECK(waitFor([&] { return session.frameSequence() >= 2u; }, 2000u));
+
+        if (cycle == 0u) {
+            static std::uint32_t frameA[256u * 192u];
+            static std::uint32_t frameB[256u * 192u];
+            DUET_CHECK(session.copyFrame(0u, frameA, 256u, true));
+            DUET_CHECK(session.copyFrame(1u, frameB, 256u, true));
+            // Engine A palette entry 1 is red; Android RGBA byte order puts
+            // red in the low byte after the red/blue swap.
+            DUET_CHECK(frameA[0] == 0xFF0000FFu);
+            DUET_CHECK(frameA[256u + 7u] == 0xFF0000FFu);
+        }
+
+        const std::uint16_t mask =
+            static_cast<std::uint16_t>((1u << 0u) | (1u << 9u));
+        session.setButtons(mask);
+        DUET_CHECK(waitFor([&] {
+            return session.keyInput() ==
+                   static_cast<std::uint16_t>(~mask & 0x03FFu);
+        }, 1000u));
+        session.setButtons(0xFFFFu);
+        DUET_CHECK(waitFor([&] { return session.keyInput() == 0x0000u; },
+                           1000u));
+        session.setButtons(0u);
+        DUET_CHECK(waitFor([&] { return session.keyInput() == 0x03FFu; },
+                           1000u));
+
+        session.setTouch(true, 300u, 500u);
+        DUET_CHECK(waitFor([&] {
+            return session.touchActive() && session.touchX() == 255u &&
+                   session.touchY() == 191u;
+        }, 1000u));
+        session.setTouch(false, 0u, 0u);
+        DUET_CHECK(waitFor([&] { return !session.touchActive(); }, 1000u));
+
+        // Hold input and confirm pause and stop release it.
+        session.setButtons(mask);
+        session.setTouch(true, 10u, 20u);
+        DUET_CHECK(waitFor([&] {
+            return session.keyInput() ==
+                       static_cast<std::uint16_t>(~mask & 0x03FFu) &&
+                   session.touchActive();
+        }, 1000u));
+        DUET_CHECK(session.pause() == SessionError::None);
+        DUET_CHECK(session.keyInput() == 0x03FFu);
+        DUET_CHECK(!session.touchActive());
+        DUET_CHECK(session.resume() == SessionError::None);
+        // Released inputs stay released after resume.
+        sleepMs(10u);
+        DUET_CHECK(session.keyInput() == 0x03FFu);
+        DUET_CHECK(!session.touchActive());
+
+        session.setButtons(mask);
+        DUET_CHECK(waitFor([&] {
+            return session.keyInput() ==
+                   static_cast<std::uint16_t>(~mask & 0x03FFu);
+        }, 1000u));
+        DUET_CHECK(session.stop() == SessionError::None);
+        DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+        DUET_CHECK(session.keyInput() == 0x03FFu);
+        DUET_CHECK(!session.touchActive());
+        DUET_CHECK(session.bootMode() == BootMode::None);
+        DUET_CHECK(session.frameSequence() == 0u);
+    }
+
+    // Released touch retains last applied coordinates but reports inactive;
+    // after a full stop the session can still load a different ROM.
+    std::vector<std::uint8_t> other = makeCartridgeBytes();
+    DUET_CHECK(session.loadRom(other.data(), other.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.hasRom());
+    DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+}
+
+void testAudioStreamingAndOverflow() {
+    EmulatorSession session;
+    const std::vector<std::uint8_t> firmware = makeFirmware();
+    const std::vector<std::uint8_t> bios7(0x4000u, 0u);
+    const std::vector<std::uint8_t> bios9(0x1000u, 0u);
+    DUET_CHECK(session.loadFirmware(firmware.data(), firmware.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.loadArm7Bios(bios7.data(), bios7.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.loadArm9Bios(bios9.data(), bios9.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.start(BootMode::Firmware) == SessionError::None);
+
+    static std::int16_t samples[8192u * 2u];
+    DUET_CHECK(waitFor([&] {
+        return session.drainAudio(samples, 4096u) > 0u;
+    }, 2000u));
+    DUET_CHECK(session.drainAudio(samples, 0u) == 0u);
+    DUET_CHECK(session.drainAudio(nullptr, 100u) == 0u);
+    const std::uint32_t bounded = session.drainAudio(samples, 7u);
+    DUET_CHECK(bounded <= 7u);
+
+    DUET_CHECK(session.pause() == SessionError::None);
+    session.clearAudio();
+    DUET_CHECK(session.droppedAudioFrames() == 0u);
+    DUET_CHECK(session.drainAudio(samples, 4096u) == 0u);
+    DUET_CHECK(session.resume() == SessionError::None);
+
+    // Do not drain: the fixed ring fills and then reports dropped frames.
+    DUET_CHECK(waitFor([&] {
+        return session.droppedAudioFrames() > 0u;
+    }, 3000u));
+
+    DUET_CHECK(session.pause() == SessionError::None);
+    const std::uint32_t dropped = session.droppedAudioFrames();
+    DUET_CHECK(dropped > 0u);
+    const std::uint32_t drained = session.drainAudio(samples, 8192u);
+    DUET_CHECK(drained > 0u);
+    DUET_CHECK(session.stop() == SessionError::None);
+    session.clearAudio();
+    DUET_CHECK(session.droppedAudioFrames() == 0u);
+    DUET_CHECK(session.drainAudio(samples, 8192u) == 0u);
+
+    // All input paths remain safe on an idle/stopped session.
+    session.setButtons(0x0001u);
+    session.setTouch(true, 1u, 2u);
+    session.releaseInputs();
+    session.clearAudio();
+    DUET_CHECK(session.keyInput() == 0x03FFu);
+    DUET_CHECK(!session.touchActive());
+}
+
+void testConcurrentInputDuringPauseResume() {
+    EmulatorSession session;
+    const std::vector<std::uint8_t> firmware = makeFirmware();
+    const std::vector<std::uint8_t> rom = makeCartridgeBytes();
+    DUET_CHECK(session.loadFirmware(firmware.data(), firmware.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.loadRom(rom.data(), rom.size()) == SessionError::None);
+    DUET_CHECK(session.start(BootMode::Direct) == SessionError::None);
+
+    for (unsigned round = 0u; round < 20u; ++round) {
+        session.setButtons(static_cast<std::uint16_t>(round & 0x03FFu));
+        session.setTouch((round & 1u) != 0u,
+                         static_cast<std::uint16_t>(round * 13u),
+                         static_cast<std::uint16_t>(round * 7u));
+        if ((round % 5u) == 0u) {
+            DUET_CHECK(session.pause() == SessionError::None);
+            session.releaseInputs();
+            DUET_CHECK(session.resume() == SessionError::None);
+        }
+        if ((round % 3u) == 1u) {
+            sleepMs(2u);
+        }
+    }
+    DUET_CHECK(waitFor([&] { return session.frameSequence() >= 1u; }, 2000u));
+    DUET_CHECK(session.stop() == SessionError::None);
+    DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+    DUET_CHECK(session.keyInput() == 0x03FFu);
+    DUET_CHECK(!session.touchActive());
+
+    // Start/stop quickly several times from scratch; stop must always join.
+    for (unsigned i = 0u; i < 6u; ++i) {
+        DUET_CHECK(session.start(BootMode::Direct) == SessionError::None);
+        DUET_CHECK(session.stop() == SessionError::None);
+        DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+    }
+}
+
+}  // namespace
+
+int main() {
+    testAssetValidationAndRejection();
+    testBootValidationFailuresAreClean();
+    testFirmwareBootFramesPauseResumeAndStop();
+    testDirectBootEnginesInputAndRepeatedCycles();
+    testAudioStreamingAndOverflow();
+    testConcurrentInputDuringPauseResume();
+
+    std::printf("session tests: %d checks, %d failures\n",
+                duet::test::checks, duet::test::failures);
+    return duet::test::failures == 0 ? 0 : 1;
+}

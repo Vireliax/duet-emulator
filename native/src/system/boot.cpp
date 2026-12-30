@@ -70,13 +70,13 @@ bool rangeWithin(std::uint32_t start, std::uint32_t size, std::uint64_t low,
     return first >= low && last <= high;
 }
 
-bool validateCartridge(const cart::Cartridge* cartridge,
-                       CartLayout* layout) noexcept {
+CartridgeIssue validateCartridgeDetailed(const cart::Cartridge* cartridge,
+                                         CartLayout* layout) noexcept {
     if (cartridge == nullptr) {
-        return false;
+        return CartridgeIssue::Missing;
     }
     if (cartridge->size() < kHeaderSize) {
-        return false;
+        return CartridgeIssue::TooSmall;
     }
 
     std::array<std::uint8_t, kHeaderSize> header{};
@@ -87,7 +87,7 @@ bool validateCartridge(const cart::Cartridge* cartridge,
         static_cast<std::uint32_t>(header[kHeaderCrcOffset]) |
         (static_cast<std::uint32_t>(header[kHeaderCrcOffset + 1u]) << 8));
     if (storedHeaderCrc != firmware::crc16(header.data(), kHeaderCrcOffset, 0xFFFFu)) {
-        return false;
+        return CartridgeIssue::HeaderCrc;
     }
 
     CartLayout cart{};
@@ -104,34 +104,39 @@ bool validateCartridge(const cart::Cartridge* cartridge,
     cart.arm7Size = cartU32(*cartridge, kArm7SizeField);
 
     if (cart.arm9RomOffset < kHeaderSize || cart.arm7RomOffset < kHeaderSize) {
-        return false;
+        return CartridgeIssue::Layout;
     }
     const std::uint64_t cartSize = cartridge->size();
     if (static_cast<std::uint64_t>(cart.arm9RomOffset) + cart.arm9Size > cartSize ||
         static_cast<std::uint64_t>(cart.arm7RomOffset) + cart.arm7Size > cartSize) {
-        return false;
+        return CartridgeIssue::Layout;
     }
     if (!rangeWithin(cart.arm9Ram, cart.arm9Size, kMainRamStart, kMainRamEnd)) {
-        return false;
+        return CartridgeIssue::Layout;
     }
     const bool arm7RamOk =
         rangeWithin(cart.arm7Ram, cart.arm7Size, kMainRamStart, kMainRamEnd) ||
         rangeWithin(cart.arm7Ram, cart.arm7Size, kArm7WramStart, kArm7WramEnd);
     if (!arm7RamOk) {
-        return false;
+        return CartridgeIssue::Layout;
     }
     if (cart.arm9Entry < cart.arm9Ram ||
         cart.arm9Entry >= cart.arm9Ram + cart.arm9Size) {
-        return false;
+        return CartridgeIssue::Layout;
     }
     if (cart.arm7Entry < cart.arm7Ram ||
         cart.arm7Entry >= cart.arm7Ram + cart.arm7Size) {
-        return false;
+        return CartridgeIssue::Layout;
     }
     if (layout != nullptr) {
         *layout = cart;
     }
-    return true;
+    return CartridgeIssue::None;
+}
+
+bool validateCartridge(const cart::Cartridge* cartridge,
+                       CartLayout* layout) noexcept {
+    return validateCartridgeDetailed(cartridge, layout) == CartridgeIssue::None;
 }
 
 bool writeBytes(memory::MemoryBus& memory, cpu::CpuModel cpu,
@@ -261,6 +266,26 @@ void setupDirectCpu(cpu::Cpu& cpu, std::uint32_t entry, std::uint32_t systemSp,
 }
 
 }  // namespace
+
+const char* cartridgeIssueName(CartridgeIssue issue) noexcept {
+    switch (issue) {
+    case CartridgeIssue::None:
+        return "none";
+    case CartridgeIssue::Missing:
+        return "missing";
+    case CartridgeIssue::TooSmall:
+        return "too-small";
+    case CartridgeIssue::HeaderCrc:
+        return "header-crc";
+    case CartridgeIssue::Layout:
+        return "layout";
+    }
+    return "unknown-cartridge-issue";
+}
+
+CartridgeIssue validateCartridgeForBoot(const cart::Cartridge* cartridge) noexcept {
+    return validateCartridgeDetailed(cartridge, nullptr);
+}
 
 const char* bootModeName(BootMode mode) noexcept {
     switch (mode) {
