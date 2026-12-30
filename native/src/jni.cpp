@@ -1,149 +1,218 @@
-#include <android/bitmap.h>
 #include <jni.h>
 
-#include <array>
-#include <atomic>
+#include <android/bitmap.h>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <new>
 #include <string>
+#include <vector>
 
-#include "duet/audio/sound.h"
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "duet/system/machine.h"
+#include "duet/system/session.h"
 #include "duet/version.h"
 #include "duet/video/frame_buffer.h"
 
 namespace {
 
-using duet::audio::AudioSink;
-using duet::audio::StereoFrame;
-using duet::system::Machine;
-using duet::video::FrameBuffer;
-using duet::video::FrameSink;
+using duet::system::BootError;
+using duet::system::BootMode;
+using duet::system::BootStage;
+using duet::system::EmulatorSession;
+using duet::system::SessionError;
 
-// Power-of-two stereo frame ring drained by the Android audio thread. 16384
-// frames is about half a second at the 32728 Hz hardware output grid, leaving
-// plenty of slack for scheduling jitter without unbounded latency.
-constexpr std::uint32_t kAudioRingFrames = 1u << 14u;
-constexpr std::uint32_t kAudioRingMask = kAudioRingFrames - 1u;
-
-// Serialises nativeReadAudio() against session creation/destruction so the
-// audio thread can never dereference a freed AndroidFrameSession. The
-// emulation thread's onAudioFrame() path does not take this lock; the sample
-// ring itself is lock-free.
+// One session owns one Machine and one worker thread. The JNI layer keeps a
+// single process-wide native session (the activity enforces one loaded game
+// at a time) and serialises handle lookup against destroy/read/copy calls so
+// the audio and UI threads can never dereference freed native memory. The
+// emulation worker itself never takes this mutex.
 std::mutex gSessionMutex;
 
-// The core stores pixels as host uint32_t 0xAARRGGBB (bytes B,G,R,A on a
-// little-endian device). Android's ARGB_8888 Bitmap expects bytes R,G,B,A, so
-// the adapter swaps the red and blue channels while copying once into the
-// locked bitmap memory. No intermediate frame buffer is allocated.
-constexpr std::uint32_t swapRedBlue(std::uint32_t argb) noexcept {
-    return (argb & 0xFF00FF00u) |
-           ((argb & 0x00FF0000u) >> 16) |
-           ((argb & 0x000000FFu) << 16);
-}
+struct NativeSession {
+    EmulatorSession* session = nullptr;
+    // ROM storage: an mmap of the SAF file descriptor when possible,
+    // otherwise a single heap copy used as fallback. The session's cartridge
+    // is a non-owning view over this storage.
+    void* romMapping = nullptr;
+    std::size_t romMappingSize = 0u;
+    std::vector<std::uint8_t> romStorage;
 
-// Owns one emulated machine for the Android frontend. It is both the frame
-// sink and the presentation driver: Machine renders a completed frame into
-// its reused FrameBuffer at VBlank, calls onFrame(), and this adapter copies
-// that frame into the locked Android Bitmap supplied by the caller. It is
-// also the audio sink: onAudioFrame() pushes stereo samples into a lock-free
-// single-producer/single-consumer ring and the Java audio thread drains it
-// into AudioTrack, so the emulation thread never blocks or allocates for
-// audio.
-class AndroidFrameSession final : public FrameSink, public AudioSink {
-public:
-    AndroidFrameSession() {
-        machine_.setFrameSink(this);
-        machine_.setAudioSink(this);
-    }
+    ~NativeSession() { releaseRomStorage(); }
 
-    ~AndroidFrameSession() override {
-        machine_.setAudioSink(nullptr);
-        machine_.setFrameSink(nullptr);
-    }
-
-    void onAudioFrame(const StereoFrame& frame) override {
-        const std::uint32_t write =
-            writeIndex_.load(std::memory_order_relaxed);
-        const std::uint32_t read =
-            readIndex_.load(std::memory_order_acquire);
-        if (write - read >= kAudioRingFrames) {
-            droppedFrames_.fetch_add(1u, std::memory_order_relaxed);
-            return;
+    void releaseRomStorage() noexcept {
+        if (romMapping != nullptr) {
+            munmap(romMapping, romMappingSize);
+            romMapping = nullptr;
+            romMappingSize = 0u;
         }
-        ring_[write & kAudioRingMask] = frame;
-        writeIndex_.store(write + 1u, std::memory_order_release);
+        romStorage.clear();
+        romStorage.shrink_to_fit();
     }
-
-    // Drains up to maxFrames stereo frames as interleaved L,R 16-bit samples.
-    // Called from the Java audio thread only; returns the frame count copied.
-    std::uint32_t drainAudio(std::int16_t* destination,
-                             std::uint32_t maxFrames) noexcept {
-        if (destination == nullptr || maxFrames == 0u) {
-            return 0u;
-        }
-        std::uint32_t read = readIndex_.load(std::memory_order_relaxed);
-        const std::uint32_t write =
-            writeIndex_.load(std::memory_order_acquire);
-        std::uint32_t count = 0u;
-        while (read != write && count < maxFrames) {
-            const StereoFrame& frame = ring_[read & kAudioRingMask];
-            destination[count * 2u] = frame.left;
-            destination[count * 2u + 1u] = frame.right;
-            ++read;
-            ++count;
-        }
-        readIndex_.store(read, std::memory_order_release);
-        return count;
-    }
-
-    void onFrame(const FrameBuffer& frame) override {
-        if (destination_ == nullptr || stride_ < FrameBuffer::kWidth) {
-            return;
-        }
-        const FrameBuffer::Pixel* source = frame.data();
-        for (std::uint32_t y = 0u; y < FrameBuffer::kHeight; ++y) {
-            std::uint32_t* row = destination_ +
-                static_cast<std::size_t>(y) * stride_;
-            const FrameBuffer::Pixel* sourceRow = source +
-                static_cast<std::size_t>(y) * FrameBuffer::kWidth;
-            for (std::uint32_t x = 0u; x < FrameBuffer::kWidth; ++x) {
-                row[x] = swapRedBlue(sourceRow[x]);
-            }
-        }
-        delivered_ = true;
-    }
-
-    // Runs exactly one emulated frame and copies the completed frame into
-    // the caller's locked bitmap memory. Returns true if a frame was
-    // delivered during the run.
-    bool present(void* pixels, std::uint32_t stridePixels) noexcept {
-        destination_ = static_cast<std::uint32_t*>(pixels);
-        stride_ = stridePixels;
-        delivered_ = false;
-        machine_.runMasterCycles(Machine::kDisplayFrameCycles);
-        destination_ = nullptr;
-        stride_ = 0u;
-        return delivered_;
-    }
-
-private:
-    Machine machine_;
-    std::uint32_t* destination_ = nullptr;
-    std::uint32_t stride_ = 0u;
-    bool delivered_ = false;
-
-    std::array<StereoFrame, kAudioRingFrames> ring_{};
-    std::atomic<std::uint32_t> writeIndex_{0u};
-    std::atomic<std::uint32_t> readIndex_{0u};
-    std::atomic<std::uint32_t> droppedFrames_{0u};
 };
 
-// The frontend owns one session at a time; nativeReadAudio() only drains the
-// session that is currently registered.
-AndroidFrameSession* gSession = nullptr;
+NativeSession* gSession = nullptr;
+
+NativeSession* lookup(jlong handle) noexcept {
+    NativeSession* native = reinterpret_cast<NativeSession*>(handle);
+    if (native == nullptr || native != gSession) {
+        return nullptr;
+    }
+    return native;
+}
+
+SessionError loadRomFromFd(NativeSession& native, int fd) noexcept {
+    EmulatorSession* session = native.session;
+    if (session == nullptr) return SessionError::IoError;
+    if (session->state() != EmulatorSession::State::Idle) return SessionError::Busy;
+    if (fd < 0) return SessionError::IoError;
+
+    struct stat st{};
+    const bool regular =
+        fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    if (regular) {
+        const std::uint64_t size = static_cast<std::uint64_t>(st.st_size);
+        if (size > 0x20000000ull) return SessionError::TooLarge;
+        void* mapping = mmap(nullptr, static_cast<std::size_t>(size),
+                             PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapping != MAP_FAILED) {
+            const SessionError error = session->loadRom(
+                static_cast<const std::uint8_t*>(mapping),
+                static_cast<std::size_t>(size));
+            if (error != SessionError::None) {
+                munmap(mapping, static_cast<std::size_t>(size));
+                return error;
+            }
+            native.releaseRomStorage();
+            native.romMapping = mapping;
+            native.romMappingSize = static_cast<std::size_t>(size);
+            return SessionError::None;
+        }
+    }
+
+    // Fallback for providers that cannot be mapped: read once into an owned
+    // buffer. The view is only created after validation succeeds.
+    std::vector<std::uint8_t> data;
+    constexpr std::size_t kMaxRomBytes = 0x20000000u;
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        // Non-seekable descriptor: read from the current position.
+    }
+    std::uint8_t chunk[65536];
+    while (true) {
+        const ssize_t got = read(fd, chunk, sizeof(chunk));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return SessionError::IoError;
+        }
+        if (got == 0) break;
+        if (data.size() + static_cast<std::size_t>(got) > kMaxRomBytes) {
+            return SessionError::TooLarge;
+        }
+        data.insert(data.end(), chunk, chunk + got);
+    }
+    if (data.empty()) return SessionError::EmptyData;
+
+    // Validate once before replacing the previous owned storage. The session
+    // is Idle here (enforced by loadRom), so the temporary view into `data`
+    // is never observed by a worker.
+    SessionError error = session->loadRom(data.data(), data.size());
+    if (error != SessionError::None) return error;
+    native.releaseRomStorage();
+    native.romStorage = std::move(data);
+    // Vector move keeps the buffer address; repoint the view explicitly at the
+    // owned storage before the local vector leaves scope.
+    error = session->loadRom(native.romStorage.data(), native.romStorage.size());
+    if (error != SessionError::None) {
+        session->clearRom();
+        native.romStorage.clear();
+        native.romStorage.shrink_to_fit();
+    }
+    return error;
+}
+
+bool readAllFromFd(int fd, std::size_t maxBytes, std::vector<std::uint8_t>& out,
+                   SessionError& error) noexcept {
+    out.clear();
+    error = SessionError::None;
+    if (fd < 0) {
+        error = SessionError::IoError;
+        return false;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+        const std::uint64_t size = static_cast<std::uint64_t>(st.st_size);
+        if (size > maxBytes) {
+            error = SessionError::TooLarge;
+            return false;
+        }
+        out.resize(static_cast<std::size_t>(size));
+        std::size_t done = 0u;
+        while (done < out.size()) {
+            const ssize_t got = pread(fd, out.data() + done,
+                                      out.size() - done,
+                                      static_cast<off_t>(done));
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                out.clear();
+                error = SessionError::IoError;
+                return false;
+            }
+            if (got == 0) break;
+            done += static_cast<std::size_t>(got);
+        }
+        out.resize(done);
+        return true;
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        // Non-seekable descriptor: read from the current position.
+    }
+    std::uint8_t chunk[16384];
+    while (true) {
+        const ssize_t got = read(fd, chunk, sizeof(chunk));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            out.clear();
+            error = SessionError::IoError;
+            return false;
+        }
+        if (got == 0) break;
+        if (out.size() + static_cast<std::size_t>(got) > maxBytes) {
+            out.clear();
+            error = SessionError::TooLarge;
+            return false;
+        }
+        out.insert(out.end(), chunk, chunk + got);
+    }
+    return true;
+}
+
+SessionError loadBinaryFromFd(EmulatorSession& session, int fd,
+                              std::size_t expectedSize,
+                              SessionError wrongSizeError) noexcept {
+    if (fd < 0) return SessionError::IoError;
+    std::vector<std::uint8_t> data;
+    SessionError readError = SessionError::None;
+    if (!readAllFromFd(fd, expectedSize, data, readError)) {
+        return readError == SessionError::TooLarge ? wrongSizeError : readError;
+    }
+    if (data.size() != expectedSize) return wrongSizeError;
+    switch (wrongSizeError) {
+    case SessionError::FirmwareWrongSize:
+        return session.loadFirmware(data.data(), data.size());
+    case SessionError::Bios7WrongSize:
+        return session.loadArm7Bios(data.data(), data.size());
+    case SessionError::Bios9WrongSize:
+        return session.loadArm9Bios(data.data(), data.size());
+    default:
+        return SessionError::IoError;
+    }
+}
 
 }  // namespace
 
@@ -153,58 +222,205 @@ Java_dev_duet_emulator_MainActivity_nativeVersion(JNIEnv* env, jobject /* activi
     return env->NewStringUTF(value.c_str());
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_duet_emulator_MainActivity_nativeErrorName(JNIEnv* env,
+                                                    jobject /* activity */,
+                                                    jint code) {
+    const char* name = duet::system::sessionErrorName(
+        static_cast<SessionError>(code));
+    return env->NewStringUTF(name);
+}
+
 extern "C" JNIEXPORT jlong JNICALL
-Java_dev_duet_emulator_MainActivity_nativeCreateFrameSession(
+Java_dev_duet_emulator_MainActivity_nativeCreateSession(
     JNIEnv* /* env */, jobject /* activity */) {
-    AndroidFrameSession* session = new (std::nothrow) AndroidFrameSession();
-    if (session != nullptr) {
-        std::lock_guard<std::mutex> lock(gSessionMutex);
-        gSession = session;
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    if (gSession != nullptr) {
+        return 0;
     }
-    return reinterpret_cast<jlong>(session);
+    NativeSession* native = new (std::nothrow) NativeSession();
+    if (native == nullptr) {
+        return 0;
+    }
+    native->session = new (std::nothrow) EmulatorSession();
+    if (native->session == nullptr) {
+        delete native;
+        return 0;
+    }
+    gSession = native;
+    return reinterpret_cast<jlong>(native);
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_dev_duet_emulator_MainActivity_nativeDestroyFrameSession(
+Java_dev_duet_emulator_MainActivity_nativeDestroySession(
     JNIEnv* /* env */, jobject /* activity */, jlong handle) {
-    AndroidFrameSession* session = reinterpret_cast<AndroidFrameSession*>(handle);
-    if (session == nullptr) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) {
         return;
     }
-    // Wait for any in-flight nativeReadAudio() to finish before deleting.
+    gSession = nullptr;
+    delete native->session;   // stops/joins the worker and detaches sinks
+    native->session = nullptr;
+    delete native;            // unmaps ROM after no worker can read it
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeLoadRom(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle, jint fd) {
     std::lock_guard<std::mutex> lock(gSessionMutex);
-    if (gSession == session) {
-        gSession = nullptr;
-    }
-    delete session;
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return static_cast<jint>(SessionError::IoError);
+    return static_cast<jint>(loadRomFromFd(*native, fd));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeLoadFirmware(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle, jint fd) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return static_cast<jint>(SessionError::IoError);
+    return static_cast<jint>(loadBinaryFromFd(
+        *native->session, fd, duet::firmware::kImageSize,
+        SessionError::FirmwareWrongSize));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeLoadBios7(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle, jint fd) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return static_cast<jint>(SessionError::IoError);
+    return static_cast<jint>(loadBinaryFromFd(
+        *native->session, fd, duet::memory::MemoryBus::kArm7BiosSize,
+        SessionError::Bios7WrongSize));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeLoadBios9(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle, jint fd) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return static_cast<jint>(SessionError::IoError);
+    return static_cast<jint>(loadBinaryFromFd(
+        *native->session, fd, duet::memory::MemoryBus::kArm9BiosSize,
+        SessionError::Bios9WrongSize));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeAssetMask(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return 0;
+    const EmulatorSession& session = *native->session;
+    jint mask = 0;
+    if (session.hasRom()) mask |= 1;
+    if (session.hasFirmware()) mask |= 2;
+    if (session.hasArm7Bios()) mask |= 4;
+    if (session.hasArm9Bios()) mask |= 8;
+    return mask;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeCheckBoot(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle,
+    jboolean firmwareBoot) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return static_cast<jint>(SessionError::BootFailed);
+    return static_cast<jint>(native->session->checkBoot(
+        firmwareBoot ? BootMode::Firmware : BootMode::Direct));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeStart(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle,
+    jboolean firmwareBoot) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return static_cast<jint>(SessionError::BootFailed);
+    return static_cast<jint>(native->session->start(
+        firmwareBoot ? BootMode::Firmware : BootMode::Direct));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativePause(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return static_cast<jint>(SessionError::NotRunning);
+    return static_cast<jint>(native->session->pause());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeResume(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return static_cast<jint>(SessionError::NotRunning);
+    return static_cast<jint>(native->session->resume());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeStop(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return static_cast<jint>(SessionError::None);
+    return static_cast<jint>(native->session->stop());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeState(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return 0;
+    return static_cast<jint>(native->session->state());
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_duet_emulator_MainActivity_nativeFrameSequence(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return 0;
+    return static_cast<jlong>(native->session->frameSequence());
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_dev_duet_emulator_MainActivity_nativePresentFrame(
-    JNIEnv* env, jobject /* activity */, jlong handle, jobject bitmap) {
-    AndroidFrameSession* session = reinterpret_cast<AndroidFrameSession*>(handle);
-    if (session == nullptr || bitmap == nullptr) {
-        return JNI_FALSE;
-    }
+Java_dev_duet_emulator_MainActivity_nativeCopyFrame(
+    JNIEnv* env, jobject /* activity */, jlong handle, jint engine,
+    jobject bitmap) {
+    if (bitmap == nullptr) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return JNI_FALSE;
 
     AndroidBitmapInfo info{};
-    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
+    if (AndroidBitmap_getInfo(env, bitmap, &info) !=
+        ANDROID_BITMAP_RESULT_SUCCESS) {
         return JNI_FALSE;
     }
     if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
-        info.width != FrameBuffer::kWidth ||
-        info.height != FrameBuffer::kHeight ||
+        info.width != duet::video::FrameBuffer::kWidth ||
+        info.height != duet::video::FrameBuffer::kHeight ||
         (info.stride % 4u) != 0u) {
         return JNI_FALSE;
     }
-
     void* pixels = nullptr;
-    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS ||
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) !=
+            ANDROID_BITMAP_RESULT_SUCCESS ||
         pixels == nullptr) {
         return JNI_FALSE;
     }
-
-    const bool delivered = session->present(pixels, info.stride / 4u);
+    const unsigned selected =
+        engine == static_cast<jint>(duet::video::Renderer::kEngineB)
+            ? duet::video::Renderer::kEngineB
+            : duet::video::Renderer::kEngineA;
+    const bool delivered = native->session->copyFrame(
+        selected, static_cast<std::uint32_t*>(pixels), info.stride / 4u, true);
     AndroidBitmap_unlockPixels(env, bitmap);
     return delivered ? JNI_TRUE : JNI_FALSE;
 }
@@ -213,34 +429,124 @@ extern "C" JNIEXPORT jint JNICALL
 Java_dev_duet_emulator_MainActivity_nativeReadAudio(
     JNIEnv* env, jobject /* activity */, jlong handle, jshortArray buffer,
     jint maxFrames) {
-    AndroidFrameSession* session = reinterpret_cast<AndroidFrameSession*>(handle);
-    if (session == nullptr || buffer == nullptr || maxFrames <= 0) {
-        return 0;
-    }
+    if (buffer == nullptr || maxFrames <= 0) return 0;
     const jsize length = env->GetArrayLength(buffer);
-    if (length < 2) {
-        return 0;
-    }
+    if (length < 2) return 0;
     jint frames = maxFrames;
-    if (frames > length / 2) {
-        frames = length / 2;
-    }
+    if (frames > length / 2) frames = length / 2;
+
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return 0;
+
     jshort* destination = env->GetShortArrayElements(buffer, nullptr);
-    if (destination == nullptr) {
-        return 0;
-    }
-    std::uint32_t copied = 0u;
-    {
-        // If the session has already been destroyed (or replaced), return
-        // silence instead of touching freed memory.
-        std::lock_guard<std::mutex> lock(gSessionMutex);
-        if (gSession == session) {
-            copied = session->drainAudio(
-                reinterpret_cast<std::int16_t*>(destination),
-                static_cast<std::uint32_t>(frames));
-        }
-    }
+    if (destination == nullptr) return 0;
+    const std::uint32_t copied = native->session->drainAudio(
+        reinterpret_cast<std::int16_t*>(destination),
+        static_cast<std::uint32_t>(frames));
     env->ReleaseShortArrayElements(buffer, destination, 0);
     return static_cast<jint>(copied);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_dev_duet_emulator_MainActivity_nativeClearAudio(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native != nullptr) {
+        native->session->clearAudio();
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeDroppedAudioFrames(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return 0;
+    return static_cast<jint>(native->session->droppedAudioFrames());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_duet_emulator_MainActivity_nativeSetButtons(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle, jint pressedMask) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native != nullptr) {
+        native->session->setButtons(static_cast<std::uint16_t>(pressedMask & 0x03FF));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_duet_emulator_MainActivity_nativeSetTouch(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle, jboolean active,
+    jint x, jint y) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native != nullptr) {
+        const std::uint16_t clampedX = static_cast<std::uint16_t>(
+            x < 0 ? 0 : (x > 255 ? 255 : x));
+        const std::uint16_t clampedY = static_cast<std::uint16_t>(
+            y < 0 ? 0 : (y > 191 ? 191 : y));
+        native->session->setTouch(active == JNI_TRUE, clampedX, clampedY);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_duet_emulator_MainActivity_nativeReleaseInputs(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native != nullptr) {
+        native->session->releaseInputs();
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeKeyInput(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return 0x03FF;
+    return static_cast<jint>(native->session->keyInput());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeFirmwareError(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return 0;
+    return static_cast<jint>(native->session->lastFirmwareError());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_duet_emulator_MainActivity_nativeBootStageName(
+    JNIEnv* env, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    const BootStage stage = native != nullptr
+        ? native->session->bootStage() : BootStage::Idle;
+    return env->NewStringUTF(duet::system::bootStageName(stage));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_duet_emulator_MainActivity_nativeBootErrorName(
+    JNIEnv* env, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    const BootError error = native != nullptr
+        ? native->session->bootError() : BootError::None;
+    return env->NewStringUTF(duet::system::bootErrorName(error));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_duet_emulator_MainActivity_nativeFirmwareErrorName(
+    JNIEnv* env, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    const duet::firmware::FirmwareError error = native != nullptr
+        ? native->session->lastFirmwareError()
+        : duet::firmware::FirmwareError::MissingImage;
+    return env->NewStringUTF(duet::firmware::firmwareErrorName(error));
+}

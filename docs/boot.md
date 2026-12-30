@@ -100,6 +100,8 @@ Implemented in `MemoryBus`. Reset value is 0 (protection disabled; M2 behavior i
 
 Host entry points are `Machine::bootFirmware()` and `Machine::bootDirect()`; `BootController` records the last attempt. `Machine::reset()` clears POSTFLG and the diagnostics state.
 
+`validateCartridgeForBoot()` and `CartridgeIssue` (`missing`, `too-small`, `header-crc`, `layout`) expose the same cartridge checks before boot. `duet::system::EmulatorSession` uses them in `loadRom()` and `checkBoot()` so a bad or unsupported ROM is rejected before any machine change; its firmware boot requires firmware and both BIOS images (a loaded ROM is optional but validated when present) and its direct boot requires firmware and a validated ROM, matching the machine paths above. The Android loader calls `checkBoot()` to gate Start and reports the boot stage/error plus firmware validation detail after failures. See [docs/execution.md](execution.md) and [docs/android.md](android.md).
+
 ### Firmware boot
 
 `bootFirmware()` follows the documented DS startup handoff:
@@ -146,5 +148,7 @@ New hardware in this milestone is limited to what boot requires: the firmware fl
 - POSTFLG bit rules and execution-PC gating; BIOSPROT lock and read restrictions; real `Cpu::step()` execution driving both;
 - firmware boot diagnostics, BIOS/cartridge validation, reset state, and deterministic repeated boot;
 - direct-boot diagnostics, every cartridge validation rejection, the full RAM/CP15/register state, handoff execution of both CPUs on the shared timeline, repeated boot, non-default user-settings area, and ARM7 binaries loaded into main RAM.
+
+`duet_session_tests` also covers the shared `validateCartridgeForBoot()`/session loading path with synthetic ROMs, firmware, and BIOS images, including boot validation for both modes.
 
 All tests are synthetic; passing them demonstrates boot plumbing and documented state setup, not compatibility with any commercial firmware or game.

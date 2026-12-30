@@ -10,3 +10,4 @@ The project's clean-room and dependency rules still apply to all development:
 2. **No proprietary material.** Never commit or link Nintendo BIOS, firmware, commercial ROMs, encryption keys, or unauthorized test-ROM binaries.
 3. **Be honest about validation.** State what was built and tested, on which device/toolchain, and what remains unverified.
 4. **Licensing.** New dependencies require a license check and maintainer approval.
+5. **Release notes.** Every milestone merge and release follows the two-layer convention in [docs/releasing.md](docs/releasing.md): a plain-language user summary (`### Highlights`) first, technical detail separate, and no overstated compatibility claims.
