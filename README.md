@@ -148,6 +148,8 @@ Public GitHub Releases provide debug-signed APKs during the `0.x` phase. Release
 
 Duet does not include Nintendo BIOS, firmware, or commercial game files. Users must supply any system files and games they are legally entitled to use. Do not attach or link such files in issues, discussions, or release artifacts.
 
+Keep game files outside the repository. A convenient local stash is a sibling folder next to the checkout (for example `..\DuetRoms`, created outside Git); `.gitignore` also excludes `roms/` and the extensions `*.nds`, `*.srl`, `*.dsi`, and `*.ids`, so ROM files stay untracked wherever they are placed. On Android, the loader's **ROM folder (optional)** row lets you pick a folder on the device (for example shared storage where you synced or pushed your ROMs). After that, the ROM **Choose** button lists the `.nds`/`.srl`/`.dsi`/`.ids` files in that folder and loads the one you pick in place, without copying it into the project. Android cannot open a Windows path directly, so sync or copy the ROMs to the device first. See [docs/android.md](docs/android.md).
+
 ## Maintenance
 
 Duet is independently maintained and does not accept outside contributions or pull requests; see [CONTRIBUTING.md](CONTRIBUTING.md). Research references and verified findings are kept in [PROJECT_REPORT.md](PROJECT_REPORT.md).

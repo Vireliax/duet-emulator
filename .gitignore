@@ -40,3 +40,10 @@ dist/
 
 # Native build output
 native/build/
+
+# Personal ROMs (never commit game files; keep them outside the repository)
+roms/
+*.nds
+*.srl
+*.dsi
+*.ids
