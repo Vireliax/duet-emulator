@@ -30,7 +30,7 @@ namespace duet::cart {
 //   0x040001B4 Seed1 low   32-bit per CPU
 //   0x040001B8 Seed0 high  16-bit per CPU (bits 0-6 stored)
 //   0x040001BA Seed1 high  16-bit per CPU (bits 0-6 stored)
-//   0x04000204 EXMEMCNT    16-bit both CPUs (shared upper bits, local low 6)
+//   0x04000204 EXMEMCNT    16-bit both CPUs (shared upper bits, local low 7 bits)
 //   0x04100010 Data port   32-bit per CPU view
 //
 // Unencrypted command decoding is implemented for 9F (HIGH-Z), 00 (header

@@ -306,6 +306,9 @@ void GameCardController::onOwnerChanged() noexcept {
     for (unsigned slot = 0u; slot < kSlotCount; ++slot) {
         cancelSpi(slot);
     }
+    // Release any chip select held between bytes as well as any selection
+    // tied to a cancelled in-progress byte.
+    deselectBackup();
 }
 
 std::uint16_t GameCardController::readAuxSpiCnt(unsigned slot) const noexcept {
@@ -328,10 +331,17 @@ void GameCardController::writeAuxSpiCnt(unsigned slot,
     // Disabling the slot or leaving SPI mode cancels an SPI transfer and
     // releases a chip select held from an earlier transfer. Only the CPU
     // that currently owns the card can affect the shared bus.
-    if (slotOwnsCard(slot) &&
-        ((stored & 0x8000u) == 0u || (stored & 0x2000u) == 0u)) {
-        s.spiBusy = false;
-        if (spiSelected_) {
+    if (slotOwnsCard(slot)) {
+        if ((stored & 0x8000u) == 0u || (stored & 0x2000u) == 0u) {
+            s.spiBusy = false;
+            if (spiSelected_) {
+                deselectBackup();
+            }
+        } else if (!s.spiBusy && (stored & 0x0040u) == 0u &&
+                   spiSelected_) {
+            // Clearing CS hold while no byte is in progress releases the
+            // device immediately; an in-progress byte releases it on
+            // completion in finishSpi().
             deselectBackup();
         }
     }

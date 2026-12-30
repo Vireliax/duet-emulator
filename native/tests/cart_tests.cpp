@@ -1412,16 +1412,41 @@ void testSpiTransport() {
     DUET_CHECK(h.cart.backup.selectLog.size() == 1u);  // stays selected
     DUET_CHECK(h.cart.backup.transfers.size() == 2u);
     h.gc.writeAuxSpiCnt(0u, 0xA000u);  // hold cleared while idle
-    DUET_CHECK(h.cart.backup.selected);
+    DUET_CHECK(!h.cart.backup.selected);
+    DUET_CHECK(h.cart.backup.selectLog.size() == 2u);
+    DUET_CHECK(h.cart.backup.selectLog[1] == false);
     h.gc.writeAuxSpiData(0u, 0x33u);
     h.runTo(h.now + 63u);
     DUET_CHECK(h.gc.spiBusy(0u));
     h.tick();
     DUET_CHECK(!h.gc.spiBusy(0u));
     DUET_CHECK(!h.cart.backup.selected);
+    DUET_CHECK(h.cart.backup.selectLog.size() == 4u);
+    DUET_CHECK(h.cart.backup.selectLog[2] == true);
+    DUET_CHECK(h.cart.backup.selectLog[3] == false);
+    DUET_CHECK(h.cart.backup.transfers.size() == 3u);
+
+    // Clearing CS hold while a byte is in progress does not cancel the byte;
+    // the device is deselected when that byte completes.
+    resetController(h);
+    h.cart.backup.selectLog.clear();
+    h.cart.backup.transfers.clear();
+    h.gc.writeAuxSpiCnt(0u, 0xA040u);
+    h.gc.writeAuxSpiData(0u, 0x11u);
+    h.runTo(64u);
+    DUET_CHECK(h.cart.backup.selected);
+    h.gc.writeAuxSpiData(0u, 0x22u);
+    DUET_CHECK(h.gc.spiBusy(0u));
+    h.gc.writeAuxSpiCnt(0u, 0xA000u);  // clear hold while byte is busy
+    DUET_CHECK(h.gc.spiBusy(0u));
+    DUET_CHECK(h.cart.backup.selected);
+    h.runTo(128u);
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    DUET_CHECK(!h.cart.backup.selected);
+    DUET_CHECK(h.cart.backup.transfers.size() == 2u);
+    DUET_CHECK(h.cart.backup.transfers[1] == 0x22u);
     DUET_CHECK(h.cart.backup.selectLog.size() == 2u);
     DUET_CHECK(h.cart.backup.selectLog[1] == false);
-    DUET_CHECK(h.cart.backup.transfers.size() == 3u);
 
     // Writing data while an SPI byte is busy is ignored.
     resetController(h);
@@ -1493,6 +1518,40 @@ void testSpiTransport() {
     DUET_CHECK(h.events.empty());
     h.runTo(h.now + 500u);
     DUET_CHECK(h.cart.backup.transfers.size() == 1u);
+
+    // Ownership change with a held chip select idle deselects it immediately
+    // without raising IRQ 19 or transferring a byte.
+    resetController(h);
+    h.cart.backup.selectLog.clear();
+    h.cart.backup.transfers.clear();
+    h.gc.writeAuxSpiCnt(0u, 0xA040u);
+    h.gc.writeAuxSpiData(0u, 0x11u);
+    h.runTo(64u);
+    DUET_CHECK(h.cart.backup.selected);
+    DUET_CHECK(!h.gc.spiBusy(0u));
+    h.gc.writeExmemCnt(0u, 0x0800u);
+    DUET_CHECK(!h.cart.backup.selected);
+    DUET_CHECK(h.cart.backup.selectLog.size() == 2u);
+    DUET_CHECK(h.cart.backup.selectLog[1] == false);
+    DUET_CHECK(h.events.empty());
+    h.runTo(h.now + 500u);
+    DUET_CHECK(h.cart.backup.transfers.size() == 1u);
+
+    // Clearing CS hold on the non-owning CPU is stored privately and does
+    // not release the owning CPU's held chip select.
+    resetController(h);
+    h.cart.backup.selectLog.clear();
+    h.cart.backup.transfers.clear();
+    h.gc.writeAuxSpiCnt(0u, 0xA040u);
+    h.gc.writeAuxSpiData(0u, 0x11u);
+    h.runTo(64u);
+    DUET_CHECK(h.cart.backup.selected);
+    h.gc.writeAuxSpiCnt(1u, 0xA000u);  // ARM7 does not own the card
+    DUET_CHECK(h.cart.backup.selected);
+    DUET_CHECK((h.gc.readAuxSpiCnt(1u) & 0x0040u) == 0u);
+    DUET_CHECK((h.gc.readAuxSpiCnt(0u) & 0x0040u) != 0u);
+    h.gc.writeAuxSpiCnt(0u, 0xA000u);  // owner releases it
+    DUET_CHECK(!h.cart.backup.selected);
 
     // Non-owner writes to AUXSPIDATA are ignored; the owner can transfer.
     resetController(h);
