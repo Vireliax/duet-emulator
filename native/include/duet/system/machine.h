@@ -4,11 +4,14 @@
 
 #include "duet/audio/sound.h"
 #include "duet/cpu/cpu.h"
+#include "duet/firmware/firmware.h"
 #include "duet/memory/memory_bus.h"
+#include "duet/system/boot.h"
 #include "duet/system/dma.h"
 #include "duet/system/interrupt_controller.h"
 #include "duet/system/ipc.h"
 #include "duet/system/keypad.h"
+#include "duet/system/spi.h"
 #include "duet/system/system_bus.h"
 #include "duet/system/timers.h"
 #include "duet/video/display.h"
@@ -78,10 +81,12 @@ public:
     Machine& operator=(Machine&&) = delete;
 
     // Resets both CPUs, interrupt controllers, timer banks, DMA controllers,
-    // IPC state, keypad input and KEYCNT, WRAMCNT, the Game Card controller
-    // registers/protocol state, and the master clock. Main RAM, WRAM backing
-    // contents, host-uploaded BIOS images, attachments, the mounted cartridge
-    // and a loaded user key table are retained.
+    // IPC state, keypad input and KEYCNT, WRAMCNT, BIOSPROT, the Game Card
+    // controller registers/protocol state, the SPI host and flash protocol
+    // state, POSTFLG and boot diagnostics, and the master clock. Main RAM,
+    // WRAM backing contents, host-uploaded BIOS images, the loaded firmware
+    // image (including guest flash writes), attachments, the mounted
+    // cartridge and a loaded user key table are retained.
     void reset();
 
     cpu::Cpu& arm9() noexcept { return arm9_; }
@@ -139,6 +144,19 @@ public:
     cart::GameCardController& gameCard() noexcept { return gameCard_; }
     const cart::GameCardController& gameCard() const noexcept { return gameCard_; }
 
+    firmware::Firmware& firmware() noexcept { return firmware_; }
+    const firmware::Firmware& firmware() const noexcept { return firmware_; }
+
+    SpiController& spi() noexcept { return spi_; }
+    const SpiController& spi() const noexcept { return spi_; }
+
+    BootController& boot() noexcept { return boot_; }
+    const BootController& boot() const noexcept { return boot_; }
+
+    // Boot controller convenience wrappers.
+    bool bootFirmware() { return boot_.bootFirmware(*this); }
+    bool bootDirect() { return boot_.bootDirect(*this); }
+
     // Registers a non-owning audio sink. Passing nullptr disables delivery.
     // The sink is retained across reset().
     void setAudioSink(audio::AudioSink* sink) noexcept { audio_.setSink(sink); }
@@ -178,6 +196,9 @@ private:
     Keypad keypad_;
     audio::SoundUnit audio_;
     cart::GameCardController gameCard_;
+    firmware::Firmware firmware_;
+    SpiController spi_;
+    BootController boot_;
     SystemBus bus_;
     std::uint64_t masterCycles_ = 0u;
 };

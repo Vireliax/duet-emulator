@@ -29,6 +29,10 @@ bool readArm7SoundMemory(void* context, std::uint32_t address,
                                                      address, value);
 }
 
+void raiseSpiIrq(void* context) noexcept {
+    static_cast<InterruptController*>(context)->raise(1u << 23);
+}
+
 }  // namespace
 
 Machine::Machine()
@@ -39,9 +43,12 @@ Machine::Machine()
       arm9Dma_(cpu::CpuModel::Arm946eS),
       arm7Dma_(cpu::CpuModel::Arm7Tdmi),
       gameCard_(),
+      firmware_(),
+      spi_(),
+      boot_(),
       bus_(memory_, videoMemory_, display_, arm9Interrupts_, arm7Interrupts_,
            arm9Timers_, arm7Timers_, keypad_, arm9Dma_, arm7Dma_, ipc_, audio_,
-           gameCard_) {
+           gameCard_, spi_, boot_) {
     display_.attachIrqSinks(&raiseDisplayIrq, &arm9Interrupts_, &raiseDisplayIrq,
                             &arm7Interrupts_);
     arm9Interrupts_.attach(&arm9_);
@@ -58,6 +65,8 @@ Machine::Machine()
     keypad_.attach(cpu::CpuModel::Arm7Tdmi, &arm7Interrupts_);
     audio_.attachMemory(&readArm7SoundMemory, &bus_);
     gameCard_.attachIrq(&raiseGameCardIrq, this);
+    spi_.attachFirmware(&firmware_);
+    spi_.attachIrq(&raiseSpiIrq, &arm7Interrupts_);
     reset();
 }
 
@@ -77,6 +86,8 @@ void Machine::reset() {
     videoMemory_.reset();
     audio_.reset();
     gameCard_.reset();
+    spi_.reset();
+    boot_.reset();
     masterCycles_ = 0u;
 }
 
@@ -138,6 +149,7 @@ void Machine::stepMasterCycle() {
     // data is ready, repeat-mode cartridge DMA channels are (re)started; the
     // existing DMA controller still owns all priorities and scheduling.
     gameCard_.tick(cycle);
+    spi_.tick(cycle);
     if (gameCard_.dataReady(cart::GameCardController::kArm9Slot)) {
         arm9Dma_.trigger(DmaController::Trigger::DsCartridge, cycle);
     }

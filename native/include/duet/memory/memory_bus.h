@@ -26,6 +26,18 @@ namespace duet::memory {
 // than return zeros). Loaded BIOS memory is readable and fetchable; guest
 // writes are ignored.
 //
+// ARM7 BIOS read protection (controlled through BIOSPROT at 0x04000308):
+// when the register is zero (reset value) protection is disabled and, as in
+// earlier milestones, the loaded ARM7 BIOS is readable by ARM7. The first
+// nonzero write locks the register to (value & ~1); later writes are ignored.
+// While the locked value is nonzero, ARM7 reads/fetches below 0x4000 return
+// 0xFF bytes unless ARM7 is executing inside the BIOS. Code executing below
+// [BIOSPROT] can read the whole BIOS; code executing at or above it can read
+// only addresses at or above it. ARM9 access to its own BIOS is unaffected.
+// MemoryBus learns the executing instruction address through
+// setExecutionPc(), which Cpu::step() drives; direct host reads with no
+// executing instruction see the outside-BIOS rule.
+//
 // WRAMCNT bits 0-1 select the two 16 KiB shared WRAM banks:
 //   0: ARM9 gets both banks (32 KiB), ARM7 gets none; ARM7's shared window
 //      mirrors the 64 KiB ARM7 private WRAM instead.
@@ -76,11 +88,24 @@ public:
     // Host-side equivalent of an ARM9 8-bit write to 0x04000247.
     void setWramControl(std::uint8_t value) noexcept;
 
-    // Restores the WRAMCNT control value to 0. Main RAM, WRAM contents, and
-    // host-uploaded BIOS images are kept: this is a system-control reset, not
-    // a power cycle, and the bus itself still has no notion of clearing
-    // memory.
+    // Restores WRAMCNT to 0, clears BIOSPROT and its lock, and forgets the
+    // execution PCs. Main RAM, WRAM contents, and host-uploaded BIOS images
+    // are kept: this is a system-control reset, not a power cycle, and the
+    // bus itself still has no notion of clearing memory.
     void reset() noexcept;
+
+    // Advisory execution-PC tracking (ARM9 = slot 0, ARM7 = slot 1). A value
+    // of 0xFFFFFFFF means no instruction is executing for that CPU.
+    void setExecutionPc(cpu::CpuModel cpu, std::uint32_t address) override;
+    std::uint32_t executionPc(cpu::CpuModel cpu) const noexcept;
+
+    // ARM7 BIOSPROT register semantics. writeArm7BiosProt() is both the
+    // guest MMIO write path and the host helper used by direct boot; it
+    // locks on the first nonzero value, ignoring bit 0. The read value is
+    // the stored register (initial 0).
+    void writeArm7BiosProt(std::uint32_t value) noexcept;
+    std::uint32_t arm7BiosProt() const noexcept { return arm7BiosProt_; }
+    bool arm7BiosProtLocked() const noexcept { return arm7BiosProtLocked_; }
 
     // Host-side upload of user-supplied BIOS images. The ARM7 image must be
     // exactly kArm7BiosSize bytes and the ARM9 image exactly kArm9BiosSize
@@ -128,6 +153,7 @@ private:
     SharedAllocation arm7SharedAllocation() const noexcept;
     bool locate(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t width,
                 Location& location) const noexcept;
+    bool readBlockedByBiosProt(cpu::CpuModel cpu, std::uint32_t address) const noexcept;
 
     const std::uint8_t* bytesAt(const Location& location) const noexcept;
     std::uint8_t* bytesAt(const Location& location) noexcept;
@@ -140,6 +166,9 @@ private:
     bool arm7BiosLoaded_ = false;
     bool arm9BiosLoaded_ = false;
     std::uint8_t wramControl_ = 0u;
+    std::uint32_t arm7BiosProt_ = 0u;
+    bool arm7BiosProtLocked_ = false;
+    mutable std::array<std::uint32_t, 2> executionPc_{0xFFFFFFFFu, 0xFFFFFFFFu};
 };
 
 }  // namespace duet::memory
