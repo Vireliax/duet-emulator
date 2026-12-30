@@ -13,7 +13,7 @@ Duet treats performance as a product feature, but only measurable changes are ac
 
 ## Current status
 
-The core is still a correctness-first interpreter (Milestone 13): both ARM CPUs implement the exception model, CP15/TCM/cache registers, and ARM/Thumb instruction subsets; the shared MMIO bus, timers, DMA, IPC, SPI, Game Card controller, display timing, Engine A 2D renderer, SPU, boot controller, and deterministic master-clock scheduler are all in place. There is still no JIT, no 3D renderer, and no per-scanline rasterization, and no benchmark tool emits the JSON Lines record below yet, so the format is a target rather than an implemented feature. Any later interpreter optimization or JIT backend must pass the same instruction tests and conformance scenes as this reference path.
+The core is still a correctness-first interpreter (Milestone 13): both ARM CPUs implement the exception model and ARM/Thumb instruction subsets, and the ARM9 implements the CP15/TCM/cache registers; the shared MMIO bus, timers, DMA, IPC, SPI, Game Card controller, display timing, Engine A 2D renderer, SPU, boot controller, and deterministic master-clock scheduler are all in place. There is still no JIT, no 3D renderer, and no per-scanline rasterization, and no benchmark tool emits the JSON Lines record below yet, so the format is a target rather than an implemented feature. Any later interpreter optimization or JIT backend must pass the same instruction tests and conformance scenes as this reference path.
 
 ### Synthetic host baseline (Milestone 13, reference only)
 

@@ -1334,6 +1334,26 @@ void testDirectBootSecureAreaDecryption() {
         }
     }
 
+    // An all-zero secure area (homebrew/devkit style) is accepted unchanged
+    // without needing a key table.
+    {
+        Machine machine;
+        DUET_CHECK(machine.firmware().load(fwBytes.data(), fwBytes.size()) ==
+                   duet::firmware::FirmwareError::None);
+        DUET_CHECK(!machine.gameCard().hasKeyTable());
+        auto zero = duet::test::key1::makePlainSecureArea();
+        zero.fill(0u);
+        CartFixture cart = makeSecureAreaCartridge(zero);
+        DUET_CHECK(machine.gameCard().mountRom(cart.rom.data(),
+                                               cart.rom.size()));
+        DUET_CHECK(machine.bootDirect());
+        for (std::uint32_t i = 0u; i < 0x40u; ++i) {
+            std::uint8_t byte = 0xFFu;
+            DUET_CHECK(machine.bus().read8(kArm9, 0x02000000u + i, byte));
+            DUET_CHECK(byte == 0u);
+        }
+    }
+
     // Only the first 2 KiB (0x4000..0x47FF) is decrypted; bytes after 0x4800
     // in a larger ARM9 payload are copied raw from the ROM.
     {

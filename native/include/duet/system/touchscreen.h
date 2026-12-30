@@ -37,8 +37,8 @@ public:
     void reset() noexcept;
 
     // Host input. Coordinates are clamped to the 256x192 DS screen. Pressure
-    // is a 1..255 contact-strength value used only for the Z1/Z2 readings;
-    // zero is treated as the minimum contact when active.
+    // is a 1..255 contact-strength value used only for the Z2 reading (Z1 is
+    // derived from X); zero is treated as the minimum contact strength.
     void setTouch(bool active, std::uint16_t x, std::uint16_t y,
                   std::uint8_t pressure = 128u) noexcept;
 

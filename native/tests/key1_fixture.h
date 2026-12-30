@@ -8,8 +8,11 @@
 #include "duet/cart/game_card.h"
 
 // Test-side KEY1 helpers used to build encrypted secure-area fixtures.
-// Written independently of GameCardController so the decrypt path is checked
-// against a separate implementation of the published schedule.
+// This is a separate copy of the documented published KEY1 schedule, not a
+// cryptographically independent oracle: round-trip tests exercise the
+// decryption path (ID check, block order, game-code handling, schedule
+// preservation) against separately written call sites, while the test vectors
+// in cart_tests anchor the schedule itself to external values.
 namespace duet::test::key1 {
 
 using KeyTable = std::array<std::uint8_t,

@@ -163,8 +163,8 @@ public:
     // active-low KEYINPUT encoding.
     void setButtons(std::uint16_t pressedMask) noexcept;
     // Pressure is a 1..255 contact-strength hint (0 becomes 1 while active)
-    // used for the emulated touchscreen's Z1/Z2 readings; it does not affect
-    // the X/Y coordinates or pen-down state.
+    // used for the emulated touchscreen's Z2 reading (Z1 depends only on X);
+    // it does not affect the X/Y coordinates or pen-down state.
     void setTouch(bool active, std::uint16_t x, std::uint16_t y,
                   std::uint8_t pressure = 128u) noexcept;
     void releaseInputs() noexcept;
