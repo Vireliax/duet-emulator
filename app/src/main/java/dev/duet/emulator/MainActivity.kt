@@ -1,7 +1,9 @@
 package dev.duet.emulator
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Bitmap
@@ -14,6 +16,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.view.Choreographer
 import android.view.Gravity
@@ -71,11 +74,13 @@ class MainActivity : Activity() {
     private lateinit var directRadio: RadioButton
     private lateinit var bootModeGroup: RadioGroup
     private lateinit var romLabel: TextView
+    private lateinit var romFolderLabel: TextView
     private lateinit var firmwareLabel: TextView
     private lateinit var bios7Label: TextView
     private lateinit var bios9Label: TextView
     private lateinit var keyTableLabel: TextView
     private lateinit var pickRomButton: Button
+    private lateinit var pickRomFolderButton: Button
     private lateinit var pickFirmwareButton: Button
     private lateinit var pickBios7Button: Button
     private lateinit var pickBios9Button: Button
@@ -238,12 +243,15 @@ class MainActivity : Activity() {
         }
 
         romLabel = assetLabel()
+        romFolderLabel = assetLabel()
+        updateRomFolderLabel()
         firmwareLabel = assetLabel()
         bios7Label = assetLabel()
         bios9Label = assetLabel()
         keyTableLabel = assetLabel()
 
-        pickRomButton = assetButton("Choose") { pickAsset(KIND_ROM, REQUEST_ROM) }
+        pickRomButton = assetButton("Choose") { onPickRomClicked() }
+        pickRomFolderButton = assetButton("Choose folder") { pickRomFolder() }
         pickFirmwareButton = assetButton("Choose") { pickAsset(KIND_FIRMWARE, REQUEST_FIRMWARE) }
         pickBios7Button = assetButton("Choose") { pickAsset(KIND_BIOS7, REQUEST_BIOS7) }
         pickBios9Button = assetButton("Choose") { pickAsset(KIND_BIOS9, REQUEST_BIOS9) }
@@ -298,7 +306,8 @@ class MainActivity : Activity() {
         val note = TextView(this).apply {
             text = "Duet does not include ROMs, firmware, BIOS files, or key tables. Use files you own. " +
                 "Direct boot of KEY1-encrypted ROMs needs the 0x1048-byte key table. " +
-                "Files are opened read-only through Android's document picker."
+                "Files are opened read-only in place through Android's document picker, " +
+                "or from an optional ROM folder you choose."
             textSize = 12f
             setTextColor(Color.rgb(142, 164, 178))
             setLineSpacing(0f, 1.3f)
@@ -313,6 +322,7 @@ class MainActivity : Activity() {
         column.addView(loaderStatus)
         column.addView(assetsTitle)
         column.addView(assetRow("ROM", romLabel, pickRomButton))
+        column.addView(assetRow("ROM folder (optional)", romFolderLabel, pickRomFolderButton))
         column.addView(assetRow("Firmware (256 KiB)", firmwareLabel, pickFirmwareButton))
         column.addView(assetRow("ARM7 BIOS (16 KiB)", bios7Label, pickBios7Button))
         column.addView(assetRow("ARM9 BIOS (4 KiB)", bios9Label, pickBios9Button))
@@ -522,10 +532,188 @@ class MainActivity : Activity() {
         }
     }
 
+    // --- Optional ROM folder -------------------------------------------------
+
+    private fun updateRomFolderLabel() {
+        val name = prefs.getString(PREF_ROM_FOLDER_NAME, null)
+        romFolderLabel.text = if (name.isNullOrBlank()) "Not set (file picker)" else name
+    }
+
+    private fun pickRomFolder() {
+        if (sessionHandle == 0L || operationInFlight || loaderBusy || emulatorActive) return
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        }
+        runCatching { startActivityForResult(intent, REQUEST_ROM_FOLDER) }.onFailure {
+            loaderMessage.text = "No folder picker is available on this device."
+        }
+    }
+
+    // Runs on the ops worker: keeps read access to the chosen folder and
+    // resolves its display name, then stores both in SharedPreferences.
+    private fun adoptRomFolder(treeUri: Uri) {
+        val executor = ops ?: return
+        val fallbackName = treeUri.lastPathSegment
+            ?.substringAfter(':')
+            ?.takeIf { it.isNotBlank() } ?: "ROM folder"
+        executor.execute {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            val name = queryTreeDisplayName(treeUri) ?: fallbackName
+            mainHandler.post {
+                if (destroyed) return@post
+                prefs.edit()
+                    .putString(PREF_ROM_FOLDER_URI, treeUri.toString())
+                    .putString(PREF_ROM_FOLDER_NAME, name)
+                    .apply()
+                updateRomFolderLabel()
+                loaderMessage.text = "ROM folder set: $name"
+            }
+        }
+    }
+
+    private fun queryTreeDisplayName(treeUri: Uri): String? {
+        return try {
+            val documentUri = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri,
+                DocumentsContract.getTreeDocumentId(treeUri),
+            )
+            queryDisplayName(documentUri)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun onPickRomClicked() {
+        if (sessionHandle == 0L || operationInFlight || loaderBusy || emulatorActive) return
+        val folder = prefs.getString(PREF_ROM_FOLDER_URI, null)
+        val treeUri = if (folder != null) runCatching { Uri.parse(folder) }.getOrNull() else null
+        if (treeUri == null) {
+            pickAsset(KIND_ROM, REQUEST_ROM)
+        } else {
+            listRomsInFolder(treeUri)
+        }
+    }
+
+    private fun isRomFileName(name: String): Boolean =
+        name.substringAfterLast('.', "").lowercase() in ROM_EXTENSIONS
+
+    // Provider queries stay on duet-ops; the ROM list dialog is built on the
+    // UI thread from the sorted name/document-id pairs.
+    private fun listRomsInFolder(treeUri: Uri) {
+        val executor = ops ?: return
+        if (operationInFlight || loaderBusy || emulatorActive) return
+        val folderName = prefs.getString(PREF_ROM_FOLDER_NAME, null) ?: "ROM folder"
+        operationInFlight = true
+        updateLoaderControls()
+        loaderMessage.text = "Reading $folderName\u2026"
+        executor.execute {
+            val entries = mutableListOf<Pair<String, String>>()
+            var readable = true
+            try {
+                val projection = arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                )
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                    treeUri,
+                    DocumentsContract.getTreeDocumentId(treeUri),
+                )
+                val cursor = contentResolver.query(childrenUri, projection, null, null, null)
+                if (cursor == null) {
+                    readable = false
+                } else {
+                    cursor.use {
+                        val idIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                        val nameIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                        val mimeIndex = it.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                        if (idIndex < 0 || nameIndex < 0) {
+                            readable = false
+                        } else {
+                            while (it.moveToNext()) {
+                                if (mimeIndex >= 0 &&
+                                    it.getString(mimeIndex) == DocumentsContract.Document.MIME_TYPE_DIR
+                                ) {
+                                    continue
+                                }
+                                val id = it.getString(idIndex) ?: continue
+                                val name = it.getString(nameIndex) ?: continue
+                                if (isRomFileName(name)) entries.add(name to id)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                readable = false
+            }
+            entries.sortBy { it.first.lowercase() }
+            mainHandler.post {
+                if (destroyed) return@post
+                operationInFlight = false
+                updateLoaderControls()
+                if (!readable) {
+                    loaderMessage.text =
+                        "Could not read the ROM folder. Choose the folder again or browse for a file."
+                    pickAsset(KIND_ROM, REQUEST_ROM)
+                } else {
+                    showRomFolderDialog(treeUri, folderName, entries)
+                }
+            }
+        }
+    }
+
+    private fun showRomFolderDialog(
+        treeUri: Uri,
+        folderName: String,
+        entries: List<Pair<String, String>>,
+    ) {
+        if (destroyed || isFinishing) return
+        val browse = DialogInterface.OnClickListener { _, _ -> pickAsset(KIND_ROM, REQUEST_ROM) }
+        if (entries.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("No ROMs in $folderName")
+                .setMessage(
+                    "Add .nds, .srl, .dsi, or .ids files to this folder, " +
+                        "choose another folder, or browse for a file."
+                )
+                .setPositiveButton("Browse other file\u2026", browse)
+                .setNegativeButton(android.R.string.cancel, null)
+                .show()
+            return
+        }
+        val names = entries.map { it.first }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("ROMs in $folderName")
+            .setItems(names) { _, which ->
+                val entry = entries[which]
+                val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.second)
+                loadAssetAsync(
+                    KIND_ROM,
+                    childUri,
+                    entry.first,
+                    persistOnSuccess = true,
+                    removePrefOnFailure = false,
+                )
+            }
+            .setPositiveButton("Browse other file\u2026", browse)
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
     @Deprecated("Uses the framework document picker without AndroidX.")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != RESULT_OK || data == null) return
+        if (requestCode == REQUEST_ROM_FOLDER) {
+            data.data?.let { adoptRomFolder(it) }
+            return
+        }
         val kind = when (requestCode) {
             REQUEST_ROM -> KIND_ROM
             REQUEST_FIRMWARE -> KIND_FIRMWARE
@@ -750,7 +938,7 @@ class MainActivity : Activity() {
 
     private fun updateLoaderControls() {
         val enabled = sessionHandle != 0L && !operationInFlight && !loaderBusy && !emulatorActive
-        for (button in listOf(pickRomButton, pickFirmwareButton, pickBios7Button, pickBios9Button, pickKeyTableButton)) {
+        for (button in listOf(pickRomButton, pickRomFolderButton, pickFirmwareButton, pickBios7Button, pickBios9Button, pickKeyTableButton)) {
             button.isEnabled = enabled
         }
         firmwareRadio.isEnabled = enabled
@@ -1400,6 +1588,10 @@ class MainActivity : Activity() {
         const val REQUEST_BIOS7 = 1003
         const val REQUEST_BIOS9 = 1004
         const val REQUEST_KEYTABLE = 1005
+        const val REQUEST_ROM_FOLDER = 1006
+
+        const val PREF_ROM_FOLDER_URI = "rom_folder_uri"
+        const val PREF_ROM_FOLDER_NAME = "rom_folder_name"
 
         const val KIND_ROM = "rom"
         const val KIND_FIRMWARE = "firmware"
@@ -1407,6 +1599,7 @@ class MainActivity : Activity() {
         const val KIND_BIOS9 = "bios9"
         const val KIND_KEYTABLE = "keytable"
         val ASSET_KINDS = arrayOf(KIND_ROM, KIND_FIRMWARE, KIND_BIOS7, KIND_BIOS9, KIND_KEYTABLE)
+        val ROM_EXTENSIONS = setOf("nds", "srl", "dsi", "ids")
 
         // Must match nativeAssetMask() in native/src/jni.cpp.
         const val ASSET_ROM = 1
