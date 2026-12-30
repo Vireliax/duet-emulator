@@ -269,9 +269,15 @@ struct EmulatorSession::Impl {
     std::uint8_t state = static_cast<std::uint8_t>(State::Idle);
     std::uint8_t stopRequested = 0u;
     std::uint8_t pauseRequested = 0u;
-    std::uint8_t pausedAck = 0u;
     std::uint8_t workerExited = 0u;
     std::uint8_t resetPacing = 0u;
+    // Pause handshake. pause() increments pauseEpoch under syncMutex and waits
+    // for the worker to record at least that epoch in parkedEpoch; resume()
+    // clears pauseRequested. If a new pause arrives before the worker wakes
+    // from a resume, the worker sees pauseRequested still set and records the
+    // newer epoch, so the second pause cannot lose its acknowledgement.
+    std::uint64_t pauseEpoch = 0u;
+    std::uint64_t parkedEpoch = 0u;
 
     // Pending input written by control callers, applied by the worker.
     std::uint16_t pendingButtons = 0u;
@@ -364,10 +370,10 @@ struct EmulatorSession::Impl {
         clearMachineInput();
         {
             LockGuard lock(syncMutex);
-            atomicStore(pausedAck, static_cast<std::uint8_t>(1u), __ATOMIC_RELEASE);
-            syncCond.notifyAll();
             while (atomicLoad(pauseRequested, __ATOMIC_ACQUIRE) &&
                    !atomicLoad(stopRequested, __ATOMIC_ACQUIRE)) {
+                parkedEpoch = pauseEpoch;
+                syncCond.notifyAll();
                 syncCond.wait(syncMutex);
             }
         }
@@ -627,7 +633,8 @@ SessionError EmulatorSession::start(BootMode mode) noexcept {
 
     atomicStore(impl_->stopRequested, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
     atomicStore(impl_->pauseRequested, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
-    atomicStore(impl_->pausedAck, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
+    impl_->pauseEpoch = 0u;
+    impl_->parkedEpoch = 0u;
     atomicStore(impl_->workerExited, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
     atomicStore(impl_->resetPacing, static_cast<std::uint8_t>(1u), __ATOMIC_RELEASE);
     atomicStore(impl_->state, static_cast<std::uint8_t>(State::Running), __ATOMIC_RELEASE);
@@ -647,15 +654,13 @@ SessionError EmulatorSession::pause() noexcept {
     if (current != State::Running) return SessionError::NotRunning;
 
     releaseInputs();
-    atomicStore(impl_->pausedAck, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
-    atomicStore(impl_->pauseRequested, static_cast<std::uint8_t>(1u), __ATOMIC_RELEASE);
     {
         LockGuard lock(impl_->syncMutex);
+        ++impl_->pauseEpoch;
+        const std::uint64_t targetEpoch = impl_->pauseEpoch;
+        atomicStore(impl_->pauseRequested, static_cast<std::uint8_t>(1u), __ATOMIC_RELEASE);
         impl_->syncCond.notifyAll();
-    }
-    {
-        LockGuard lock(impl_->syncMutex);
-        while (atomicLoad(impl_->pausedAck, __ATOMIC_ACQUIRE) == 0u &&
+        while (impl_->parkedEpoch < targetEpoch &&
                atomicLoad(impl_->workerExited, __ATOMIC_ACQUIRE) == 0u) {
             impl_->syncCond.wait(impl_->syncMutex);
         }
@@ -670,12 +675,11 @@ SessionError EmulatorSession::resume() noexcept {
     if (current == State::Running) return SessionError::None;
     if (current != State::Paused) return SessionError::NotRunning;
 
-    atomicStore(impl_->resetPacing, static_cast<std::uint8_t>(1u), __ATOMIC_RELEASE);
-    atomicStore(impl_->pausedAck, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
-    atomicStore(impl_->pauseRequested, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
-    atomicStore(impl_->state, static_cast<std::uint8_t>(State::Running), __ATOMIC_RELEASE);
     {
         LockGuard lock(impl_->syncMutex);
+        atomicStore(impl_->resetPacing, static_cast<std::uint8_t>(1u), __ATOMIC_RELEASE);
+        atomicStore(impl_->pauseRequested, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
+        atomicStore(impl_->state, static_cast<std::uint8_t>(State::Running), __ATOMIC_RELEASE);
         impl_->syncCond.notifyAll();
     }
     return SessionError::None;
@@ -698,7 +702,8 @@ SessionError EmulatorSession::stop() noexcept {
 
     atomicStore(impl_->stopRequested, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
     atomicStore(impl_->pauseRequested, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
-    atomicStore(impl_->pausedAck, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
+    impl_->pauseEpoch = 0u;
+    impl_->parkedEpoch = 0u;
     atomicStore(impl_->workerExited, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
     atomicStore(impl_->state, static_cast<std::uint8_t>(State::Idle), __ATOMIC_RELEASE);
     impl_->machine.reset();

@@ -528,17 +528,9 @@ class MainActivity : Activity() {
             else -> return
         }
         val uri = data.data ?: return
-        try {
-            contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION,
-            )
-        } catch (_: SecurityException) {
-            // Some providers grant only a one-off read. The file can still be
-            // loaded this time; it just will not be restored next launch.
-        }
-        val displayName = queryDisplayName(uri) ?: uri.lastPathSegment ?: "selected file"
-        loadAssetAsync(kind, uri, displayName, persistOnSuccess = true, removePrefOnFailure = false)
+        // Provider queries and persistable-permission requests happen on the
+        // ops worker in loadAssetAsync, never on the UI thread.
+        loadAssetAsync(kind, uri, null, persistOnSuccess = true, removePrefOnFailure = false)
     }
 
     private fun queryDisplayName(uri: Uri): String? {
@@ -597,7 +589,7 @@ class MainActivity : Activity() {
     private fun loadAssetAsync(
         kind: String,
         uri: Uri,
-        displayName: String,
+        displayName: String?,
         persistOnSuccess: Boolean,
         removePrefOnFailure: Boolean,
     ) {
@@ -605,8 +597,18 @@ class MainActivity : Activity() {
         if (operationInFlight || loaderBusy || emulatorActive) return
         operationInFlight = true
         updateLoaderControls()
-        loaderMessage.text = "Opening ${displayName}\u2026"
+        loaderMessage.text = "Opening ${displayName ?: uri.lastPathSegment ?: "selected file"}\u2026"
         executor.execute {
+            if (persistOnSuccess) {
+                runCatching {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+            }
+            val resolvedName = displayName ?: queryDisplayName(uri)
+                ?: uri.lastPathSegment ?: "selected file"
             val code = loadAssetOnOps(kind, uri)
             val firmwareDetail = if (kind == KIND_FIRMWARE && code == SESSION_FIRMWARE_INVALID) {
                 runCatching { nativeFirmwareErrorName(sessionHandle) }.getOrDefault("")
@@ -620,10 +622,10 @@ class MainActivity : Activity() {
                     if (persistOnSuccess) {
                         prefs.edit()
                             .putString(uriKey(kind), uri.toString())
-                            .putString(nameKey(kind), displayName)
+                            .putString(nameKey(kind), resolvedName)
                             .apply()
                     }
-                    loaderMessage.text = "Loaded ${assetTitle(kind)}: ${displayName}"
+                    loaderMessage.text = "Loaded ${assetTitle(kind)}: ${resolvedName}"
                 } else {
                     val editor = prefs.edit()
                     if (removePrefOnFailure) {
@@ -964,15 +966,24 @@ class MainActivity : Activity() {
         pushButtons()
     }
 
-    private fun pushButtons() {
+    // All native input mutations go through the single-thread ops executor in
+    // submission order. A queued release therefore cannot overtake and erase
+    // a newer press, and focus loss never blocks the UI on native locks.
+    private fun runOnOps(action: (Long) -> Unit) {
         val handle = sessionHandle
-        if (handle == 0L) return
+        val executor = ops
+        if (handle == 0L || executor == null) return
+        runCatching { executor.execute { runCatching { action(handle) } } }
+    }
+
+    private fun pushButtons() {
+        if (sessionHandle == 0L) return
         val mask = if (inputEnabled && foreground && emulatorActive && !pausedByUser && !autoPaused) {
             (touchButtonsMask or gamepadMask) and KEY_MASK
         } else {
             0
         }
-        runCatching { nativeSetButtons(handle, mask) }
+        runOnOps { handle -> nativeSetButtons(handle, mask) }
     }
 
     private fun clearAndReleaseInputs() {
@@ -981,15 +992,7 @@ class MainActivity : Activity() {
         for (button in controlButtons) {
             button.isPressed = false
         }
-        val handle = sessionHandle
-        val executor = ops
-        if (handle != 0L && executor != null) {
-            // Release on the ops worker so focus loss never waits on native
-            // locks that an in-flight boot or pause operation may hold.
-            runCatching {
-                executor.execute { runCatching { nativeReleaseInputs(handle) } }
-            }
-        }
+        runOnOps { handle -> nativeReleaseInputs(handle) }
     }
 
     private fun onBottomScreenTouch(event: MotionEvent): Boolean {
@@ -1003,7 +1006,7 @@ class MainActivity : Activity() {
                 val height = view.height
                 if (width <= 0 || height <= 0 || event.x < 0f || event.y < 0f ||
                     event.x >= width || event.y >= height) {
-                    runCatching { nativeSetTouch(handle, false, 0, 0) }
+                    runOnOps { h -> nativeSetTouch(h, false, 0, 0) }
                     return true
                 }
                 val scale = minOf(width.toFloat() / FRAME_WIDTH, height.toFloat() / FRAME_HEIGHT)
@@ -1015,17 +1018,17 @@ class MainActivity : Activity() {
                 val relativeY = event.y - top
                 if (relativeX < 0f || relativeY < 0f ||
                     relativeX >= displayedWidth || relativeY >= displayedHeight) {
-                    runCatching { nativeSetTouch(handle, false, 0, 0) }
+                    runOnOps { h -> nativeSetTouch(h, false, 0, 0) }
                     return true
                 }
                 val x = (relativeX / scale).toInt().coerceIn(0, FRAME_WIDTH - 1)
                 val y = (relativeY / scale).toInt().coerceIn(0, FRAME_HEIGHT - 1)
-                runCatching { nativeSetTouch(handle, true, x, y) }
+                runOnOps { h -> nativeSetTouch(h, true, x, y) }
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (inputEnabled) {
-                    runCatching { nativeSetTouch(handle, false, 0, 0) }
+                    runOnOps { h -> nativeSetTouch(h, false, 0, 0) }
                 }
                 return true
             }

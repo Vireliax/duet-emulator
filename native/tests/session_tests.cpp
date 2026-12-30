@@ -479,16 +479,31 @@ void testAudioStreamingAndOverflow() {
     DUET_CHECK(session.drainAudio(samples, 4096u) == 0u);
     DUET_CHECK(session.resume() == SessionError::None);
 
-    // Do not drain: the fixed ring fills and then reports dropped frames.
+    // The resumed worker produces audio again.
     DUET_CHECK(waitFor([&] {
-        return session.droppedAudioFrames() > 0u;
-    }, 3000u));
+        return session.drainAudio(samples, 4096u) > 0u;
+    }, 2000u));
 
+    // Check ring capacity/overflow deterministically by acting as the single
+    // producer while the worker is parked. A slow CI host may not fill the
+    // whole ring in real time within a short wall-clock timeout.
     DUET_CHECK(session.pause() == SessionError::None);
-    const std::uint32_t dropped = session.droppedAudioFrames();
-    DUET_CHECK(dropped > 0u);
+    session.clearAudio();
+    DUET_CHECK(session.droppedAudioFrames() == 0u);
+    duet::audio::StereoFrame frame;
+    frame.left = 1234;
+    frame.right = -1234;
+    for (std::uint32_t i = 0u; i < EmulatorSession::kAudioRingFrames; ++i) {
+        session.onAudioFrame(frame);
+    }
+    DUET_CHECK(session.droppedAudioFrames() == 0u);
+    session.onAudioFrame(frame);
+    DUET_CHECK(session.droppedAudioFrames() == 1u);
     const std::uint32_t drained = session.drainAudio(samples, 8192u);
-    DUET_CHECK(drained > 0u);
+    DUET_CHECK(drained == 8192u);
+    DUET_CHECK(session.drainAudio(samples, 8192u) ==
+               EmulatorSession::kAudioRingFrames - 8192u);
+    DUET_CHECK(session.drainAudio(samples, 8192u) == 0u);
     DUET_CHECK(session.stop() == SessionError::None);
     session.clearAudio();
     DUET_CHECK(session.droppedAudioFrames() == 0u);
@@ -526,6 +541,17 @@ void testConcurrentInputDuringPauseResume() {
             sleepMs(2u);
         }
     }
+
+    // A pause issued immediately after resume, before the worker has woken,
+    // must still be acknowledged instead of being lost.
+    DUET_CHECK(session.pause() == SessionError::None);
+    for (unsigned round = 0u; round < 50u; ++round) {
+        DUET_CHECK(session.resume() == SessionError::None);
+        DUET_CHECK(session.pause() == SessionError::None);
+        DUET_CHECK(session.state() == EmulatorSession::State::Paused);
+    }
+    DUET_CHECK(session.resume() == SessionError::None);
+
     DUET_CHECK(waitFor([&] { return session.frameSequence() >= 1u; }, 2000u));
     DUET_CHECK(session.stop() == SessionError::None);
     DUET_CHECK(session.state() == EmulatorSession::State::Idle);
