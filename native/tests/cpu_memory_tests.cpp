@@ -192,6 +192,14 @@ constexpr std::uint16_t thumbMovImm(std::uint32_t rd, std::uint32_t imm8) {
     return static_cast<std::uint16_t>(0x2000u | ((rd & 7u) << 8) | (imm8 & 0xFFu));
 }
 
+// ARM SWP/SWPB: bits 27:23 = 00010, B = byte, bits 11:4 = 00001001.
+constexpr std::uint32_t armSwap(std::uint32_t cond, bool byte, std::uint32_t rd,
+                                 std::uint32_t rm, std::uint32_t rn) {
+    return (cond << 28) | 0x01000000u | (byte ? (1u << 22) : 0u) |
+           ((rn & 0xFu) << 16) | ((rd & 0xFu) << 12) |
+           0x90u | (rm & 0xFu);
+}
+
 // ARM SWI.
 constexpr std::uint32_t armSwi(std::uint32_t cond, std::uint32_t imm24) {
     return (cond << 28) | 0x0F000000u | (imm24 & 0x00FFFFFFu);
@@ -1489,10 +1497,8 @@ void testArmRejectedForms() {
         // Single data transfer: byte transfers into or out of the PC.
         {armSdtImm(0xEu, true, true, true, false, true, 1u, 15u, 0u), "LDRB R15,[R1]"},
         {armSdtImm(0xEu, true, true, true, false, false, 1u, 15u, 0u), "STRB R15,[R1]"},
-        // Halfword/signed space: swap encodings, signed stores that do not
-        // exist, and ARMv5TE LDRD/STRD encodings.
-        {0xE1000090u, "SWP space"},
-        {0xE1020090u, "SWPB space"},
+        // Halfword/signed space: signed stores that do not exist, and
+        // ARMv5TE LDRD/STRD encodings.
         {0xE18100D0u, "signed store space (L = 0, S = 1, H = 0)"},
         {0xE18100F0u, "LDRD/STRD space (L = 0, S = 1, H = 1)"},
         // Byte and halfword loads into the PC, STRH with PC as source.
@@ -1718,6 +1724,221 @@ void testArmRejectedForms() {
             DUET_CHECK(cpu.step(bus) == StepResult::Ok);
             DUET_CHECK(cpu.reg(1u) == kData + 0x101u);
             expectSingleAccess(bus, kWrite, 1u, kData + 0x101u, 0x44u);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ARM SWP and SWPB.
+// ---------------------------------------------------------------------------
+
+void testArmSwap() {
+    constexpr std::uint32_t kUnmapped = 0x05000000u;  // unmapped here
+
+    for (const CpuModel model : {kArm7, kArm9}) {
+        // Word swap: aligned read first, then aligned write, Rd gets the old
+        // word, flags are untouched and PC advances by one instruction.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kData + 0x100u, 0x11223344u);
+            bus.memory().write32(model, kArmPc, armSwap(0xEu, false, 2u, 1u, 0u));
+            cpu.setReg(0u, kData + 0x100u);
+            cpu.setReg(1u, 0xCAFEBABEu);
+            cpu.setReg(2u, 0xDEADBEEFu);
+            setFlags(cpu, true, false, true, false);
+            const std::uint32_t flags = cpu.cpsr();
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(2u) == 0x11223344u);
+            DUET_CHECK(cpu.reg(1u) == 0xCAFEBABEu);
+            DUET_CHECK(cpu.reg(0u) == kData + 0x100u);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(cpu.cpsr() == flags);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            if (bus.dataAccessCount() == 2u) {
+                expectAccess(bus, 0u, kRead, kData + 0x100u, 0x11223344u);
+                expectAccess(bus, 1u, kWrite, kData + 0x100u, 0xCAFEBABEu);
+            }
+            std::uint32_t memory = 0u;
+            DUET_CHECK(bus.memory().read32(model, kData + 0x100u, memory));
+            DUET_CHECK(memory == 0xCAFEBABEu);
+            expectBusClean(bus);
+        }
+
+        // Unaligned word address: the word access uses the aligned address and
+        // the loaded word is rotated right by the address offset before it is
+        // placed in Rd; the stored value is not rotated.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kData + 0x100u, 0xAABBCCDDu);
+            bus.memory().write32(model, kArmPc, armSwap(0xEu, false, 2u, 1u, 0u));
+            cpu.setReg(0u, kData + 0x102u);
+            cpu.setReg(1u, 0x01020304u);
+            cpu.setReg(2u, 0xDEADBEEFu);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(2u) == rotateRightLocal(0xAABBCCDDu, 16u));
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            if (bus.dataAccessCount() == 2u) {
+                expectAccess(bus, 0u, kRead, kData + 0x100u, 0xAABBCCDDu);
+                expectAccess(bus, 1u, kWrite, kData + 0x100u, 0x01020304u);
+            }
+            std::uint32_t memory = 0u;
+            DUET_CHECK(bus.memory().read32(model, kData + 0x100u, memory));
+            DUET_CHECK(memory == 0x01020304u);
+            expectBusClean(bus);
+        }
+
+        // SWPB touches only the addressed byte. The loaded byte is
+        // zero-extended even when the source register holds a negative value.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kData + 0x100u, 0x11223344u);
+            bus.memory().write32(model, kArmPc, armSwap(0xEu, true, 2u, 1u, 0u));
+            cpu.setReg(0u, kData + 0x101u);
+            cpu.setReg(1u, 0xFFFFFFABu);
+            cpu.setReg(2u, 0xDEADBEEFu);
+            setFlags(cpu, false, true, false, true);
+            const std::uint32_t flags = cpu.cpsr();
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(2u) == 0x33u);
+            DUET_CHECK(cpu.reg(1u) == 0xFFFFFFABu);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(cpu.cpsr() == flags);
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            if (bus.dataAccessCount() == 2u) {
+                const DataAccess& read = bus.dataAccesses()[0];
+                DUET_CHECK(read.kind == kRead);
+                DUET_CHECK(read.width == 1u);
+                DUET_CHECK(read.address == kData + 0x101u);
+                DUET_CHECK(read.value == 0x33u);
+                DUET_CHECK(read.ok);
+                const DataAccess& write = bus.dataAccesses()[1];
+                DUET_CHECK(write.kind == kWrite);
+                DUET_CHECK(write.width == 1u);
+                DUET_CHECK(write.address == kData + 0x101u);
+                DUET_CHECK(write.value == 0xABu);
+                DUET_CHECK(write.ok);
+            }
+            std::uint32_t memory = 0u;
+            DUET_CHECK(bus.memory().read32(model, kData + 0x100u, memory));
+            DUET_CHECK(memory == 0x1122AB44u);
+            expectBusClean(bus);
+        }
+
+        // A failed condition executes nothing: no data access and only PC
+        // advances.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kData + 0x100u, 0x11223344u);
+            bus.memory().write32(model, kArmPc, armSwap(0x0u, false, 2u, 1u, 0u));
+            cpu.setReg(0u, kData + 0x100u);
+            cpu.setReg(1u, 0xCAFEBABEu);
+            cpu.setReg(2u, 0xDEADBEEFu);
+            setFlags(cpu, false, false, false, false);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(2u) == 0xDEADBEEFu);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(bus.dataAccessCount() == 0u);
+            std::uint32_t memory = 0u;
+            DUET_CHECK(bus.memory().read32(model, kData + 0x100u, memory));
+            DUET_CHECK(memory == 0x11223344u);
+            expectBusClean(bus);
+        }
+
+        // User mode may execute SWP (it is not privileged) and stays in User
+        // mode after the instruction.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            cpu.setCpsr((cpu.cpsr() & ~kCpsrModeMask) |
+                        static_cast<std::uint32_t>(ProcessorMode::User));
+            bus.memory().write32(model, kData + 0x100u, 0xA1B2C3D4u);
+            bus.memory().write32(model, kArmPc, armSwap(0xEu, false, 2u, 1u, 0u));
+            cpu.setReg(0u, kData + 0x100u);
+            cpu.setReg(1u, 0x01020304u);
+            cpu.setReg(2u, 0u);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.mode() == ProcessorMode::User);
+            DUET_CHECK(cpu.reg(2u) == 0xA1B2C3D4u);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            std::uint32_t memory = 0u;
+            DUET_CHECK(bus.memory().read32(model, kData + 0x100u, memory));
+            DUET_CHECK(memory == 0x01020304u);
+            expectBusClean(bus);
+        }
+
+        // Read fault: the swap performs no write and enters the data abort;
+        // Rd keeps its old value because the read never completed.
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kArmPc, armSwap(0xEu, false, 2u, 1u, 0u));
+            cpu.setReg(0u, kUnmapped);
+            cpu.setReg(1u, 0xCAFEBABEu);
+            cpu.setReg(2u, 0xDEADBEEFu);
+            const CpuSnapshot before = snapshot(cpu);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            expectDataAbort(cpu, before, model);
+            DUET_CHECK(bus.dataAccessCount() == 1u);
+            if (bus.dataAccessCount() == 1u) {
+                expectFailedAccess(bus, kRead, 4u, kUnmapped, 0u);
+            }
+            expectBusClean(bus);
+        }
+
+        // Write fault: the read completed, the write failed, and the CPU
+        // enters the data abort with Rd still unchanged.
+        {
+            SpyBus bus;
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kData + 0x100u, 0xA1B2C3D4u);
+            bus.memory().write32(model, kArmPc, armSwap(0xEu, false, 2u, 1u, 0u));
+            bus.failWriteAt(kData + 0x100u);
+            bus.clear();
+            cpu.setReg(0u, kData + 0x100u);
+            cpu.setReg(1u, 0xCAFEBABEu);
+            cpu.setReg(2u, 0xDEADBEEFu);
+            const CpuSnapshot before = snapshot(cpu);
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            expectDataAbort(cpu, before, model);
+            DUET_CHECK(bus.dataCount() == 2u);
+            std::vector<SpyAccess> data;
+            for (const SpyAccess& access : bus.accesses()) {
+                if (!SpyBus::isFetch(access.kind)) {
+                    data.push_back(access);
+                }
+            }
+            if (data.size() == 2u) {
+                DUET_CHECK(data[0].kind == SpyAccess::Kind::Read32);
+                DUET_CHECK(data[0].address == kData + 0x100u);
+                DUET_CHECK(data[0].value == 0xA1B2C3D4u);
+                DUET_CHECK(data[0].ok);
+                DUET_CHECK(data[1].kind == SpyAccess::Kind::Write32);
+                DUET_CHECK(data[1].address == kData + 0x100u);
+                DUET_CHECK(data[1].value == 0xCAFEBABEu);
+                DUET_CHECK(!data[1].ok);
+            }
+            std::uint32_t memory = 0u;
+            DUET_CHECK(bus.memory().read32(model, kData + 0x100u, memory));
+            DUET_CHECK(memory == 0xA1B2C3D4u);
         }
     }
 }
@@ -11056,6 +11277,7 @@ int main() {
     testArmHalfwordMatrix();
     testArmLoadPc();
     testArmRejectedForms();
+    testArmSwap();
     testArmFaultsAtomic();
     testArmBlockTransferMatrix();
     testArmBlockTransferFormsAndRejections();

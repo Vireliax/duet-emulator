@@ -1,4 +1,4 @@
-# Firmware and boot sequence (Milestone 10)
+# Firmware and boot sequence (Milestones 10 and 13)
 
 This document is the reference for Duet's platform-neutral firmware abstraction, SPI firmware flash and host, POSTFLG/BIOSPROT registers, and the two supported boot paths. The implementation lives in `native/include/duet/firmware/`, `native/include/duet/system/spi.h`, `native/include/duet/system/boot.h`, and their `native/src/` counterparts; `SystemBus` maps the registers and `Machine` ticks the SPI host on the shared master clock.
 
@@ -64,11 +64,20 @@ Extra program bytes beyond 256 are ignored, unknown opcodes return `0xFF` and le
 - A `SPIDATA` write starts one byte exchange only when the host is enabled and idle; writes while disabled or busy are ignored.
 - The byte takes `64 << baud` master cycles. Completion clears busy, stores the received byte, raises ARM7 IRQ bit 23 (`IF`) when IRQ enable is set, and releases chip select if hold is clear (or the host was disabled / the device changed during the byte).
 - While hold is set, chip select stays asserted across bytes. Clearing hold while idle does not deselect immediately; the next completed transfer releases it. Disabling the host or changing the device while idle deselects immediately.
-- Device 1 with a loaded firmware exchanges bytes with the `Firmware` SPI flash; absent devices (Powerman, Touchscreen, Reserved) and a missing firmware return `0xFF` and accept writes as no-ops.
+- Device 1 with a loaded firmware exchanges bytes with the `Firmware` SPI flash; device 2 exchanges bytes with the owned TSC2046 `Touchscreen` controller (see below); absent devices (Powerman, Reserved) and a missing firmware return `0xFF` and accept writes as no-ops.
 - `SPIDATA` reads return the last received byte when enabled and idle, otherwise `0`. Busy reads as bit 7 of `SPICNT`.
 - `reset()` clears host registers/busy and resets the attached flash's protocol state without touching flash contents.
 
-`Machine` attaches its owned `Firmware` to the SPI host, routes the completion IRQ to the ARM7 interrupt controller bit 23, and calls `SpiController::tick(masterCycle)` once per master cycle so transfers complete on the shared timeline. Split `runMasterCycles()` chunks produce identical results.
+`Machine` attaches its owned `Firmware` and `Touchscreen` to the SPI host, routes the completion IRQ to the ARM7 interrupt controller bit 23, and calls `SpiController::tick(masterCycle)` once per master cycle so transfers complete on the shared timeline. Split `runMasterCycles()` chunks produce identical results.
+
+### Touchscreen controller and EXTKEYIN
+
+`duet::system::Touchscreen` (Milestone 13, `native/include/duet/system/touchscreen.h`) models a TSC2046-class controller on SPI device 2. The host supplies panel state through `setTouch(active, x, y, pressure)`; coordinates are clamped to the 256x192 DS screen and `pressure` is a 1..255 contact-strength hint (0 becomes 1 while active).
+
+- **SPI framing:** a command byte with bit 7 set starts a conversion; bits 6:4 select the channel (0 temperature 1, 1 Y, 2 battery, 3 Z1, 4 Z2, 5 X, 6 AUX/microphone, 7 temperature 0), bit 3 selects 8-bit instead of 12-bit, bit 2 selects single-ended reference, and bits 1:0 select the power-down mode (0 and 2 keep `/PENIRQ` enabled; 1 and 3 disable it). Each following byte returns one leading zero bit, then the 12-bit result MSB first, then zeros: byte 0 carries result bits 11..5 in bits 6..0 and byte 1 carries bits 4..0 in bits 7..3, with the low nibble masked for 8-bit conversions. A new command clocked while a reply is pending still clocks out the previous reply first. Chip select is driven by the SPI host; deselecting aborts the command/reply sequence and requires a fresh command.
+- **Channel values:** while touched, X = `pixel_x << 4`, Y = `pixel_y << 4`, battery = 0, temperature 0/7 = 0, AUX single-ended = `0x800` (differential `0xFFF`), `Z1 = max(Xadc, 0x100)`, and `Z2 = Z1 + (0xFFF - Z1) * (256 - pressure) / 255`. While released, X = `0x000` and Y = Z1 = Z2 = `0xFFF` (AUX stays `0x800` single-ended).
+- **`EXTKEYIN` (`0x04000136`):** ARM7-only read-only 16-bit register mapped by `SystemBus`; writes are ignored. Idle reads `0x007F`; while the panel is touched and the controller's power-down mode keeps `/PENIRQ` enabled, bit 6 reads low (`0x003F`). X/Y/debug buttons are not modeled and read released, and the hinge bit reads open.
+- **Deliberate simplifications:** there is no analogue settling or pen debounce delay; battery and temperature channels read fixed values; AUX reads a fixed centre value; pressure only affects Z1/Z2 and does not change X/Y or pen-down state; and `/PENIRQ` is not wired to an interrupt controller input (guest code observes it through `EXTKEYIN` and channel reads).
 
 ## POSTFLG and BIOSPROT
 
@@ -128,15 +137,15 @@ Cartridge validation requires:
 
 On success the machine is reset and:
 
-- **Memory:** WRAMCNT = 3; the 512-byte header is copied to `0x027FFE00`; chip IDs to `0x027FF800/804` and `0x027FFC00/004`; header and secure-area CRCs (cart offsets `0x15E` / `0x6C`) to `0x027FF808/80A` and `0x027FFC08/C0A`; `0x5835` to `0x027FF850` and `0x027FFC10`; zero bad-cart/secure-disable flags at `0x027FF80C/80E/812` and `0x027FFC0C/C0E/C12`; `0x027FFC30 = 0xFFFF`; `0x027FFC40 = 1`; `0x027FF864 = 0`; `0x027FF868 = userSettingsOffset`; header CRCs to `0x027FF874` (part 5) and `0x027FF876` (part 3/4); the newest user-settings `0x70` bytes to `0x027FFC80`; and the raw cartridge ARM9/ARM7 binaries to their header RAM addresses.
+- **Memory:** WRAMCNT = 3; the 512-byte header is copied to `0x027FFE00`; chip IDs to `0x027FF800/804` and `0x027FFC00/004`; header and secure-area CRCs (cart offsets `0x15E` / `0x6C`) to `0x027FF808/80A` and `0x027FFC08/C0A`; `0x5835` to `0x027FF850` and `0x027FFC10`; zero bad-cart/secure-disable flags at `0x027FF80C/80E/812` and `0x027FFC0C/C0E/C12`; `0x027FFC30 = 0xFFFF`; `0x027FFC40 = 1`; `0x027FF864 = 0`; `0x027FF868 = userSettingsOffset`; header CRCs to `0x027FF874` (part 5) and `0x027FF876` (part 3/4); the newest user-settings `0x70` bytes to `0x027FFC80`; and the raw cartridge ARM7 binary to its header RAM address and the ARM9 binary to its header RAM address with the KEY1 secure area decrypted as described below.
 - **CP15 (ARM9):** control `0x00052078`; cacheable/bufferable `c2`/`c3` entries `0x42`/`0x02`; access permissions `c5` `0x15111011`/`0x05100011`; protection regions 0-7 `0x04000033`, `0x0200002B`, `0`, `0x08000035`, `0x0300001B`, `0`, `0xFFFF001D`, `0x027FF017`; DTCM region `0x0300000A` and ITCM region `0x00000020`.
 - **Registers and CPUs:** BIOSPROT locked to `0x1204`; POSTFLG = 1 on both CPUs; `EXMEMCNT` written `0xE880` (ARM9) then `0x0080` (ARM7), leaving both views reading `0xE880`; `AUXSPICNT = 0x8000` for both slots; firmware attached to SPI. Both CPUs start in Supervisor mode (`CPSR = 0xD3`) with R0-R11 = 0, R12 = R14 = entry point, System/IRQ/Supervisor stack pointers `0x03002F7C`/`0x03003F80`/`0x03003FC0` (ARM9) and `0x0380FD80`/`0x0380FF80`/`0x0380FFC0` (ARM7), and PC at the cartridge entry points.
 
-**KEY1 limitation:** the ARM9/ARM7 binaries are copied as raw cartridge bytes. The encrypted KEY1 secure area is not decrypted during direct boot, so a cartridge whose entry code is encrypted will not execute correctly under direct boot. Firmware boot is unaffected because the BIOS performs that decryption itself.
+**Secure area (Milestone 13):** when the ARM9 ROM offset lies in `[0x4000, 0x8000)` and the cartridge is at least `0x4800` bytes, direct boot copies `0x4000..0x47FF` into a temporary buffer and calls `GameCardController::decryptSecureArea()` before loading the ARM9 binary; the stored ROM is never modified and the ARM7 binary is copied as raw cartridge bytes. With a loaded key table, the first 8 bytes are decrypted with the level-2 schedule and checked for `"encryObj"`, the remaining `0x7F8` bytes are decrypted with the level-3 schedule, and the verified 8-byte ID is replaced with `E7FFDEFF` twice as the BIOS does. A block whose first 8 bytes already read `"encryObj"`/`E7FFDEFF` or are all zero is left unchanged and treated as already plain. If the key table is missing or the decrypted ID check fails, the secure-area bytes are left unchanged (the entry code may remain encrypted and fail to execute). Firmware boot is unaffected because the user-supplied BIOS performs the decryption itself. `EmulatorSession::loadKeyTable()` and the Android key-table picker supply the `0x1048`-byte key table.
 
 ## Hardware added and deliberately absent
 
-New hardware in this milestone is limited to what boot requires: the firmware flash and its SPI host, POSTFLG, and BIOSPROT, plus the execution-PC hook that lets those registers observe ARM7's PC. Powerman, Touchscreen, RTC, and Wi-Fi hardware are not modeled and appear only as absent SPI devices returning `0xFF`. The Game Card controller, AUXSPI transport, interrupt controllers, timers, DMA, IPC, display, sound, and master-clock scheduler are the existing M1-M9 implementations; direct boot only writes the documented EXMEMCNT/AUXSPICNT setup values through them.
+Milestone 10 added the firmware flash and its SPI host, POSTFLG, and BIOSPROT, plus the execution-PC hook that lets those registers observe ARM7's PC. Milestone 13 adds the TSC2046 touchscreen controller on SPI device 2 and the ARM7 `EXTKEYIN` register. Powerman, RTC, and Wi-Fi hardware remain unmodeled (Powerman and Reserved SPI devices return `0xFF`). The Game Card controller, AUXSPI transport, interrupt controllers, timers, DMA, IPC, display, sound, and master-clock scheduler are the existing M1-M9 implementations; direct boot only writes the documented EXMEMCNT/AUXSPICNT setup values through them.
 
 ## Diagnostics and tests
 
@@ -147,8 +156,9 @@ New hardware in this milestone is limited to what boot requires: the firmware fl
 - SPI host masks, timing (`64 << baud`), busy/ignored writes, CS hold/selection/deselection, absent devices, IRQ bit 23, and bus/MMIO routing;
 - POSTFLG bit rules and execution-PC gating; BIOSPROT lock and read restrictions; real `Cpu::step()` execution driving both;
 - firmware boot diagnostics, BIOS/cartridge validation, reset state, and deterministic repeated boot;
-- direct-boot diagnostics, every cartridge validation rejection, the full RAM/CP15/register state, handoff execution of both CPUs on the shared timeline, repeated boot, non-default user-settings area, and ARM7 binaries loaded into main RAM.
+- direct-boot diagnostics, every cartridge validation rejection, the full RAM/CP15/register state, handoff execution of both CPUs on the shared timeline, repeated boot, non-default user-settings area, and ARM7 binaries loaded into main RAM;
+- direct-boot secure-area handling (Milestone 13): an encrypted secure area with a loaded key table decrypts in the ARM9 copy, the stored ROM stays unchanged, the destroyed ID marker is written, plain/all-zero areas are accepted, and a missing key table or wrong game code leaves the bytes unchanged.
 
-`duet_session_tests` also covers the shared `validateCartridgeForBoot()`/session loading path with synthetic ROMs, firmware, and BIOS images, including boot validation for both modes.
+`duet_system_tests` covers the TSC2046 controller and its SPI/`EXTKEYIN` integration through `Machine`, and `duet_session_tests` covers the shared `validateCartridgeForBoot()`/session loading path with synthetic ROMs, firmware, BIOS images, and key tables, including boot validation for both modes, key-table validation/retention, and touch pressure forwarding.
 
 All tests are synthetic; passing them demonstrates boot plumbing and documented state setup, not compatibility with any commercial firmware or game.

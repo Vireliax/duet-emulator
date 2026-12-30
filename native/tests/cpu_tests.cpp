@@ -108,6 +108,13 @@ constexpr std::uint32_t armClz(std::uint32_t cond, std::uint32_t rd, std::uint32
     return (cond << 28) | 0x016F0F10u | ((rd & 0xFu) << 12) | (rm & 0xFu);
 }
 
+constexpr std::uint32_t armSwap(std::uint32_t cond, bool byte, std::uint32_t rd,
+                                 std::uint32_t rm, std::uint32_t rn) {
+    return (cond << 28) | 0x01000000u | (byte ? (1u << 22) : 0u) |
+           ((rn & 0xFu) << 16) | ((rd & 0xFu) << 12) |
+           0x90u | (rm & 0xFu);
+}
+
 constexpr std::uint32_t armMul(std::uint32_t cond, bool accumulate, bool setFlags,
                                std::uint32_t rd, std::uint32_t rn, std::uint32_t rs,
                                std::uint32_t rm) {
@@ -1175,7 +1182,6 @@ void testArmUnsupportedEncodings() {
         const char* name;
     };
     static const Case cases[] = {
-        {0xE1000090u, "SWP"},
         {0xE1000080u, "SMLAxy (DSP multiply)"},
         {0xE18100D0u, "signed store / LDRD space"},
         {0xE6000010u, "media space"},
@@ -1196,6 +1202,138 @@ void testArmUnsupportedEncodings() {
         DUET_CHECK(cpu.reg(0u) == 0x12345678u);
         DUET_CHECK(cpu.reg(14u) == 0xAAAA5555u);
         DUET_CHECK(cpu.cpsr() == flags);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ARM SWP and SWPB.
+// ---------------------------------------------------------------------------
+
+void testArmSwap() {
+    for (const CpuModel model : {CpuModel::Arm7Tdmi, CpuModel::Arm946eS}) {
+        // Word swap: old memory word moves to Rd, Rm is stored, flags untouched.
+        {
+            Cpu cpu(model);
+            TestBus bus;
+            setArmState(cpu, kArmPc);
+            bus.write32(0x2000u, 0x11223344u);
+            cpu.setReg(0u, 0x2000u);
+            cpu.setReg(1u, 0xCAFEBABEu);
+            cpu.setReg(2u, 0xDEADBEEFu);
+            setFlags(cpu, true, false, true, false);
+            const std::uint32_t flags = cpu.cpsr();
+            bus.write32(kArmPc, armSwap(0xEu, false, 2u, 1u, 0u));
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(2u) == 0x11223344u);
+            DUET_CHECK(cpu.reg(1u) == 0xCAFEBABEu);
+            DUET_CHECK(cpu.reg(0u) == 0x2000u);
+            std::uint32_t memory = 0u;
+            DUET_CHECK(bus.read32(model, 0x2000u, memory));
+            DUET_CHECK(memory == 0xCAFEBABEu);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(cpu.cpsr() == flags);
+        }
+
+        // Rd == Rm: both the load and store use the value Rm held before the
+        // instruction, and Rd ends up with the old memory word.
+        {
+            Cpu cpu(model);
+            TestBus bus;
+            setArmState(cpu, kArmPc);
+            bus.write32(0x2000u, 0xAABBCCDDu);
+            cpu.setReg(0u, 0x01020304u);
+            cpu.setReg(1u, 0x2000u);
+            bus.write32(kArmPc, armSwap(0xEu, false, 0u, 0u, 1u));
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0xAABBCCDDu);
+            std::uint32_t memory = 0u;
+            DUET_CHECK(bus.read32(model, 0x2000u, memory));
+            DUET_CHECK(memory == 0x01020304u);
+        }
+
+        // Rd == Rn: the address is read before Rd is overwritten.
+        {
+            Cpu cpu(model);
+            TestBus bus;
+            setArmState(cpu, kArmPc);
+            bus.write32(0x3000u, 0x55667788u);
+            cpu.setReg(0u, 0x3000u);
+            cpu.setReg(1u, 0x99AABBCCu);
+            bus.write32(kArmPc, armSwap(0xEu, false, 0u, 1u, 0u));
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0x55667788u);
+            DUET_CHECK(cpu.reg(1u) == 0x99AABBCCu);
+            std::uint32_t memory = 0u;
+            DUET_CHECK(bus.read32(model, 0x3000u, memory));
+            DUET_CHECK(memory == 0x99AABBCCu);
+        }
+
+        // SWPB exchanges one byte at the exact address, leaves the other
+        // bytes of the word alone, and zero-extends the loaded byte.
+        {
+            Cpu cpu(model);
+            TestBus bus;
+            setArmState(cpu, kArmPc);
+            bus.write32(0x2000u, 0x11223344u);
+            cpu.setReg(0u, 0x2001u);
+            cpu.setReg(1u, 0xFFFFFFABu);
+            cpu.setReg(2u, 0xDEADBEEFu);
+            setFlags(cpu, false, true, false, true);
+            const std::uint32_t flags = cpu.cpsr();
+            bus.write32(kArmPc, armSwap(0xEu, true, 2u, 1u, 0u));
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(2u) == 0x00000033u);
+            DUET_CHECK(cpu.reg(1u) == 0xFFFFFFABu);
+            std::uint32_t memory = 0u;
+            DUET_CHECK(bus.read32(model, 0x2000u, memory));
+            DUET_CHECK(memory == 0x1122AB44u);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(cpu.cpsr() == flags);
+        }
+
+        // Failed condition: NOP, memory and registers untouched.
+        {
+            Cpu cpu(model);
+            TestBus bus;
+            setArmState(cpu, kArmPc);
+            bus.write32(0x2000u, 0x11223344u);
+            cpu.setReg(0u, 0x2000u);
+            cpu.setReg(1u, 0xCAFEBABEu);
+            cpu.setReg(2u, 0xDEADBEEFu);
+            setFlags(cpu, false, false, false, false);  // EQ fails
+            bus.write32(kArmPc, armSwap(0x0u, false, 2u, 1u, 0u));
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(2u) == 0xDEADBEEFu);
+            std::uint32_t memory = 0u;
+            DUET_CHECK(bus.read32(model, 0x2000u, memory));
+            DUET_CHECK(memory == 0x11223344u);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        }
+
+        // PC operands are UNPREDICTABLE and refused with no state change.
+        {
+            const std::uint32_t encodings[] = {
+                armSwap(0xEu, false, 2u, 1u, 15u),
+                armSwap(0xEu, false, 15u, 1u, 0u),
+                armSwap(0xEu, true, 2u, 15u, 0u),
+            };
+            for (const std::uint32_t encoding : encodings) {
+                Cpu cpu(model);
+                TestBus bus;
+                setArmState(cpu, kArmPc);
+                for (std::uint8_t r = 0u; r < 15u; ++r) {
+                    cpu.setReg(r, 0x4000u + r);
+                }
+                const std::uint32_t flags = cpu.cpsr();
+                bus.write32(kArmPc, encoding);
+                DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
+                DUET_CHECK(cpu.pc() == kArmPc);
+                DUET_CHECK(cpu.cpsr() == flags);
+                for (std::uint8_t r = 0u; r < 15u; ++r) {
+                    DUET_CHECK(cpu.reg(r) == 0x4000u + r);
+                }
+            }
+        }
     }
 }
 
@@ -4989,6 +5127,7 @@ int main() {
     testArmBlxImmediate();
     testArmDataProcessingPcAndSpsr();
     testArmUnsupportedEncodings();
+    testArmSwap();
     testArmMultiply();
     testArmPsrTransfer();
 

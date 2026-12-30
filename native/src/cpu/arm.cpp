@@ -97,9 +97,12 @@ StepResult Cpu::executeArm(Bus& bus, std::uint32_t instruction) {
                 if (extraOp != 0u) {
                     return executeArmHalfwordTransfer(bus, instruction);
                 }
+                // SWP/SWPB: bits 27:23 == 00010 with B in bit 22 and
+                // bits 11:4 == 00001001. Both CPU models implement it.
+                if ((instruction & 0x0FB00FF0u) == 0x01000090u) {
+                    return executeArmSwap(bus, instruction);
+                }
                 // MUL, MLA, and the long multiplies have bits 27:24 == 0000.
-                // Bit 24 set is the swap space (unimplemented) or an
-                // unallocated entry into the multiply-extension area.
                 if ((instruction & 0x0F000000u) == 0x00000000u) {
                     return executeArmMultiply(instruction);
                 }
@@ -483,6 +486,48 @@ StepResult Cpu::executeArmHalfwordTransfer(Bus& bus, std::uint32_t instruction) 
     }
     if (writeBack) {
         bankedReg(rn) = index;
+    }
+    pc_ += 4u;
+    return StepResult::Ok;
+}
+
+StepResult Cpu::executeArmSwap(Bus& bus, std::uint32_t instruction) {
+    const bool isByte = ((instruction >> 22) & 1u) != 0u;
+    const std::uint8_t rn =
+        static_cast<std::uint8_t>((instruction >> 16) & 0x0Fu);
+    const std::uint8_t rd =
+        static_cast<std::uint8_t>((instruction >> 12) & 0x0Fu);
+    const std::uint8_t rm = static_cast<std::uint8_t>(instruction & 0x0Fu);
+
+    // PC operands are UNPREDICTABLE for SWP/SWPB.
+    if (rn == 15u || rd == 15u || rm == 15u) {
+        return StepResult::Unimplemented;
+    }
+
+    const std::uint32_t address = readReg(rn);
+    const std::uint32_t source = readReg(rm);
+
+    if (isByte) {
+        std::uint8_t oldValue = 0u;
+        if (!bus.read8(model_, address, oldValue)) {
+            return raiseDataAbort();
+        }
+        if (!bus.write8(model_, address,
+                        static_cast<std::uint8_t>(source & 0xFFu))) {
+            return raiseDataAbort();
+        }
+        bankedReg(rd) = oldValue;
+    } else {
+        const std::uint32_t aligned = address & ~3u;
+        std::uint32_t oldValue = 0u;
+        if (!bus.read32(model_, aligned, oldValue)) {
+            return raiseDataAbort();
+        }
+        oldValue = detail::rotateRight(oldValue, (address & 3u) * 8u);
+        if (!bus.write32(model_, aligned, source)) {
+            return raiseDataAbort();
+        }
+        bankedReg(rd) = oldValue;
     }
     pc_ += 4u;
     return StepResult::Ok;

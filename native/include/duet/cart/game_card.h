@@ -115,6 +115,21 @@ public:
     void clearKeyTable() noexcept;
     bool hasKeyTable() const noexcept { return keyTableLoaded_; }
 
+    // Direct-boot helper: decrypts the KEY1-encrypted first 2 KiB of a DS
+    // secure area in place. secureArea points at the secure-area bytes (ROM
+    // 0x4000..0x47FF in a ROM copy) and gameCode is the four header bytes at
+    // 0x0C..0x0F in little-endian order. The first 8 bytes are decrypted with
+    // the level-2 schedule and checked for "encryObj"; the remaining 0x7F8
+    // bytes use the level-3 schedule. On success the verified ID is replaced
+    // with E7FFDEFFh twice, matching BIOS behaviour. Plain data (an existing
+    // "encryObj"/E7FFDEFF ID or an all-zero block) is left untouched and
+    // reported as success; without a key table, or when encrypted data does
+    // not decrypt to "encryObj", the bytes are left unchanged and false is
+    // returned. The live KEY1 command schedule is saved and restored around
+    // the operation.
+    bool decryptSecureArea(std::uint8_t* secureArea, std::size_t size,
+                           std::uint32_t gameCode) noexcept;
+
     // --- Cartridge mounting (storage stays in the cartridge) --------------
     // Non-owning pointer: the cartridge must outlive its mount. Passing
     // nullptr unmounts. Mounting or unmounting cancels an active transfer/SPI

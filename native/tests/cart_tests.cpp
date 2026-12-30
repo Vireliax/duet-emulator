@@ -4,10 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
 #include "duet/cart/cartridge.h"
+#include "key1_fixture.h"
 #include "test_support.h"
 
 namespace {
@@ -16,6 +18,7 @@ using duet::cart::BackupMemory;
 using duet::cart::Cartridge;
 using duet::cart::GameCardController;
 using duet::cart::RomImage;
+using namespace duet::test::key1;
 
 struct IrqEvent {
     unsigned slot;
@@ -345,6 +348,141 @@ void testKeyTableLoading() {
     DUET_CHECK(!h.gc.hasKeyTable());
     h.gc.clearKeyTable();
     DUET_CHECK(!h.gc.hasKeyTable());
+}
+
+void testSecureAreaDecryption() {
+    const auto& table = syntheticKeyTable();
+    constexpr std::uint32_t kGameCode = 0x44434241u;  // "ABCD"
+    const std::array<std::uint8_t, 8> destroyed = {
+        0xFFu, 0xDEu, 0xFFu, 0xE7u, 0xFFu, 0xDEu, 0xFFu, 0xE7u};
+
+    const std::array<std::uint8_t, 0x800> plain = makePlainSecureArea();
+    const std::array<std::uint8_t, 0x800> encrypted =
+        makeEncryptedSecureArea(kGameCode, table);
+    // The fixture must not accidentally stay plaintext.
+    DUET_CHECK(std::memcmp(encrypted.data(), "encryObj", 8u) != 0);
+    DUET_CHECK(std::memcmp(encrypted.data() + 8u, plain.data() + 8u, 0x100u) != 0);
+
+    // Round trip with a loaded key table: ID is verified and replaced by the
+    // BIOS destroyed marker, and the rest decrypts to the original payload.
+    {
+        Harness h(true);
+        std::array<std::uint8_t, 0x800> area = encrypted;
+        DUET_CHECK(h.gc.decryptSecureArea(area.data(), area.size(), kGameCode));
+        DUET_CHECK(std::memcmp(area.data(), destroyed.data(), 8u) == 0);
+        DUET_CHECK(std::memcmp(area.data() + 8u, plain.data() + 8u,
+                               area.size() - 8u) == 0);
+        // Decrypting the already-destroyed result is a no-op reported as
+        // success (the plain/destroyed early-out).
+        const auto again = area;
+        DUET_CHECK(h.gc.decryptSecureArea(area.data(), area.size(), kGameCode));
+        DUET_CHECK(area == again);
+
+        // A second independent encryption with a different game code works
+        // too: the schedule follows the supplied game code, not the header.
+        constexpr std::uint32_t kOtherCode = 0x5A595857u;  // "WXYZ"
+        auto area2 = makeEncryptedSecureArea(kOtherCode, table);
+        DUET_CHECK(h.gc.decryptSecureArea(area2.data(), area2.size(), kOtherCode));
+        DUET_CHECK(std::memcmp(area2.data(), destroyed.data(), 8u) == 0);
+        DUET_CHECK(std::memcmp(area2.data() + 8u, plain.data() + 8u,
+                               area2.size() - 8u) == 0);
+    }
+
+    // Without a key table the bytes are left untouched and failure reported.
+    {
+        Harness h(false);
+        std::array<std::uint8_t, 0x800> area = encrypted;
+        DUET_CHECK(!h.gc.decryptSecureArea(area.data(), area.size(), kGameCode));
+        DUET_CHECK(area == encrypted);
+    }
+
+    // Wrong game code fails the ID check and leaves every byte unchanged,
+    // including the data that would have used the level-3 schedule.
+    {
+        Harness h(true);
+        std::array<std::uint8_t, 0x800> area = encrypted;
+        DUET_CHECK(!h.gc.decryptSecureArea(area.data(), area.size(),
+                                           kGameCode ^ 1u));
+        DUET_CHECK(area == encrypted);
+        // A single corrupted ciphertext byte in the ID block fails likewise.
+        area = encrypted;
+        area[3] ^= 0x40u;
+        const auto damaged = area;
+        DUET_CHECK(!h.gc.decryptSecureArea(area.data(), area.size(), kGameCode));
+        DUET_CHECK(area == damaged);
+    }
+
+    // Plaintext and homebrew-style zero secure areas are accepted unchanged
+    // even without a key table.
+    {
+        Harness h(false);
+        std::array<std::uint8_t, 0x800> area = plain;
+        DUET_CHECK(h.gc.decryptSecureArea(area.data(), area.size(), kGameCode));
+        DUET_CHECK(area == plain);
+        area.fill(0u);
+        DUET_CHECK(h.gc.decryptSecureArea(area.data(), area.size(), kGameCode));
+        for (const std::uint8_t byte : area) {
+            DUET_CHECK(byte == 0u);
+        }
+        // Destroyed marker with arbitrary trailing bytes is also left alone.
+        std::array<std::uint8_t, 0x800> marked = encrypted;
+        std::memcpy(marked.data(), destroyed.data(), 8u);
+        const auto before = marked;
+        DUET_CHECK(h.gc.decryptSecureArea(marked.data(), marked.size(), kGameCode));
+        DUET_CHECK(marked == before);
+    }
+
+    // Size and pointer validation: a secure area needs the full 2 KiB.
+    {
+        Harness h(true);
+        std::array<std::uint8_t, 0x800> area = encrypted;
+        DUET_CHECK(!h.gc.decryptSecureArea(nullptr, 0x800u, kGameCode));
+        DUET_CHECK(!h.gc.decryptSecureArea(area.data(), 0u, kGameCode));
+        DUET_CHECK(!h.gc.decryptSecureArea(area.data(), 0x7FFu, kGameCode));
+        DUET_CHECK(area == encrypted);
+        // Larger buffers are accepted; only the first 2 KiB is touched.
+        std::array<std::uint8_t, 0x840> bigger{};
+        std::memcpy(bigger.data(), encrypted.data(), encrypted.size());
+        for (std::size_t i = 0x800u; i < bigger.size(); ++i) {
+            bigger[i] = static_cast<std::uint8_t>(0xE0u + (i & 0x0Fu));
+        }
+        const auto tail = bigger;
+        DUET_CHECK(h.gc.decryptSecureArea(bigger.data(), bigger.size(), kGameCode));
+        DUET_CHECK(std::memcmp(bigger.data(), destroyed.data(), 8u) == 0);
+        DUET_CHECK(std::memcmp(bigger.data() + 8u, plain.data() + 8u,
+                               encrypted.size() - 8u) == 0);
+        DUET_CHECK(std::memcmp(bigger.data() + 0x800u, tail.data() + 0x800u,
+                               bigger.size() - 0x800u) == 0);
+    }
+
+    // The live KEY1 command schedule is saved and restored: after decrypting
+    // a secure area mid-session the next encrypted command still decrypts
+    // with the same schedule (known 1x command vector).
+    {
+        Harness h(true);
+        enterKey1(h);
+        std::array<std::uint8_t, 0x800> area = encrypted;
+        DUET_CHECK(h.gc.decryptSecureArea(area.data(), area.size(), kGameCode));
+        startKey1Command(h, kCipher1x, 4u);
+        DUET_CHECK(takeWord(h, 0u) == 0x813AC5FFu);
+        skipWords(h, 0u, 579u);
+        DUET_CHECK(takeWord(h, 0u) == 0xB72EE3D5u);
+        DUET_CHECK(takeWord(h, 0u) == 0xFDB31E7Bu);
+    }
+
+    // A failed decrypt mid-session also restores the live schedule.
+    {
+        Harness h(true);
+        enterKey1(h);
+        std::array<std::uint8_t, 0x800> area = encrypted;
+        DUET_CHECK(!h.gc.decryptSecureArea(area.data(), area.size(),
+                                           kGameCode ^ 1u));
+        DUET_CHECK(!h.gc.decryptSecureArea(area.data(), 0x7FFu, kGameCode));
+        startKey1Command(h, kCipher1x, 4u);
+        DUET_CHECK(takeWord(h, 0u) == 0x813AC5FFu);
+        skipWords(h, 0u, 579u);
+        DUET_CHECK(takeWord(h, 0u) == 0xB72EE3D5u);
+    }
 }
 
 void testRegisterBanksAndMasks() {
@@ -1037,6 +1175,7 @@ void testKey2CommandsAndStuck() {
     }
 }
 
+
 void testSeedPortApplication() {
     // ARM9 writes seeds, then ROMCTRL bit 15 applies them to KEY2 state.
     {
@@ -1701,6 +1840,7 @@ void testMountUnmountResetSemantics() {
 int main() {
     testRomImageAndCartridge();
     testKeyTableLoading();
+    testSecureAreaDecryption();
     testRegisterBanksAndMasks();
     testExmemCntBehaviour();
     testStartGatingAndReset();

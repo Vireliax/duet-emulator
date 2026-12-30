@@ -152,10 +152,18 @@ bool writeBytes(memory::MemoryBus& memory, cpu::CpuModel cpu,
 
 bool writeCartRange(memory::MemoryBus& memory, cpu::CpuModel cpu,
                     const cart::Cartridge& cartridge, std::uint32_t romOffset,
-                    std::uint32_t ramAddress, std::uint32_t size) noexcept {
+                    std::uint32_t ramAddress, std::uint32_t size,
+                    const std::uint8_t* secureArea = nullptr) noexcept {
+    constexpr std::uint32_t kSecureAreaStart = 0x4000u;
+    constexpr std::uint32_t kSecureAreaSize = 0x800u;
     for (std::uint32_t i = 0u; i < size; ++i) {
-        if (!memory.write8(cpu, ramAddress + i,
-                           cartridge.readByte(romOffset + i))) {
+        const std::uint32_t address = romOffset + i;
+        std::uint8_t byte = cartridge.readByte(address);
+        if (secureArea != nullptr && address >= kSecureAreaStart &&
+            address < kSecureAreaStart + kSecureAreaSize) {
+            byte = secureArea[address - kSecureAreaStart];
+        }
+        if (!memory.write8(cpu, ramAddress + i, byte)) {
             return false;
         }
     }
@@ -210,8 +218,29 @@ bool setupDirectMemory(Machine& machine, const firmware::Firmware& firmware,
         return false;
     }
 
+    // Direct boot bypasses the BIOS, so the KEY1-encrypted first 2 KiB of
+    // the secure area (ROM 0x4000..0x47FF) is decrypted here when the ARM9
+    // code starts inside the secure area and a user key table is loaded. If
+    // the ID does not verify (for example an unencrypted homebrew image or a
+    // missing key table), the original bytes are copied unchanged.
+    std::array<std::uint8_t, 0x800> secureArea{};
+    const std::uint8_t* secureAreaPtr = nullptr;
+    const bool hasSecureArea = cart.arm9RomOffset >= 0x4000u &&
+                               cart.arm9RomOffset < 0x8000u &&
+                               cartridge.size() >= 0x4800u;
+    if (hasSecureArea) {
+        for (std::uint32_t i = 0u; i < secureArea.size(); ++i) {
+            secureArea[i] = cartridge.readByte(0x4000u + i);
+        }
+        const std::uint32_t gameCode = cartU32(cartridge, 0x0Cu);
+        (void)machine.gameCard().decryptSecureArea(secureArea.data(),
+                                                   secureArea.size(),
+                                                   gameCode);
+        secureAreaPtr = secureArea.data();
+    }
+
     if (!writeCartRange(memory, arm9, cartridge, cart.arm9RomOffset,
-                        cart.arm9Ram, cart.arm9Size) ||
+                        cart.arm9Ram, cart.arm9Size, secureAreaPtr) ||
         !writeCartRange(memory, arm7, cartridge, cart.arm7RomOffset,
                         cart.arm7Ram, cart.arm7Size)) {
         return false;

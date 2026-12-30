@@ -74,10 +74,12 @@ class MainActivity : Activity() {
     private lateinit var firmwareLabel: TextView
     private lateinit var bios7Label: TextView
     private lateinit var bios9Label: TextView
+    private lateinit var keyTableLabel: TextView
     private lateinit var pickRomButton: Button
     private lateinit var pickFirmwareButton: Button
     private lateinit var pickBios7Button: Button
     private lateinit var pickBios9Button: Button
+    private lateinit var pickKeyTableButton: Button
 
     // Emulator UI.
     private lateinit var topScreen: ImageView
@@ -239,11 +241,13 @@ class MainActivity : Activity() {
         firmwareLabel = assetLabel()
         bios7Label = assetLabel()
         bios9Label = assetLabel()
+        keyTableLabel = assetLabel()
 
         pickRomButton = assetButton("Choose") { pickAsset(KIND_ROM, REQUEST_ROM) }
         pickFirmwareButton = assetButton("Choose") { pickAsset(KIND_FIRMWARE, REQUEST_FIRMWARE) }
         pickBios7Button = assetButton("Choose") { pickAsset(KIND_BIOS7, REQUEST_BIOS7) }
         pickBios9Button = assetButton("Choose") { pickAsset(KIND_BIOS9, REQUEST_BIOS9) }
+        pickKeyTableButton = assetButton("Choose") { pickAsset(KIND_KEYTABLE, REQUEST_KEYTABLE) }
 
         val bootTitle = TextView(this).apply {
             text = "BOOT MODE"
@@ -292,7 +296,8 @@ class MainActivity : Activity() {
             setPadding(0, dp(12), 0, 0)
         }
         val note = TextView(this).apply {
-            text = "Duet does not include ROMs, firmware, or BIOS files. Use images you own. " +
+            text = "Duet does not include ROMs, firmware, BIOS files, or key tables. Use files you own. " +
+                "Direct boot of KEY1-encrypted ROMs needs the 0x1048-byte key table. " +
                 "Files are opened read-only through Android's document picker."
             textSize = 12f
             setTextColor(Color.rgb(142, 164, 178))
@@ -311,6 +316,7 @@ class MainActivity : Activity() {
         column.addView(assetRow("Firmware (256 KiB)", firmwareLabel, pickFirmwareButton))
         column.addView(assetRow("ARM7 BIOS (16 KiB)", bios7Label, pickBios7Button))
         column.addView(assetRow("ARM9 BIOS (4 KiB)", bios9Label, pickBios9Button))
+        column.addView(assetRow("Key table (optional, 4,168 bytes)", keyTableLabel, pickKeyTableButton))
         column.addView(bootTitle)
         column.addView(bootModeGroup)
         column.addView(startButton, LinearLayout.LayoutParams(
@@ -525,6 +531,7 @@ class MainActivity : Activity() {
             REQUEST_FIRMWARE -> KIND_FIRMWARE
             REQUEST_BIOS7 -> KIND_BIOS7
             REQUEST_BIOS9 -> KIND_BIOS9
+            REQUEST_KEYTABLE -> KIND_KEYTABLE
             else -> return
         }
         val uri = data.data ?: return
@@ -655,6 +662,7 @@ class MainActivity : Activity() {
                     KIND_FIRMWARE -> nativeLoadFirmware(handle, descriptor.fd)
                     KIND_BIOS7 -> nativeLoadBios7(handle, descriptor.fd)
                     KIND_BIOS9 -> nativeLoadBios9(handle, descriptor.fd)
+                    KIND_KEYTABLE -> nativeLoadKeyTable(handle, descriptor.fd)
                     else -> 4
                 }
             } ?: 4
@@ -673,6 +681,7 @@ class MainActivity : Activity() {
         KIND_FIRMWARE -> "Firmware"
         KIND_BIOS7 -> "ARM7 BIOS"
         KIND_BIOS9 -> "ARM9 BIOS"
+        KIND_KEYTABLE -> "Key table"
         else -> "File"
     }
 
@@ -707,6 +716,7 @@ class MainActivity : Activity() {
         firmwareLabel.text = assetLabelText(KIND_FIRMWARE, mask and ASSET_FIRMWARE != 0)
         bios7Label.text = assetLabelText(KIND_BIOS7, mask and ASSET_BIOS7 != 0)
         bios9Label.text = assetLabelText(KIND_BIOS9, mask and ASSET_BIOS9 != 0)
+        keyTableLabel.text = assetLabelText(KIND_KEYTABLE, mask and ASSET_KEYTABLE != 0)
         loaderReady = check == 0
         when {
             check == 0 -> {
@@ -740,7 +750,7 @@ class MainActivity : Activity() {
 
     private fun updateLoaderControls() {
         val enabled = sessionHandle != 0L && !operationInFlight && !loaderBusy && !emulatorActive
-        for (button in listOf(pickRomButton, pickFirmwareButton, pickBios7Button, pickBios9Button)) {
+        for (button in listOf(pickRomButton, pickFirmwareButton, pickBios7Button, pickBios9Button, pickKeyTableButton)) {
             button.isEnabled = enabled
         }
         firmwareRadio.isEnabled = enabled
@@ -1006,7 +1016,7 @@ class MainActivity : Activity() {
                 val height = view.height
                 if (width <= 0 || height <= 0 || event.x < 0f || event.y < 0f ||
                     event.x >= width || event.y >= height) {
-                    runOnOps { h -> nativeSetTouch(h, false, 0, 0) }
+                    runOnOps { h -> nativeSetTouch(h, false, 0, 0, 0) }
                     return true
                 }
                 val scale = minOf(width.toFloat() / FRAME_WIDTH, height.toFloat() / FRAME_HEIGHT)
@@ -1018,17 +1028,18 @@ class MainActivity : Activity() {
                 val relativeY = event.y - top
                 if (relativeX < 0f || relativeY < 0f ||
                     relativeX >= displayedWidth || relativeY >= displayedHeight) {
-                    runOnOps { h -> nativeSetTouch(h, false, 0, 0) }
+                    runOnOps { h -> nativeSetTouch(h, false, 0, 0, 0) }
                     return true
                 }
                 val x = (relativeX / scale).toInt().coerceIn(0, FRAME_WIDTH - 1)
                 val y = (relativeY / scale).toInt().coerceIn(0, FRAME_HEIGHT - 1)
-                runOnOps { h -> nativeSetTouch(h, true, x, y) }
+                val pressure = (event.pressure * 255f).toInt().coerceIn(1, 255)
+                runOnOps { h -> nativeSetTouch(h, true, x, y, pressure) }
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (inputEnabled) {
-                    runOnOps { h -> nativeSetTouch(h, false, 0, 0) }
+                    runOnOps { h -> nativeSetTouch(h, false, 0, 0, 0) }
                 }
                 return true
             }
@@ -1339,6 +1350,7 @@ class MainActivity : Activity() {
             "firmware-invalid" -> "The firmware image is not a valid Nintendo DS firmware."
             "bios7-wrong-size" -> "The ARM7 BIOS image must be exactly 16 KiB."
             "bios9-wrong-size" -> "The ARM9 BIOS image must be exactly 4 KiB."
+            "key-table-wrong-size" -> "The key table must be exactly 4,168 bytes (0x1048)."
             "busy" -> "Stop the current session before changing files."
             "not-running" -> "The emulator is not running."
             "not-paused" -> "The emulator is not paused."
@@ -1362,6 +1374,7 @@ class MainActivity : Activity() {
     private external fun nativeLoadFirmware(handle: Long, fd: Int): Int
     private external fun nativeLoadBios7(handle: Long, fd: Int): Int
     private external fun nativeLoadBios9(handle: Long, fd: Int): Int
+    private external fun nativeLoadKeyTable(handle: Long, fd: Int): Int
     private external fun nativeAssetMask(handle: Long): Int
     private external fun nativeCheckBoot(handle: Long, firmwareBoot: Boolean): Int
     private external fun nativeStart(handle: Long, firmwareBoot: Boolean): Int
@@ -1373,7 +1386,7 @@ class MainActivity : Activity() {
     private external fun nativeReadAudio(handle: Long, buffer: ShortArray, maxFrames: Int): Int
     private external fun nativeClearAudio(handle: Long)
     private external fun nativeSetButtons(handle: Long, pressedMask: Int)
-    private external fun nativeSetTouch(handle: Long, active: Boolean, x: Int, y: Int)
+    private external fun nativeSetTouch(handle: Long, active: Boolean, x: Int, y: Int, pressure: Int)
     private external fun nativeReleaseInputs(handle: Long)
     private external fun nativeFirmwareErrorName(handle: Long): String
     private external fun nativeBootStageName(handle: Long): String
@@ -1386,18 +1399,21 @@ class MainActivity : Activity() {
         const val REQUEST_FIRMWARE = 1002
         const val REQUEST_BIOS7 = 1003
         const val REQUEST_BIOS9 = 1004
+        const val REQUEST_KEYTABLE = 1005
 
         const val KIND_ROM = "rom"
         const val KIND_FIRMWARE = "firmware"
         const val KIND_BIOS7 = "bios7"
         const val KIND_BIOS9 = "bios9"
-        val ASSET_KINDS = arrayOf(KIND_ROM, KIND_FIRMWARE, KIND_BIOS7, KIND_BIOS9)
+        const val KIND_KEYTABLE = "keytable"
+        val ASSET_KINDS = arrayOf(KIND_ROM, KIND_FIRMWARE, KIND_BIOS7, KIND_BIOS9, KIND_KEYTABLE)
 
         // Must match nativeAssetMask() in native/src/jni.cpp.
         const val ASSET_ROM = 1
         const val ASSET_FIRMWARE = 2
         const val ASSET_BIOS7 = 4
         const val ASSET_BIOS9 = 8
+        const val ASSET_KEYTABLE = 16
 
         // Must match SessionError in native/include/duet/system/session.h.
         const val SESSION_FIRMWARE_INVALID = 9

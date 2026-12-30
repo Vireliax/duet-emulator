@@ -34,6 +34,7 @@ enum class SessionError : std::uint8_t {
     InvalidCartridge,
     BootFailed,
     ThreadCreateFailed,
+    KeyTableWrongSize,
 };
 
 const char* sessionErrorName(SessionError error) noexcept;
@@ -85,10 +86,16 @@ public:
     SessionError loadArm7Bios(const std::uint8_t* data, std::size_t size) noexcept;
     SessionError loadArm9Bios(const std::uint8_t* data, std::size_t size) noexcept;
 
+    // User-supplied KEY1 key table (exactly 0x1048 bytes). Used to decrypt
+    // KEY1 commands and the secure area during direct boot.
+    SessionError loadKeyTable(const std::uint8_t* data, std::size_t size) noexcept;
+    void clearKeyTable() noexcept;
+
     bool hasRom() const noexcept;
     bool hasFirmware() const noexcept;
     bool hasArm7Bios() const noexcept;
     bool hasArm9Bios() const noexcept;
+    bool hasKeyTable() const noexcept;
     firmware::FirmwareError lastFirmwareError() const noexcept;
 
     // --- Boot and continuous execution -------------------------------------
@@ -155,7 +162,11 @@ public:
     // applies the mask at its next safe slice boundary; Keypad keeps its
     // active-low KEYINPUT encoding.
     void setButtons(std::uint16_t pressedMask) noexcept;
-    void setTouch(bool active, std::uint16_t x, std::uint16_t y) noexcept;
+    // Pressure is a 1..255 contact-strength hint (0 becomes 1 while active)
+    // used for the emulated touchscreen's Z1/Z2 readings; it does not affect
+    // the X/Y coordinates or pen-down state.
+    void setTouch(bool active, std::uint16_t x, std::uint16_t y,
+                  std::uint8_t pressure = 128u) noexcept;
     void releaseInputs() noexcept;
 
     // Applied input state observed by the worker (test/diagnostic helpers).
@@ -163,6 +174,7 @@ public:
     bool touchActive() const noexcept;
     std::uint16_t touchX() const noexcept;
     std::uint16_t touchY() const noexcept;
+    std::uint8_t touchPressure() const noexcept;
 
 private:
     struct Impl;

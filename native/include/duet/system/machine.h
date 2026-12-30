@@ -13,6 +13,7 @@
 #include "duet/system/keypad.h"
 #include "duet/system/spi.h"
 #include "duet/system/system_bus.h"
+#include "duet/system/touchscreen.h"
 #include "duet/system/timers.h"
 #include "duet/video/display.h"
 #include "duet/video/frame_buffer.h"
@@ -159,6 +160,9 @@ public:
     SpiController& spi() noexcept { return spi_; }
     const SpiController& spi() const noexcept { return spi_; }
 
+    Touchscreen& touchscreen() noexcept { return touchscreen_; }
+    const Touchscreen& touchscreen() const noexcept { return touchscreen_; }
+
     BootController& boot() noexcept { return boot_; }
     const BootController& boot() const noexcept { return boot_; }
 
@@ -207,6 +211,7 @@ private:
     audio::SoundUnit audio_;
     cart::GameCardController gameCard_;
     firmware::Firmware firmware_;
+    Touchscreen touchscreen_;
     SpiController spi_;
     BootController boot_;
     SystemBus bus_;
