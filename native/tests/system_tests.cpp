@@ -2894,6 +2894,87 @@ void m7WriteOamEntry(VideoMemory& vm, unsigned index, std::uint16_t attr0,
     DUET_CHECK(vm.write16(kArm9, kM7Oam + base + 6u, 0u));
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 11: graphics completion helpers
+// ---------------------------------------------------------------------------
+
+constexpr std::uint32_t kM11PaletteB = 0x05000400u;
+constexpr std::uint32_t kM11OamB = 0x07000400u;
+constexpr std::uint32_t kM11VramB = 0x06200000u;
+constexpr std::uint32_t kM11ObjVramB = 0x06600000u;
+
+void m11WriteReg16(Machine& m, std::uint32_t address, std::uint16_t value) {
+    DUET_CHECK(m.bus().write16(kArm9, address, value));
+}
+
+void m11WriteReg32(Machine& m, std::uint32_t address, std::uint32_t value) {
+    DUET_CHECK(m.bus().write32(kArm9, address, value));
+}
+
+void m11SetBgPalette(VideoMemory& vm, unsigned engine, unsigned index,
+                     std::uint16_t color) {
+    const std::uint32_t base = engine == 0u ? 0x05000000u : kM11PaletteB;
+    DUET_CHECK(vm.write16(kArm9, base + index * 2u, color));
+}
+
+void m11SetObjPalette(VideoMemory& vm, unsigned engine, unsigned index,
+                      std::uint16_t color) {
+    const std::uint32_t base = engine == 0u ? 0x05000200u : 0x05000600u;
+    DUET_CHECK(vm.write16(kArm9, base + index * 2u, color));
+}
+
+void m11WriteVram16(VideoMemory& vm, std::uint32_t address,
+                    std::uint16_t value) {
+    DUET_CHECK(vm.write16(kArm9, address, value));
+}
+
+void m11WriteVramBytes(VideoMemory& vm, std::uint32_t address,
+                       const std::uint8_t* bytes, std::uint32_t count) {
+    for (std::uint32_t i = 0u; i < count; i += 2u) {
+        const std::uint16_t lo = bytes[i];
+        const std::uint16_t hi = (i + 1u < count) ? bytes[i + 1u] : 0u;
+        DUET_CHECK(vm.write16(kArm9, address + i,
+                              static_cast<std::uint16_t>(lo | (hi << 8))));
+    }
+}
+
+void m11FillVram(VideoMemory& vm, std::uint32_t address, std::uint8_t value,
+                 std::uint32_t byteCount) {
+    for (std::uint32_t i = 0u; i < byteCount; i += 2u) {
+        const std::uint16_t pair =
+            static_cast<std::uint16_t>(value | (value << 8));
+        DUET_CHECK(vm.write16(kArm9, address + i, pair));
+    }
+}
+
+void m11WriteOamEntry(VideoMemory& vm, unsigned engine, unsigned index,
+                      std::uint16_t attr0, std::uint16_t attr1,
+                      std::uint16_t attr2) {
+    const std::uint32_t base =
+        (engine == 0u ? 0x07000000u : kM11OamB) + index * 8u;
+    DUET_CHECK(vm.write16(kArm9, base, attr0));
+    DUET_CHECK(vm.write16(kArm9, base + 2u, attr1));
+    DUET_CHECK(vm.write16(kArm9, base + 4u, attr2));
+    DUET_CHECK(vm.write16(kArm9, base + 6u, 0u));
+}
+
+void m11DisableOamFrom(VideoMemory& vm, unsigned engine, unsigned first) {
+    for (unsigned index = first; index < 128u; ++index) {
+        m11WriteOamEntry(vm, engine, index, 0x0200u, 0u, 0u);
+    }
+}
+
+void m11WriteOamHalfword(VideoMemory& vm, unsigned engine,
+                         std::uint32_t byteOffset, std::uint16_t value) {
+    DUET_CHECK(vm.write16(
+        kArm9, (engine == 0u ? 0x07000000u : kM11OamB) + byteOffset, value));
+}
+
+void m11MapBank(VideoMemory& vm, unsigned bank, std::uint8_t value) {
+    vm.writeBankControl(bank, value);
+    DUET_CHECK(vm.readBankControl(bank) == (value & VideoMemory::kBankMasks[bank]));
+}
+
 void testM7VramBankControlsPalettesAndOam() {
     Machine m;
     SystemBus& bus = m.bus();
@@ -4107,8 +4188,10 @@ void testM7RendererSpritesAndPriority() {
         DUET_CHECK(fb.at(18u, 10u) == 0xFF000000u);
         DUET_CHECK(fb.at(19u, 10u) == 0xFF00FF00u);
 
-        // Skip disabled, affine, double-size affine, semi-transparent, OBJ
-        // window, bitmap, and prohibited-shape sprites. Reset OAM first.
+        // Milestone 11: disabled sprites stay skipped, OBJ-window sprites do
+        // not composite, and bitmap sprites with alpha nibble 0 are invisible.
+        // Affine, double-size affine, semi-transparent, and shape-3 sprites
+        // render with the reference tables (shape 3 uses size indices 12-15).
         for (unsigned i = 0u; i < 16u; ++i) {
             m7WriteOamEntry(vm, i, 0x0200u, 0u, 0u);  // disabled offscreen
         }
@@ -4124,14 +4207,14 @@ void testM7RendererSpritesAndPriority() {
         m7WriteOamEntry(vm, 6u, 100u | 0x0C00u, 70u, 20u);    // bitmap OBJ
         m7WriteOamEntry(vm, 7u, 100u | 0xC000u, 80u, 20u);    // prohibited shape
         m.renderer().render(vm, display, fb);
-        DUET_CHECK(fb.at(10u, 100u) == 0xFFFF0000u);  // only the normal sprite
-        DUET_CHECK(fb.at(20u, 100u) == 0xFF000000u);
-        DUET_CHECK(fb.at(30u, 100u) == 0xFF000000u);
-        DUET_CHECK(fb.at(40u, 100u) == 0xFF000000u);
-        DUET_CHECK(fb.at(50u, 100u) == 0xFF000000u);
-        DUET_CHECK(fb.at(60u, 100u) == 0xFF000000u);
-        DUET_CHECK(fb.at(70u, 100u) == 0xFF000000u);
-        DUET_CHECK(fb.at(80u, 100u) == 0xFF000000u);
+        DUET_CHECK(fb.at(10u, 100u) == 0xFFFF0000u);  // normal
+        DUET_CHECK(fb.at(20u, 100u) == 0xFF000000u);  // disabled
+        DUET_CHECK(fb.at(30u, 100u) == 0xFFFF0000u);  // affine (identity)
+        DUET_CHECK(fb.at(40u, 100u) == 0xFFFF0000u);  // double-size affine
+        DUET_CHECK(fb.at(50u, 100u) == 0xFFFF0000u);  // semi-transparent
+        DUET_CHECK(fb.at(60u, 100u) == 0xFF000000u);  // OBJ window only
+        DUET_CHECK(fb.at(70u, 100u) == 0xFF000000u);  // bitmap, alpha nibble 0
+        DUET_CHECK(fb.at(80u, 100u) == 0xFFFF0000u);  // shape 3 size 0 (8x8)
     }
 
     // --- Composition with BGs: priority and sprite index order ---
@@ -4281,6 +4364,1216 @@ void testM7FrameDeliveryThroughMachine() {
     DUET_CHECK(m.frameSink() == nullptr);
     m.runMasterCycles(Machine::kDisplayFrameCycles);
     DUET_CHECK(sink.frames == 3u);
+}
+
+void testM11DisplayRegistersAndExtendedPalettes() {
+    // --- Engine-relative MMIO registers, masks, and reset ---
+    {
+        Machine m;
+        SystemBus& bus = m.bus();
+        DisplayController& display = m.display();
+        std::uint16_t half = 0u;
+        std::uint32_t word = 0u;
+
+        // BG2/BG3 affine parameters on Engine A (0x04000020..0x0400003C).
+        for (unsigned affine = 0u; affine < 2u; ++affine) {
+            for (unsigned param = 0u; param < 4u; ++param) {
+                const std::uint32_t address =
+                    0x04000020u + affine * 0x10u + param * 2u;
+                const std::uint16_t value = static_cast<std::uint16_t>(
+                    0x1100u + affine * 0x0100u + param * 0x0011u);
+                DUET_CHECK(bus.write16(kArm9, address, value));
+                DUET_CHECK(bus.read16(kArm9, address, half));
+                DUET_CHECK(half == value);
+                DUET_CHECK(display.readBgParam(DisplayController::kEngineA,
+                                               affine, param) == value);
+            }
+        }
+        // Engine B affine parameter at 0x04001036.
+        DUET_CHECK(bus.write16(kArm9, 0x04001036u, 0x7FFFu));
+        DUET_CHECK(bus.read16(kArm9, 0x04001036u, half));
+        DUET_CHECK(half == 0x7FFFu);
+        DUET_CHECK(display.readBgParam(DisplayController::kEngineB, 1u, 3u) ==
+                   0x7FFFu);
+
+        // Reference points: word and halfword accesses share one register.
+        DUET_CHECK(bus.write32(kArm9, 0x04000028u, 0x12345678u));
+        DUET_CHECK(bus.read32(kArm9, 0x04000028u, word));
+        DUET_CHECK(word == 0x12345678u);
+        DUET_CHECK(bus.read16(kArm9, 0x04000028u, half));
+        DUET_CHECK(half == 0x5678u);
+        DUET_CHECK(bus.read16(kArm9, 0x0400002Au, half));
+        DUET_CHECK(half == 0x1234u);
+        DUET_CHECK(bus.write16(kArm9, 0x04000028u, 0xABCDu));
+        DUET_CHECK(bus.write16(kArm9, 0x0400002Au, 0x0FF0u));
+        DUET_CHECK(display.readBgRefX(DisplayController::kEngineA, 0u) ==
+                   0x0FF0ABCDu);
+        DUET_CHECK(bus.write32(kArm9, 0x04000038u, 0x87654321u));
+        DUET_CHECK(display.readBgRefX(DisplayController::kEngineA, 1u) ==
+                   0x87654321u);
+        DUET_CHECK(bus.write32(kArm9, 0x0400102Cu, 0x0AAAA555u));
+        DUET_CHECK(display.readBgRefY(DisplayController::kEngineB, 0u) ==
+                   0x0AAAA555u);
+
+        // Windows and effects on Engine A and Engine B.
+        DUET_CHECK(bus.write16(kArm9, 0x04000040u, 0x1234u));  // WIN0H
+        DUET_CHECK(bus.write16(kArm9, 0x04000042u, 0x5678u));  // WIN1H
+        DUET_CHECK(bus.write16(kArm9, 0x04000044u, 0x9ABCu));  // WIN0V
+        DUET_CHECK(bus.write16(kArm9, 0x04000046u, 0xDEF0u));  // WIN1V
+        DUET_CHECK(bus.read16(kArm9, 0x04000044u, half));
+        DUET_CHECK(half == 0x9ABCu);
+        DUET_CHECK(display.readWinH(DisplayController::kEngineA, 1u) == 0x5678u);
+        DUET_CHECK(display.readWinV(DisplayController::kEngineA, 0u) == 0x9ABCu);
+        DUET_CHECK(bus.write16(kArm9, 0x04000048u, 0xFFFFu));  // WININ
+        DUET_CHECK(bus.read16(kArm9, 0x04000048u, half));
+        DUET_CHECK(half == DisplayController::kWinInOutMask);
+        DUET_CHECK(bus.write16(kArm9, 0x0400004Au, 0xFFFFu));  // WINOUT
+        DUET_CHECK(bus.read16(kArm9, 0x0400004Au, half));
+        DUET_CHECK(half == DisplayController::kWinInOutMask);
+        DUET_CHECK(bus.write16(kArm9, 0x0400004Cu, 0xFEDCu));  // MOSAIC
+        DUET_CHECK(display.readMosaic(DisplayController::kEngineA) == 0xFEDCu);
+        DUET_CHECK(bus.write16(kArm9, 0x04000050u, 0xFFFFu));  // BLDCNT
+        DUET_CHECK(bus.read16(kArm9, 0x04000050u, half));
+        DUET_CHECK(half == 0x3FFFu);
+        DUET_CHECK(bus.write16(kArm9, 0x04000052u, 0xFFFFu));  // BLDALPHA
+        DUET_CHECK(bus.read16(kArm9, 0x04000052u, half));
+        DUET_CHECK(half == DisplayController::kBldAlphaMask);
+        DUET_CHECK(bus.write16(kArm9, 0x04000054u, 0xFFFFu));  // BLDY
+        DUET_CHECK(bus.read16(kArm9, 0x04000054u, half));
+        DUET_CHECK(half == 0x001Fu);
+        DUET_CHECK(bus.write16(kArm9, 0x0400006Cu, 0xFFFFu));  // MASTER_BRIGHT
+        DUET_CHECK(bus.read16(kArm9, 0x0400006Cu, half));
+        DUET_CHECK(half == DisplayController::kMasterBrightMask);
+
+        // Engine B mirrors.
+        DUET_CHECK(bus.write16(kArm9, 0x04001040u, 0x0A1Eu));
+        DUET_CHECK(display.readWinH(DisplayController::kEngineB, 0u) == 0x0A1Eu);
+        DUET_CHECK(bus.write16(kArm9, 0x0400104Au, 0x1500u));
+        DUET_CHECK(display.readWinOut(DisplayController::kEngineB) == 0x1500u);
+        DUET_CHECK(bus.write16(kArm9, 0x0400104Cu, 0x0022u));
+        DUET_CHECK(display.readMosaic(DisplayController::kEngineB) == 0x0022u);
+        DUET_CHECK(bus.write16(kArm9, 0x04001052u, 0x0808u));
+        DUET_CHECK(display.readBldAlpha(DisplayController::kEngineB) == 0x0808u);
+        DUET_CHECK(bus.write16(kArm9, 0x04001054u, 0x0008u));
+        DUET_CHECK(display.readBldY(DisplayController::kEngineB) == 0x0008u);
+        DUET_CHECK(bus.write16(kArm9, 0x0400106Cu, 0x4008u));
+        DUET_CHECK(display.readMasterBright(DisplayController::kEngineB) ==
+                   0x4008u);
+        // Engine A registers are unaffected by Engine B writes.
+        DUET_CHECK(display.readWinOut(DisplayController::kEngineA) ==
+                   DisplayController::kWinInOutMask);
+        DUET_CHECK(display.readMasterBright(DisplayController::kEngineA) ==
+                   DisplayController::kMasterBrightMask);
+
+        // 3D display control stays unmapped.
+        DUET_CHECK(!bus.read32(kArm9, 0x04000060u, word));
+        DUET_CHECK(!bus.write16(kArm9, 0x04000060u, 0x0001u));
+
+        // reset() clears all new registers on both engines.
+        display.reset();
+        for (unsigned engine = 0u; engine < 2u; ++engine) {
+            for (unsigned affine = 0u; affine < 2u; ++affine) {
+                for (unsigned param = 0u; param < 4u; ++param) {
+                    DUET_CHECK(display.readBgParam(engine, affine, param) == 0u);
+                }
+                DUET_CHECK(display.readBgRefX(engine, affine) == 0u);
+                DUET_CHECK(display.readBgRefY(engine, affine) == 0u);
+            }
+            for (unsigned window = 0u; window < 2u; ++window) {
+                DUET_CHECK(display.readWinH(engine, window) == 0u);
+                DUET_CHECK(display.readWinV(engine, window) == 0u);
+            }
+            DUET_CHECK(display.readWinIn(engine) == 0u);
+            DUET_CHECK(display.readWinOut(engine) == 0u);
+            DUET_CHECK(display.readMosaic(engine) == 0u);
+            DUET_CHECK(display.readBldCnt(engine) == 0u);
+            DUET_CHECK(display.readBldAlpha(engine) == 0u);
+            DUET_CHECK(display.readBldY(engine) == 0u);
+            DUET_CHECK(display.readMasterBright(engine) == 0u);
+        }
+    }
+
+    // --- Extended palette backing stores and CPU unmapping ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        std::uint16_t half = 0u;
+        constexpr unsigned A = VideoMemory::kEngineA;
+
+        // Engine A BG: bank F mode 4 OFS=1 fills ext slots 2 and 3.
+        m11MapBank(vm, 5u, 0x81u);  // F: ABG mode 1 OFS 0 for loading
+        m11WriteVram16(vm, 0x06000000u + 0x0000u, 0x001Fu);  // slot 2 [0]
+        m11WriteVram16(vm, 0x06000000u + 0x0002u, 0x7C00u);  // slot 2 [1]
+        m11WriteVram16(vm, 0x06000000u + 0x2000u, 0x03E0u);  // slot 3 [0]
+        m11MapBank(vm, 5u, 0x8Cu);  // F: ABG ext palette, OFS=1
+        DUET_CHECK(vm.extBgPaletteColor(A, 2u, 0u) == 0x001Fu);
+        DUET_CHECK(vm.extBgPaletteColor(A, 2u, 1u) == 0x7C00u);
+        DUET_CHECK(vm.extBgPaletteColor(A, 3u, 0u) == 0x03E0u);
+        // CPU-accessible window reads zero while in ext-palette mode.
+        DUET_CHECK(vm.read16(kArm9, 0x06000000u, half));
+        DUET_CHECK(half == 0u);
+        // Same bank with OFS=0 fills ext slots 0 and 1 instead.
+        m11MapBank(vm, 5u, 0x84u);
+        DUET_CHECK(vm.extBgPaletteColor(A, 0u, 0u) == 0x001Fu);
+        DUET_CHECK(vm.extBgPaletteColor(A, 1u, 0u) == 0x03E0u);
+        DUET_CHECK(vm.extBgPaletteColor(A, 2u, 0u) == 0u);
+
+        // Bank G mode 4 OFS=0 overlaps F in ext slots 0 and 1; reads OR.
+        m11MapBank(vm, 6u, 0x81u);  // G: ABG mode 1 OFS 0 for loading
+        m11WriteVram16(vm, 0x06000000u, 0x03E0u);
+        m11MapBank(vm, 6u, 0x84u);  // G: ABG ext palette OFS 0
+        DUET_CHECK(vm.extBgPaletteColor(A, 0u, 0u) == (0x001Fu | 0x03E0u));
+        DUET_CHECK(vm.extBgPaletteColor(A, 1u, 0u) == (0x03E0u | 0x0000u));
+        DUET_CHECK(vm.read16(kArm9, 0x06000000u, half));
+        DUET_CHECK(half == 0u);
+    }
+
+    // --- Engine B BG extended palette via bank H mode 2 ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        std::uint16_t half = 0u;
+        constexpr unsigned B = VideoMemory::kEngineB;
+        m11MapBank(vm, 7u, 0x81u);  // H: BBG mode 1 OFS 0 for loading
+        m11WriteVram16(vm, kM11VramB + 0x0000u, 0x7C00u);
+        m11WriteVram16(vm, kM11VramB + 0x2000u, 0x03E0u);
+        m11WriteVram16(vm, kM11VramB + 0x4000u, 0x001Fu);
+        m11WriteVram16(vm, kM11VramB + 0x6000u, 0x7FFFu);
+        m11MapBank(vm, 7u, 0x82u);  // H: BBG ext palette
+        DUET_CHECK(vm.extBgPaletteColor(B, 0u, 0u) == 0x7C00u);
+        DUET_CHECK(vm.extBgPaletteColor(B, 1u, 0u) == 0x03E0u);
+        DUET_CHECK(vm.extBgPaletteColor(B, 2u, 0u) == 0x001Fu);
+        DUET_CHECK(vm.extBgPaletteColor(B, 3u, 0u) == 0x7FFFu);
+        DUET_CHECK(vm.read16(kArm9, kM11VramB, half));
+        DUET_CHECK(half == 0u);
+    }
+
+    // --- Engine A OBJ extended palette via bank G mode 5 ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        std::uint16_t half = 0u;
+        m11MapBank(vm, 6u, 0x82u);  // G: AOBJ mode 2 OFS 0 for loading
+        m11WriteVram16(vm, 0x06400000u + 5u * 2u, 0x03E0u);
+        m11MapBank(vm, 6u, 0x85u);  // G: AOBJ ext palette
+        DUET_CHECK(vm.extObjPaletteColor(VideoMemory::kEngineA, 5u) == 0x03E0u);
+        DUET_CHECK(vm.read16(kArm9, 0x06400000u, half));
+        DUET_CHECK(half == 0u);
+    }
+
+    // --- Engine B OBJ extended palette via bank I mode 3 ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        std::uint16_t half = 0u;
+        m11MapBank(vm, 8u, 0x82u);  // I: BOBJ mode 2 OFS 0 for loading
+        m11WriteVram16(vm, kM11ObjVramB + 7u * 2u, 0x7C00u);
+        m11MapBank(vm, 8u, 0x83u);  // I: BOBJ ext palette
+        DUET_CHECK(vm.extObjPaletteColor(VideoMemory::kEngineB, 7u) == 0x7C00u);
+        DUET_CHECK(vm.read16(kArm9, kM11ObjVramB, half));
+        DUET_CHECK(half == 0u);
+    }
+
+    // --- 8bpp text BG picks extended palette with DISPCNT bit 30 ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        // Bank F ext slot 2 gets red at bank 2 index 1 (2*256+1 = 513).
+        m11MapBank(vm, 5u, 0x81u);  // F ABG mode 1 OFS 0 for loading
+        m11WriteVram16(vm, 0x06000000u + 513u * 2u, 0x001Fu);
+        m11MapBank(vm, 5u, 0x8Cu);  // F ext BG OFS 1 -> slots 2 and 3
+        // Bank A holds tile data at 0 and the map at 0x800.
+        m11MapBank(vm, 0u, 0x81u);
+        m11FillVram(vm, 0x06000000u, 0x01u, 64u);  // tile 0: all index 1
+        m11WriteVram16(vm, 0x06000800u, 0x2000u);  // tile 0, palette bank 2
+        m11SetBgPalette(vm, 0u, 1u, 0x03E0u);      // standard palette green
+        // BG0CNT: 8bpp, screen base 1, bit 13 selects ext slot 2.
+        m11WriteReg16(m, kM7BgCntA, 0x2180u);
+        // DISPCNT: mode 0, BG0 on, display mode 1, BG ext palette (bit 30).
+        m11WriteReg32(m, kM7DispCntA, 0x40010100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(7u, 7u) == 0xFFFF0000u);
+        // Without bit 30 the standard palette index 1 (green) is used.
+        m11WriteReg32(m, kM7DispCntA, 0x00010100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+    }
+}
+
+void testM11BackgroundModesAndTransforms() {
+    // --- Classic affine BG2 (mode 2): identity, translation, wrap, overflow ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11SetBgPalette(vm, 0u, 2u, 0x03E0u);  // green
+        m11FillVram(vm, 0x06000000u, 0x01u, 64u);  // tile 0: index 1
+        m11FillVram(vm, 0x06000040u, 0x02u, 64u);  // tile 1: index 2
+        // 8-bit map at 0x800: map[0]=tile0, map[1]=tile1, map[16]=tile1.
+        m11WriteVram16(vm, 0x06000800u, 0x0100u);
+        m11WriteVram16(vm, 0x06000810u, 0x0001u);
+        m11WriteReg16(m, kM7BgCntA + 4u, 0x0100u);  // BG2CNT: screen base 1
+        m11WriteReg32(m, kM7DispCntA, 0x00010402u); // mode 2, BG2, display 1
+        m11WriteReg16(m, 0x04000020u, 0x0100u);  // PA
+        m11WriteReg16(m, 0x04000022u, 0x0000u);  // PB
+        m11WriteReg16(m, 0x04000024u, 0x0000u);  // PC
+        m11WriteReg16(m, 0x04000026u, 0x0100u);  // PD
+        m11WriteReg32(m, 0x04000028u, 0u);       // refX
+        m11WriteReg32(m, 0x0400002Cu, 0u);       // refY
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(7u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(8u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(15u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(16u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 8u) == 0xFF00FF00u);  // map row 1
+        // Translate by 8 texels: pixel 0 samples map[1].
+        m11WriteReg32(m, 0x04000028u, 0x00000800u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(8u, 0u) == 0xFFFF0000u);
+        // Overflow: refX=128 texels is outside the 128-dot area.
+        m11WriteReg32(m, 0x04000028u, 0x00008000u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        DUET_CHECK(fb.at(8u, 0u) == 0xFF000000u);
+        // Wrap enabled (BG2CNT bit 13) wraps refX 0x8000 back to x=0.
+        m11WriteReg16(m, kM7BgCntA + 4u, 0x2100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(8u, 0u) == 0xFF00FF00u);
+        // Vertical translation by 8 texels via refY.
+        m11WriteReg16(m, kM7BgCntA + 4u, 0x0100u);
+        m11WriteReg32(m, 0x04000028u, 0u);
+        m11WriteReg32(m, 0x0400002Cu, 0x00000800u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(0u, 8u) == 0xFFFF0000u);
+    }
+
+    // --- Extended affine BG3 (mode 3): 16-bit map, flips, wrap, overflow ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);
+        m11SetBgPalette(vm, 0u, 2u, 0x03E0u);
+        std::uint8_t tile[64];
+        for (unsigned i = 0u; i < 64u; ++i) tile[i] = 2u;
+        tile[0] = 1u;  // row 0, col 0 red; everything else green
+        m11WriteVramBytes(vm, 0x06000000u, tile, 64u);
+        std::uint8_t tile1[64];
+        for (unsigned i = 0u; i < 64u; ++i) tile1[i] = 1u;
+        m11WriteVramBytes(vm, 0x06000040u, tile1, 64u);
+        // 16-bit map at 0x800: tile0, tile1, tile0 hflip, tile0 vflip.
+        m11WriteVram16(vm, 0x06000800u + 0u, 0x0000u);
+        m11WriteVram16(vm, 0x06000800u + 2u, 0x0001u);
+        m11WriteVram16(vm, 0x06000800u + 4u, 0x0400u);
+        m11WriteVram16(vm, 0x06000800u + 6u, 0x0800u);
+        m11WriteReg16(m, kM7BgCntA + 6u, 0x0100u);
+        m11WriteReg32(m, kM7DispCntA, 0x00010803u);  // mode 3, BG3, display 1
+        m11WriteReg16(m, 0x04000030u, 0x0100u);  // PA
+        m11WriteReg16(m, 0x04000032u, 0x0000u);  // PB
+        m11WriteReg16(m, 0x04000034u, 0x0000u);  // PC
+        m11WriteReg16(m, 0x04000036u, 0x0100u);  // PD
+        m11WriteReg32(m, 0x04000038u, 0u);       // refX
+        m11WriteReg32(m, 0x0400003Cu, 0u);       // refY
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(7u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(8u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(16u, 0u) == 0xFF00FF00u);  // hflip: col 0 -> tex 7
+        DUET_CHECK(fb.at(23u, 0u) == 0xFFFF0000u);  // hflip: col 7 -> tex 0
+        DUET_CHECK(fb.at(24u, 0u) == 0xFF00FF00u);  // vflip: row 0 -> tex row 7
+        DUET_CHECK(fb.at(24u, 7u) == 0xFFFF0000u);  // vflip: row 7 -> tex row 0
+        // Overflow and wrap via BG3CNT bit 13.
+        m11WriteReg32(m, 0x04000038u, 0x00008000u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        m11WriteReg16(m, kM7BgCntA + 6u, 0x2100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+    }
+
+    // --- Mode 3 BG3 direct-color bitmap with alpha flag ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);
+        // BG3CNT: bitmap (bit 7), direct color (bit 2), base 0.
+        m11WriteReg16(m, kM7BgCntA + 6u, 0x0084u);
+        m11WriteReg32(m, kM7DispCntA, 0x00010803u);
+        m11WriteReg16(m, 0x04000030u, 0x0100u);
+        m11WriteReg16(m, 0x04000032u, 0x0000u);
+        m11WriteReg16(m, 0x04000034u, 0x0000u);
+        m11WriteReg16(m, 0x04000036u, 0x0100u);
+        m11WriteReg32(m, 0x04000038u, 0u);
+        m11WriteReg32(m, 0x0400003Cu, 0u);
+        m11WriteVram16(vm, 0x06000000u, 0x801Fu);        // alpha=1, red
+        m11WriteVram16(vm, 0x06000002u, 0x001Fu);        // alpha=0 -> clear
+        m11WriteVram16(vm, 0x06000000u + 256u, 0x83E0u); // row 1 green
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFF000000u);
+        DUET_CHECK(fb.at(0u, 1u) == 0xFF00FF00u);
+        // Overflow and wrap on the bitmap layer.
+        m11WriteReg32(m, 0x04000038u, 0x00008000u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        m11WriteReg16(m, kM7BgCntA + 6u, 0x2084u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+    }
+
+    // --- Mode 5 BG2 256-color bitmap with screen base and wrap ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11SetBgPalette(vm, 0u, 2u, 0x03E0u);  // green
+        // BG2CNT: bitmap, 256-color, screen base 1 -> base 0x4000.
+        m11WriteReg16(m, kM7BgCntA + 4u, 0x0180u);
+        m11WriteReg32(m, kM7DispCntA, 0x00010405u);  // mode 5, BG2, display 1
+        m11WriteReg16(m, 0x04000020u, 0x0100u);
+        m11WriteReg16(m, 0x04000022u, 0x0000u);
+        m11WriteReg16(m, 0x04000024u, 0x0000u);
+        m11WriteReg16(m, 0x04000026u, 0x0100u);
+        m11WriteReg32(m, 0x04000028u, 0u);
+        m11WriteReg32(m, 0x0400002Cu, 0u);
+        m11WriteVram16(vm, 0x06004000u + 0u, 0x0201u);   // byte0=1, byte1=2
+        m11WriteVram16(vm, 0x06004000u + 128u, 0x0001u); // row 1, x=0 = 1
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(0u, 1u) == 0xFFFF0000u);
+        // Overflow then wrap with bit 13.
+        m11WriteReg32(m, 0x04000028u, 0x00008000u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        m11WriteReg16(m, kM7BgCntA + 4u, 0x2180u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+    }
+
+    // --- Mode 4: BG2 affine map ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);
+        m11FillVram(vm, 0x06000000u, 0x01u, 64u);  // tile 0 index 1 (8bpp)
+        m11WriteVram16(vm, 0x06000800u, 0x0000u);  // 8-bit map[0] = tile 0
+        m11WriteReg16(m, kM7BgCntA + 4u, 0x0100u);
+        m11WriteReg32(m, kM7DispCntA, 0x00010404u);  // mode 4, BG2, display 1
+        m11WriteReg16(m, 0x04000020u, 0x0100u);
+        m11WriteReg16(m, 0x04000022u, 0x0000u);
+        m11WriteReg16(m, 0x04000024u, 0x0000u);
+        m11WriteReg16(m, 0x04000026u, 0x0100u);
+        m11WriteReg32(m, 0x04000028u, 0u);
+        m11WriteReg32(m, 0x0400002Cu, 0u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(255u, 191u) == 0xFF000000u);  // outside 128x128 map
+    }
+
+    // --- Mode 6 BG2 large 256-color bitmap (512x1024) ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11SetBgPalette(vm, 0u, 2u, 0x03E0u);  // green
+        m11SetBgPalette(vm, 0u, 3u, 0x7C00u);  // blue
+        // BG2CNT size 0 (512x1024); large bitmap ignores screen base.
+        m11WriteReg16(m, kM7BgCntA + 4u, 0x0100u);
+        m11WriteReg32(m, kM7DispCntA, 0x00010406u);  // mode 6, BG2, display 1
+        m11WriteReg16(m, 0x04000020u, 0x0100u);
+        m11WriteReg16(m, 0x04000022u, 0x0000u);
+        m11WriteReg16(m, 0x04000024u, 0x0000u);
+        m11WriteReg16(m, 0x04000026u, 0x0100u);
+        m11WriteReg32(m, 0x04000028u, 0u);
+        m11WriteReg32(m, 0x0400002Cu, 0u);
+        m11WriteVram16(vm, 0x06000000u + 0u, 0x0201u);   // x0=1, x1=2
+        m11WriteVram16(vm, 0x06000000u + 512u, 0x0003u); // y1,x0 = 3 (blue)
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(0u, 1u) == 0xFF0000FFu);
+        DUET_CHECK(fb.at(2u, 0u) == 0xFF000000u);  // index 0 transparent
+        // Overflow then wrap: refX = 512 texels = 0x20000.
+        m11WriteReg32(m, 0x04000028u, 0x00020000u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        m11WriteReg16(m, kM7BgCntA + 4u, 0x2100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+    }
+
+    // --- Mode 7 reserved mode behaves as text BG0/BG1 ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);
+        std::uint8_t tile[32];
+        for (unsigned i = 0u; i < 32u; ++i) tile[i] = 0x11u;
+        m11WriteVramBytes(vm, 0x06000000u, tile, 32u);
+        m11WriteReg16(m, kM7BgCntA, 0x0100u);
+        m11WriteReg32(m, kM7DispCntA, 0x00010107u);  // mode 7, BG0, display 1
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        // BG2 is not a layer in mode 7: only BG2 enabled -> blank.
+        m11WriteReg32(m, kM7DispCntA, 0x00010407u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+    }
+
+    // --- Engine B: text BG0, extended affine BG2, large bitmap ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 2u, 0x84u);  // bank C -> Engine B BG
+        m11SetBgPalette(vm, 1u, 1u, 0x7C00u);  // blue
+        std::uint8_t tile[32];
+        for (unsigned i = 0u; i < 32u; ++i) tile[i] = 0x11u;
+        m11WriteVramBytes(vm, kM11VramB, tile, 32u);  // tile 0 at 0
+        m11WriteReg16(m, kM7BgCntB, 0x0100u);  // screen base 1, 4bpp
+        m11WriteReg32(m, kM7DispCntB, 0x00010100u);  // mode 0, BG0, display 1
+        m.renderer().renderEngine(vm, m.display(), Renderer::kEngineB, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF0000FFu);
+        // Engine A remains blank white (DISPCNT=0 is display mode 0).
+        m.renderer().renderEngine(vm, m.display(), Renderer::kEngineA, fb);
+        DUET_CHECK(fb.at(0u, 0u) == FrameBuffer::kWhite);
+
+        // Engine B mode 5: BG2 extended affine (16-bit map).
+        m11SetBgPalette(vm, 1u, 2u, 0x03E0u);  // green
+        std::uint8_t tile2[64];
+        for (unsigned i = 0u; i < 64u; ++i) tile2[i] = 2u;
+        m11WriteVramBytes(vm, kM11VramB + 0x40u, tile2, 64u);  // tile 1
+        m11WriteVram16(vm, kM11VramB + 0x800u, 0x0001u);  // map[0] = tile 1
+        m11WriteReg16(m, kM7BgCntB + 4u, 0x0100u);  // BG2CNT extended affine
+        m11WriteReg32(m, kM7DispCntB, 0x00010405u);  // mode 5, BG2 on
+        m11WriteReg16(m, 0x04001020u, 0x0100u);
+        m11WriteReg16(m, 0x04001022u, 0x0000u);
+        m11WriteReg16(m, 0x04001024u, 0x0000u);
+        m11WriteReg16(m, 0x04001026u, 0x0100u);
+        m11WriteReg32(m, 0x04001028u, 0u);
+        m11WriteReg32(m, 0x0400102Cu, 0u);
+        m.renderer().renderEngine(vm, m.display(), Renderer::kEngineB, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+
+        // Engine B mode 6: large bitmap is also drawn (reference behavior).
+        m11SetBgPalette(vm, 1u, 3u, 0x001Fu);  // red
+        m11WriteVram16(vm, kM11VramB, 0x0103u);  // byte0 = 3 (red), byte1 = 1
+        m11WriteReg16(m, kM7BgCntB + 4u, 0x0000u);
+        m11WriteReg32(m, kM7DispCntB, 0x00010406u);  // mode 6, BG2 on
+        m11WriteReg16(m, 0x04001020u, 0x0100u);
+        m11WriteReg16(m, 0x04001022u, 0x0000u);
+        m11WriteReg16(m, 0x04001024u, 0x0000u);
+        m11WriteReg16(m, 0x04001026u, 0x0100u);
+        m11WriteReg32(m, 0x04001028u, 0u);
+        m11WriteReg32(m, 0x0400102Cu, 0u);
+        m.renderer().renderEngine(vm, m.display(), Renderer::kEngineB, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFF0000FFu);  // byte1 = 1 -> palette blue
+    }
+
+    // --- Text BG horizontal and vertical mosaic ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11SetBgPalette(vm, 0u, 2u, 0x03E0u);  // green
+        // 4bpp tile 0: row 0 pixels [1,2,2,2, 1,2,2,2]; other rows all 2.
+        std::uint8_t tile[32];
+        for (unsigned i = 0u; i < 32u; ++i) tile[i] = 0x22u;
+        tile[0] = 0x21u;
+        tile[1] = 0x22u;
+        tile[2] = 0x21u;
+        tile[3] = 0x22u;
+        m11WriteVramBytes(vm, 0x06000000u, tile, 32u);
+        m11WriteReg16(m, kM7BgCntA, 0x0100u);   // screen base 1, no mosaic
+        m11WriteReg32(m, kM7DispCntA, 0x00010100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(4u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(5u, 0u) == 0xFF00FF00u);
+        DUET_CHECK(fb.at(0u, 1u) == 0xFF00FF00u);
+        // Horizontal mosaic size 4 (MOSAIC bits 0-3 = 3).
+        m11WriteReg16(m, kM7BgCntA, 0x0140u);   // BG0 mosaic enable
+        m11WriteReg16(m, 0x0400004Cu, 0x0003u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(1u, 0u) == 0xFFFF0000u);  // held from x=0
+        DUET_CHECK(fb.at(3u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(4u, 0u) == 0xFFFF0000u);  // block x=4 sample
+        DUET_CHECK(fb.at(5u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 1u) == 0xFF00FF00u);  // vertical not enabled
+        // Vertical mosaic size 4 (MOSAIC bits 4-7 = 3): y=1 samples row 0.
+        m11WriteReg16(m, 0x0400004Cu, 0x0030u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 1u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 3u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(1u, 1u) == 0xFF00FF00u);  // horizontal back to normal
+        DUET_CHECK(fb.at(0u, 4u) == 0xFF00FF00u);  // next block samples row 4
+    }
+
+    // --- Affine BG vertical mosaic holds the sampled line ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11SetBgPalette(vm, 0u, 2u, 0x03E0u);  // green
+        // 8bpp tile 0: row 4 pixel 0 red, all else green.
+        std::uint8_t tile[64];
+        for (unsigned i = 0u; i < 64u; ++i) tile[i] = 2u;
+        tile[4u * 8u] = 1u;
+        m11WriteVramBytes(vm, 0x06000000u, tile, 64u);
+        m11WriteVram16(vm, 0x06000800u, 0x0000u);
+        m11WriteReg16(m, kM7BgCntA + 4u, 0x0100u);
+        m11WriteReg32(m, kM7DispCntA, 0x00010402u);  // mode 2, BG2
+        m11WriteReg16(m, 0x04000020u, 0x0100u);
+        m11WriteReg16(m, 0x04000022u, 0x0000u);
+        m11WriteReg16(m, 0x04000024u, 0x0000u);
+        m11WriteReg16(m, 0x04000026u, 0x0100u);
+        m11WriteReg32(m, 0x04000028u, 0u);
+        m11WriteReg32(m, 0x0400002Cu, 0u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 4u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 5u) == 0xFF00FF00u);
+        // BG2CNT bit 6 mosaic + MOSAIC V size 4: y=4..7 sample line y=4.
+        m11WriteReg16(m, kM7BgCntA + 4u, 0x0140u);
+        m11WriteReg16(m, 0x0400004Cu, 0x0030u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 4u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 5u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 7u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 8u) == 0xFF00FF00u);  // next block samples line 8
+    }
+}
+
+void testM11SpritesAffineBitmapAndPriority() {
+    // --- Affine rotation (180 degrees), identity, double-size ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x82u);  // bank A -> Engine A OBJ
+        m11SetObjPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11SetObjPalette(vm, 0u, 2u, 0x03E0u);  // green
+        // 4bpp tile 0: all green except pixel (7,7) red.
+        std::uint8_t tile[32];
+        for (unsigned i = 0u; i < 32u; ++i) tile[i] = 0x22u;
+        tile[31] = 0x12u;  // row 7, pixel 7 = 1 (red), pixel 6 = 2
+        m11WriteVramBytes(vm, 0x06400000u, tile, 32u);
+        m11WriteReg32(m, kM7DispCntA, 0x00011000u);  // display 1, OBJ on
+        // Sprite 0: affine (type 1), 8x8, at (40, 0), tile 0.
+        m11WriteOamEntry(vm, 0u, 0u, 0x0100u, 40u, 0x0000u);
+        m11DisableOamFrom(vm, 0u, 1u);  // before writing affine params in attr3
+        // Rotation group 0 params at OAM bytes 6, 14, 22, 30.
+        m11WriteOamHalfword(vm, 0u, 6u, 0xFF00u);   // PA = -0x100
+        m11WriteOamHalfword(vm, 0u, 14u, 0x0000u);  // PB = 0
+        m11WriteOamHalfword(vm, 0u, 22u, 0x0000u);  // PC = 0
+        m11WriteOamHalfword(vm, 0u, 30u, 0xFF00u);  // PD = -0x100
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(41u, 1u) == 0xFFFF0000u);  // tex(7,7) rotated to (1,1)
+        DUET_CHECK(fb.at(47u, 1u) == 0xFF00FF00u);  // tex(1,7)
+        DUET_CHECK(fb.at(41u, 7u) == 0xFF00FF00u);  // tex(7,1)
+        DUET_CHECK(fb.at(40u, 0u) == 0xFF000000u);  // rotation clips corner
+        // Identity: tex(7,7) lands at local (7,7).
+        m11WriteOamHalfword(vm, 0u, 6u, 0x0100u);   // PA
+        m11WriteOamHalfword(vm, 0u, 30u, 0x0100u);  // PD
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(47u, 7u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(40u, 0u) == 0xFF00FF00u);
+        // Double-size affine (type 3): 16x16 bounds centred on the tile.
+        m11WriteOamEntry(vm, 0u, 0u, 0x0300u, 40u, 0x0000u);
+        m11WriteOamHalfword(vm, 0u, 6u, 0x0100u);
+        m11WriteOamHalfword(vm, 0u, 14u, 0x0000u);
+        m11WriteOamHalfword(vm, 0u, 22u, 0x0000u);
+        m11WriteOamHalfword(vm, 0u, 30u, 0x0100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(44u, 4u) == 0xFF00FF00u);  // tex(0,0) at local (4,4)
+        DUET_CHECK(fb.at(51u, 11u) == 0xFFFF0000u); // tex(7,7) at local (11,11)
+        DUET_CHECK(fb.at(43u, 4u) == 0xFF000000u);  // outside tex range
+        DUET_CHECK(fb.at(52u, 11u) == 0xFF000000u);
+    }
+
+    // --- Bitmap OBJ (direct color + alpha nibble) ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);  // bank A -> A BG
+        m11MapBank(vm, 1u, 0x82u);  // bank B -> A OBJ
+        m11SetBgPalette(vm, 0u, 1u, 0x7C00u);  // blue BG0
+        std::uint8_t bgTile[32];
+        for (unsigned i = 0u; i < 32u; ++i) bgTile[i] = 0x11u;
+        m11WriteVramBytes(vm, 0x06000000u, bgTile, 32u);
+        m11WriteReg16(m, kM7BgCntA, 0x0100u);
+        m11WriteReg32(m, kM7DispCntA, 0x00011100u);  // display 1, BG0, OBJ
+        // Bitmap OBJ data: 8x8 direct color at 2D mapping base 0, stride 256.
+        for (unsigned yy = 0u; yy < 8u; ++yy) {
+            for (unsigned xx = 0u; xx < 8u; ++xx) {
+                std::uint16_t color = 0x801Fu;  // alpha flag + red
+                if (xx == 0u && yy == 0u) color = 0x001Fu;  // alpha flag clear
+                m11WriteVram16(vm, 0x06400000u + yy * 256u + xx * 2u, color);
+            }
+        }
+        // Sprite mode bits 10-11 = 3 (bitmap), alpha nibble in attr2 bits 12-15.
+        m11WriteOamEntry(vm, 0u, 0u, 0x0C00u, 20u, 0x5000u);
+        m11DisableOamFrom(vm, 0u, 1u);
+        // BLDCNT: target 2 includes BG0 -> bitmap OBJ blends with BG0.
+        m11WriteReg16(m, 0x04000050u, 0x0100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(21u, 0u) == 0xFF63009Cu);  // red x alpha6 + blue
+        DUET_CHECK(fb.at(20u, 0u) == 0xFF0000FFu);  // alpha flag clear -> BG0
+        // Nibble 15 -> alpha 16 -> fully red.
+        m11WriteOamEntry(vm, 0u, 0u, 0x0C00u, 20u, 0xF000u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(21u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(20u, 0u) == 0xFF0000FFu);
+        // Nibble 0 disables the bitmap sprite entirely.
+        m11WriteOamEntry(vm, 0u, 0u, 0x0C00u, 20u, 0x0000u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(21u, 0u) == 0xFF0000FFu);
+        // Without the BG0 target-2 bit no blend happens.
+        m11WriteOamEntry(vm, 0u, 0u, 0x0C00u, 20u, 0x5000u);
+        m11WriteReg16(m, 0x04000050u, 0x0000u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(21u, 0u) == 0xFFFF0000u);
+    }
+
+    // --- Semi-transparent tiled OBJ blend ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);  // bank A -> A BG
+        m11MapBank(vm, 1u, 0x82u);  // bank B -> A OBJ
+        m11SetBgPalette(vm, 0u, 1u, 0x7C00u);   // blue BG0
+        m11SetObjPalette(vm, 0u, 1u, 0x001Fu);  // red OBJ
+        std::uint8_t bgTile[32];
+        std::uint8_t objTile[32];
+        for (unsigned i = 0u; i < 32u; ++i) {
+            bgTile[i] = 0x11u;
+            objTile[i] = 0x11u;
+        }
+        m11WriteVramBytes(vm, 0x06000000u, bgTile, 32u);
+        m11WriteVramBytes(vm, 0x06400000u, objTile, 32u);
+        m11WriteReg16(m, kM7BgCntA, 0x0100u);  // BG0 prio 0
+        m11WriteReg32(m, kM7DispCntA, 0x00011100u);
+        // Semi-transparent OBJ (mode bits 10-11 = 1).
+        m11WriteOamEntry(vm, 0u, 0u, 0x0400u, 0u, 0x0000u);
+        m11DisableOamFrom(vm, 0u, 1u);
+        // BLDCNT: target1 OBJ, alpha blend, target2 BG0.
+        m11WriteReg16(m, 0x04000050u, 0x0150u);
+        m11WriteReg16(m, 0x04000052u, 0x0808u);  // EVA=8, EVB=8
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF840084u);   // red/blue 50/50
+        DUET_CHECK(fb.at(10u, 0u) == 0xFF0000FFu);  // BG0 outside sprite
+        // No effect selected -> plain OBJ colour.
+        m11WriteReg16(m, 0x04000050u, 0x0000u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+    }
+
+    // --- OBJ/BG priority and OAM index order ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);  // bank A -> A BG
+        m11MapBank(vm, 1u, 0x82u);  // bank B -> A OBJ
+        m11SetBgPalette(vm, 0u, 1u, 0x7C00u);   // blue BG0
+        m11SetObjPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11SetObjPalette(vm, 0u, 2u, 0x03E0u);  // green
+        std::uint8_t blueTile[32];
+        std::uint8_t redTile[32];
+        std::uint8_t greenTile[32];
+        for (unsigned i = 0u; i < 32u; ++i) {
+            blueTile[i] = 0x11u;
+            redTile[i] = 0x11u;
+            greenTile[i] = 0x22u;
+        }
+        m11WriteVramBytes(vm, 0x06000000u, blueTile, 32u);
+        m11WriteVramBytes(vm, 0x06400000u, redTile, 32u);
+        m11WriteVramBytes(vm, 0x06400020u, greenTile, 32u);
+        m11WriteReg16(m, kM7BgCntA, 0x0101u);  // BG0 prio 1
+        m11WriteReg32(m, kM7DispCntA, 0x00011100u);
+        // OAM 0 red at x=0, OAM 1 green at x=4, both prio 0.
+        m11WriteOamEntry(vm, 0u, 0u, 0x0000u, 0u, 0x0000u);
+        m11WriteOamEntry(vm, 0u, 1u, 0x0000u, 4u, 0x0001u);
+        m11DisableOamFrom(vm, 0u, 2u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(4u, 0u) == 0xFFFF0000u);   // lower OAM index wins
+        DUET_CHECK(fb.at(10u, 0u) == 0xFF00FF00u);  // sprite 1 only
+
+        // Disable sprite 1, set sprite 0 prio 1: OBJ in front of BG prio 1.
+        m11WriteOamEntry(vm, 0u, 0u, 0x0000u, 0u, 0x0400u);
+        m11WriteOamEntry(vm, 0u, 1u, 0x0200u, 4u, 0x0001u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(10u, 0u) == 0xFF0000FFu);
+        // Sprite 0 prio 2 falls behind BG prio 1.
+        m11WriteOamEntry(vm, 0u, 0u, 0x0000u, 0u, 0x0800u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF0000FFu);
+        // BG prio 3 lets OBJ prio 2 back in front.
+        m11WriteReg16(m, kM7BgCntA, 0x0103u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        // BG prio 0 beats OBJ prio 1.
+        m11WriteOamEntry(vm, 0u, 0u, 0x0000u, 0u, 0x0400u);
+        m11WriteReg16(m, kM7BgCntA, 0x0100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF0000FFu);
+    }
+
+    // --- Engine B OBJ rendering ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 3u, 0x84u);  // bank D -> Engine B OBJ
+        m11SetObjPalette(vm, 1u, 1u, 0x03E0u);  // green
+        std::uint8_t tile[32];
+        for (unsigned i = 0u; i < 32u; ++i) tile[i] = 0x11u;
+        m11WriteVramBytes(vm, kM11ObjVramB, tile, 32u);
+        m11WriteOamEntry(vm, 1u, 0u, 0x0000u, 0u, 0x0000u);
+        m11DisableOamFrom(vm, 1u, 1u);
+        m11WriteReg32(m, kM7DispCntB, 0x00011000u);  // display 1, OBJ on
+        m.renderer().renderEngine(vm, m.display(), Renderer::kEngineB, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF00FF00u);
+        m.renderer().renderEngine(vm, m.display(), Renderer::kEngineA, fb);
+        DUET_CHECK(fb.at(0u, 0u) == FrameBuffer::kWhite);
+    }
+}
+
+void testM11WindowsEffectsAndBlending() {
+    // --- WIN0 overrides WIN1, outside backdrop, vertical wrap ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);  // bank A -> A BG
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11SetBgPalette(vm, 0u, 2u, 0x7C00u);  // blue
+        std::uint8_t redTile[32];
+        std::uint8_t blueTile[32];
+        for (unsigned i = 0u; i < 32u; ++i) {
+            redTile[i] = 0x11u;
+            blueTile[i] = 0x22u;
+        }
+        m11WriteVramBytes(vm, 0x06000000u, redTile, 32u);   // tile 0: index 1
+        m11WriteVramBytes(vm, 0x06000020u, blueTile, 32u);  // tile 1: index 2
+        for (unsigned i = 0u; i < 1024u; ++i) {
+            m11WriteVram16(vm, 0x06000800u + i * 2u, 0x0000u);  // BG0 map
+            m11WriteVram16(vm, 0x06001000u + i * 2u, 0x0001u);  // BG1 map
+        }
+        m11WriteReg16(m, kM7BgCntA, 0x0101u);        // BG0: base 1, prio 1
+        m11WriteReg16(m, kM7BgCntA + 2u, 0x0200u);   // BG1: base 2, prio 0
+        // WIN0: x 0..63, y 0..63, BG0 only. WIN1: x 32..95, y 0..63, BG1 only.
+        m11WriteReg16(m, 0x04000040u, 0x0040u);  // WIN0H x1=0,x2=64
+        m11WriteReg16(m, 0x04000042u, 0x2060u);  // WIN1H x1=32,x2=96
+        m11WriteReg16(m, 0x04000044u, 0x0040u);  // WIN0V y 0..63
+        m11WriteReg16(m, 0x04000046u, 0x0040u);  // WIN1V y 0..63
+        m11WriteReg16(m, 0x04000048u, 0x0201u);  // WININ: WIN0=0x01, WIN1=0x02
+        m11WriteReg16(m, 0x0400004Au, 0x0000u);  // WINOUT: nothing -> backdrop
+        m11WriteReg32(m, kM7DispCntA, 0x00017300u);  // mode0, BG0/BG1, display1, WIN0/1
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(10u, 10u) == 0xFFFF0000u);   // WIN0 only -> BG0
+        DUET_CHECK(fb.at(40u, 10u) == 0xFFFF0000u);   // overlap -> WIN0 wins
+        DUET_CHECK(fb.at(80u, 10u) == 0xFF0000FFu);   // WIN1 only -> BG1 (prio 0)
+        DUET_CHECK(fb.at(150u, 10u) == 0xFF000000u);  // outside -> backdrop
+        // Vertical wrap: WIN0V y1=186, y2=10 -> active y>=186 or y<10.
+        m11WriteReg16(m, 0x04000044u, 0xBA0Au);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(10u, 9u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(10u, 10u) == 0xFF000000u);
+        DUET_CHECK(fb.at(10u, 100u) == 0xFF000000u);
+        DUET_CHECK(fb.at(10u, 191u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(40u, 191u) == 0xFFFF0000u);  // WIN0 still beats WIN1
+    }
+
+    // --- OBJ window with WINOUT OBJ bits; OBJ display disabled skips it ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);  // bank A -> A BG
+        m11MapBank(vm, 1u, 0x82u);  // bank B -> A OBJ
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11SetObjPalette(vm, 0u, 1u, 0x7C00u); // blue (never composited)
+        std::uint8_t redTile[32];
+        std::uint8_t blueTile[32];
+        for (unsigned i = 0u; i < 32u; ++i) {
+            redTile[i] = 0x11u;
+            blueTile[i] = 0x11u;
+        }
+        m11WriteVramBytes(vm, 0x06000000u, redTile, 32u);  // BG0 tile 0
+        m11WriteVramBytes(vm, 0x06400000u, blueTile, 32u); // OBJ tile 0 opaque
+        m11WriteReg16(m, kM7BgCntA, 0x0100u);
+        // OBJ-window sprite (sprite mode 2) 8x8 at (16,16).
+        m11WriteOamEntry(vm, 0u, 0u, 0x0810u, 16u, 0x0000u);
+        m11DisableOamFrom(vm, 0u, 1u);
+        // WINOUT: outside nothing, OBJ window shows BG0 only.
+        m11WriteReg16(m, 0x0400004Au, 0x0100u);
+        // mode0, BG0, OBJ, display1, OBJ window enable.
+        m11WriteReg32(m, kM7DispCntA, 0x00019100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(20u, 20u) == 0xFFFF0000u);  // inside OBJ window -> BG0
+        DUET_CHECK(fb.at(15u, 20u) == 0xFF000000u);  // outside -> backdrop
+        DUET_CHECK(fb.at(20u, 15u) == 0xFF000000u);
+        // OBJ display disabled: window sprite is not processed at all.
+        m11WriteReg32(m, kM7DispCntA, 0x00018100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(20u, 20u) == 0xFF000000u);
+        // Even with OBJ bit in the OBJ-window mask, the window sprite itself
+        // is never drawn.
+        m11WriteReg16(m, 0x0400004Au, 0x1100u);
+        m11WriteReg32(m, kM7DispCntA, 0x00019100u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(20u, 20u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(20u, 16u) == 0xFFFF0000u);
+    }
+
+    // --- Window effect bit gates blending; no windows ignores WINOUT ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11SetBgPalette(vm, 0u, 2u, 0x7C00u);  // blue
+        std::uint8_t redTile[32];
+        std::uint8_t blueTile[32];
+        for (unsigned i = 0u; i < 32u; ++i) {
+            redTile[i] = 0x11u;
+            blueTile[i] = 0x22u;
+        }
+        m11WriteVramBytes(vm, 0x06000000u, redTile, 32u);
+        m11WriteVramBytes(vm, 0x06000020u, blueTile, 32u);
+        for (unsigned i = 0u; i < 1024u; ++i) {
+            m11WriteVram16(vm, 0x06000800u + i * 2u, 0x0000u);
+            m11WriteVram16(vm, 0x06001000u + i * 2u, 0x0001u);
+        }
+        m11WriteReg16(m, kM7BgCntA, 0x0100u);        // BG0 prio 0
+        m11WriteReg16(m, kM7BgCntA + 2u, 0x0201u);   // BG1 prio 1
+        // Target 1 BG0, alpha blend, target 2 BG1, EVA=EVB=8.
+        m11WriteReg16(m, 0x04000050u, 0x0241u);
+        m11WriteReg16(m, 0x04000052u, 0x0808u);
+        m11WriteReg32(m, kM7DispCntA, 0x00010300u);  // mode0, BG0/BG1, display1
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF840084u);  // no windows: blend applies
+        // WIN0 shows BG0+BG1 without the effect bit; WINOUT enables the effect.
+        m11WriteReg16(m, 0x04000040u, 0x0020u);  // WIN0H x 0..31
+        m11WriteReg16(m, 0x04000044u, 0x0040u);  // WIN0V y 0..63
+        m11WriteReg16(m, 0x04000048u, 0x0003u);  // WININ0 = BG0|BG1
+        m11WriteReg16(m, 0x0400004Au, 0x0023u);  // WINOUT = BG0|BG1|effect
+        m11WriteReg32(m, kM7DispCntA, 0x00012300u);  // + WIN0
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);   // inside: plain top BG0
+        DUET_CHECK(fb.at(40u, 0u) == 0xFF840084u);  // outside: blend still on
+        // WININ0 effect bit set: blend inside WIN0 too.
+        m11WriteReg16(m, 0x04000048u, 0x0023u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF840084u);
+        // WINOUT effect bit cleared: layers drawn but plain outside.
+        m11WriteReg16(m, 0x0400004Au, 0x0003u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(40u, 0u) == 0xFFFF0000u);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF840084u);
+    }
+
+    // --- BLDCNT/BLDY brightness increase and decrease; master brightness ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11FillVram(vm, 0x06000000u, 0x11u, 32u);
+        m11WriteReg16(m, kM7BgCntA, 0x0100u);
+        m11WriteReg32(m, kM7DispCntA, 0x00010100u);
+        // Target 1 BG0, mode 2 (increase), EVY=8.
+        m11WriteReg16(m, 0x04000050u, 0x0081u);
+        m11WriteReg16(m, 0x04000054u, 0x0008u);
+        m.renderer().render(vm, m.display(), fb);
+        // r5 stays 31; g5 = b5 = ((31*8+8)>>4) = 16.
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF8484u);
+        // Mode 3 (decrease), EVY=8: r5 = 31 - ((31*8+7)>>4) = 16.
+        m11WriteReg16(m, 0x04000050u, 0x00C1u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF840000u);
+        // EVY is clamped to 16: mode 3 drives red to black.
+        m11WriteReg16(m, 0x04000054u, 0x001Fu);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        // Master brightness increase (mode 1, factor 8).
+        m11WriteReg16(m, 0x04000050u, 0x0000u);
+        m11WriteReg16(m, 0x0400006Cu, 0x4008u);
+        m.renderer().render(vm, m.display(), fb);
+        // g5 = b5 = (31*8)>>4 = 15.
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF7B7Bu);
+        // Master brightness decrease (mode 2, factor 8): r5 = 31 - 16 = 15.
+        m11WriteReg16(m, 0x0400006Cu, 0x8008u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF7B0000u);
+        // Factor is clamped to 16: mode 2 drives red to black.
+        m11WriteReg16(m, 0x0400006Cu, 0x801Fu);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF000000u);
+        // Mode 0 (none) leaves the colour unchanged.
+        m11WriteReg16(m, 0x0400006Cu, 0x0010u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+    }
+
+    // --- BG+OBJ alpha blend and backdrop blending ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);  // bank A -> A BG
+        m11MapBank(vm, 1u, 0x82u);  // bank B -> A OBJ
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);   // red BG0
+        m11SetObjPalette(vm, 0u, 1u, 0x7C00u);  // blue OBJ
+        std::uint8_t redTile[32];
+        std::uint8_t blueTile[32];
+        for (unsigned i = 0u; i < 32u; ++i) {
+            redTile[i] = 0x11u;
+            blueTile[i] = 0x11u;
+        }
+        m11WriteVramBytes(vm, 0x06000000u, redTile, 32u);
+        m11WriteVramBytes(vm, 0x06400000u, blueTile, 32u);
+        m11WriteReg16(m, kM7BgCntA, 0x0100u);
+        m11WriteOamEntry(vm, 0u, 0u, 0x0000u, 0u, 0x0000u);  // blue 8x8 at (0,0)
+        m11DisableOamFrom(vm, 0u, 1u);
+        // Target 1 OBJ, alpha blend, target 2 BG0; EVA=12, EVB=4.
+        m11WriteReg16(m, 0x04000050u, 0x0150u);
+        m11WriteReg16(m, 0x04000052u, 0x040Cu);
+        m11WriteReg32(m, kM7DispCntA, 0x00011100u);  // BG0 + OBJ
+        m.renderer().render(vm, m.display(), fb);
+        // OBJ blue x 12 + BG0 red x 4: r5=(31*4+8)>>4=8, b5=(31*12+8)>>4=23.
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF4200BDu);
+        DUET_CHECK(fb.at(10u, 0u) == 0xFFFF0000u);  // BG0 alone untouched
+        // BG0 top over backdrop with target 2 backdrop (bit 13).
+        m11WriteReg32(m, kM7DispCntA, 0x00010100u);  // OBJ display off
+        m11WriteReg16(m, 0x04000050u, 0x2041u);
+        m11WriteReg16(m, 0x04000052u, 0x0808u);
+        m.renderer().render(vm, m.display(), fb);
+        // Red 50% over black backdrop: r5=(31*8+8)>>4=16.
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF840000u);
+        DUET_CHECK(fb.at(10u, 0u) == 0xFF840000u);
+        // Without the backdrop target-2 bit the blend is cancelled.
+        m11WriteReg16(m, 0x04000050u, 0x0041u);
+        m.renderer().render(vm, m.display(), fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+    }
+
+    // --- Engine B effects are independent from Engine A ---
+    {
+        Machine m;
+        VideoMemory& vm = m.videoMemory();
+        FrameBuffer fb;
+        m11MapBank(vm, 0u, 0x81u);  // bank A -> A BG
+        m11MapBank(vm, 2u, 0x84u);  // bank C -> B BG
+        m11SetBgPalette(vm, 0u, 1u, 0x001Fu);  // red
+        m11SetBgPalette(vm, 1u, 1u, 0x03E0u);  // green
+        m11FillVram(vm, 0x06000000u, 0x11u, 32u);
+        m11FillVram(vm, kM11VramB, 0x11u, 32u);
+        m11WriteReg16(m, kM7BgCntA, 0x0100u);
+        m11WriteReg32(m, kM7DispCntA, 0x00010100u);
+        m11WriteReg16(m, kM7BgCntB, 0x0100u);
+        m11WriteReg32(m, kM7DispCntB, 0x00010100u);
+        // Engine B master brightness increase, factor 8 (0x0400106C).
+        m11WriteReg16(m, 0x0400106Cu, 0x4008u);
+        m.renderer().renderEngine(vm, m.display(), Renderer::kEngineB, fb);
+        // Green with r5 = b5 = (31*8)>>4 = 15.
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF7BFF7Bu);
+        // Engine A is unaffected by Engine B's master brightness.
+        m.renderer().renderEngine(vm, m.display(), Renderer::kEngineA, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+        // Engine B BLDCNT/BLDY (0x04001050/0x04001054): increase, EVY=8.
+        m11WriteReg16(m, 0x0400106Cu, 0x0000u);
+        m11WriteReg16(m, 0x04001050u, 0x0081u);
+        m11WriteReg16(m, 0x04001054u, 0x0008u);
+        m.renderer().renderEngine(vm, m.display(), Renderer::kEngineB, fb);
+        // Green: g5 stays 31, r5 = b5 = ((31*8+8)>>4) = 16.
+        DUET_CHECK(fb.at(0u, 0u) == 0xFF84FF84u);
+        m.renderer().renderEngine(vm, m.display(), Renderer::kEngineA, fb);
+        DUET_CHECK(fb.at(0u, 0u) == 0xFFFF0000u);
+    }
+}
+
+void testM11FrameIntegrationResetAndDeterminism() {
+    auto spin9 = makeArm9SpinBios();
+    auto spin7 = makeArm7SpinBios();
+    Machine m;
+    DUET_CHECK(m.memory().loadArm9Bios(spin9.data(), spin9.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(spin7.data(), spin7.size()));
+    VideoMemory& vm = m.videoMemory();
+    M7RecordingFrameSink sink;
+    m.setFrameSink(&sink);
+
+    // Engine A: BG0 red (bank A). Engine B: BG0 green (bank C).
+    m11MapBank(vm, 0u, 0x81u);
+    m11MapBank(vm, 2u, 0x84u);
+    m11SetBgPalette(vm, 0u, 1u, 0x001Fu);
+    m11SetBgPalette(vm, 1u, 1u, 0x03E0u);
+    m11FillVram(vm, 0x06000000u, 0x11u, 32u);
+    m11FillVram(vm, kM11VramB, 0x11u, 32u);
+    m11WriteReg16(m, kM7BgCntA, 0x0100u);
+    m11WriteReg32(m, kM7DispCntA, 0x00010100u);
+    m11WriteReg16(m, kM7BgCntB, 0x0100u);
+    m11WriteReg32(m, kM7DispCntB, 0x00010100u);
+    // Set some M11-only registers so reset clearing can be observed.
+    m11WriteReg16(m, 0x0400004Cu, 0x1234u);  // MOSAIC A
+    m11WriteReg16(m, 0x04000050u, 0x0241u);  // BLDCNT A
+    m11WriteReg16(m, 0x04000052u, 0x0808u);  // BLDALPHA A
+    m11WriteReg16(m, 0x04000054u, 0x0008u);  // BLDY A
+    m11WriteReg16(m, 0x0400006Cu, 0x4008u);  // MASTER_BRIGHT A
+    m11WriteReg16(m, 0x04000040u, 0x0040u);  // WIN0H A
+    m11WriteReg16(m, 0x04000044u, 0x0040u);  // WIN0V A
+    m11WriteReg16(m, 0x04000048u, 0x0023u);  // WININ A
+    m11WriteReg16(m, 0x0400004Au, 0x0023u);  // WINOUT A
+    m11WriteReg16(m, 0x0400104Cu, 0x0030u);  // MOSAIC B
+    m11WriteReg16(m, 0x0400106Cu, 0x8008u);  // MASTER_BRIGHT B
+    m11WriteReg16(m, 0x04000020u, 0x0100u);  // PA A
+    m11WriteReg32(m, 0x04000028u, 0x00010000u);  // refX A
+
+    const std::uint64_t vblankCycle =
+        static_cast<std::uint64_t>(Machine::kDisplayVisibleLines) *
+        Machine::kDisplayCyclesPerLine;
+    m.runMasterCycles(vblankCycle);
+    DUET_CHECK(sink.frames == 0u);
+    m.stepMasterCycle();  // VBlank edge: both engines render, sink gets A.
+    DUET_CHECK(sink.frames == 1u);
+    DUET_CHECK(sink.lastPixel == 0xFFFF7B7Bu);  // primary Engine A only
+    // Engine A: DISPCNT has no window enable bits so the window registers are
+    // ignored; alpha-blend target 2 (BG1) is not the backdrop, so the blend is
+    // cancelled and master brightness increase factor 8 applies to the red BG0.
+    DUET_CHECK(m.frameBuffer().at(0u, 0u) == 0xFFFF7B7Bu);
+    DUET_CHECK(m.frameBuffer().at(255u, 191u) == 0xFFFF7B7Bu);
+    // Engine B: BG0 green with master brightness decrease factor 8.
+    DUET_CHECK(m.engineBFrameBuffer().at(0u, 0u) == 0xFF007B00u);
+    DUET_CHECK(m.engineBFrameBuffer().at(255u, 191u) == 0xFF007B00u);
+
+    // Determinism: repeated direct renders are bit-identical.
+    FrameBuffer a1;
+    FrameBuffer a2;
+    FrameBuffer b1;
+    m.renderer().render(vm, m.display(), a1);
+    m.renderer().render(vm, m.display(), a2);
+    m.renderer().renderEngine(vm, m.display(), Renderer::kEngineB, b1);
+    bool sameA = true;
+    for (std::uint32_t i = 0u; i < FrameBuffer::kPixelCount; ++i) {
+        if (a1.data()[i] != a2.data()[i]) sameA = false;
+        if (a1.data()[i] != m.frameBuffer().data()[i]) sameA = false;
+    }
+    DUET_CHECK(sameA);
+    DUET_CHECK(a1.at(128u, 96u) == 0xFFFF7B7Bu);
+    DUET_CHECK(b1.at(128u, 96u) == 0xFF007B00u);
+
+    // --- Scanline boundary y=191 and bottom-right corner coverage ---
+    // Clear the display effects so plain colours are easy to check.
+    m11WriteReg32(m, kM7DispCntA, 0x00010100u);  // mode0, BG0, display1, no windows
+    m11WriteReg16(m, 0x0400006Cu, 0x0000u);
+    m11WriteReg16(m, 0x04000050u, 0x0000u);
+    m11WriteReg16(m, 0x0400004Cu, 0x0000u);
+    m11WriteReg32(m, kM7DispCntB, 0x00010100u);
+    m11WriteReg16(m, 0x0400106Cu, 0x0000u);
+    // Add a blue sprite at y=191, x=250 using bank B mapped to A OBJ.
+    m11MapBank(vm, 1u, 0x82u);
+    m11SetObjPalette(vm, 0u, 1u, 0x7C00u);
+    m11FillVram(vm, 0x06400000u, 0x11u, 32u);
+    m11WriteOamEntry(vm, 0u, 0u, 0x00BFu, 250u, 0x0000u);
+    m11DisableOamFrom(vm, 0u, 1u);
+    m11WriteReg32(m, kM7DispCntA, 0x00011100u);  // BG0 + OBJ + display1
+    FrameBuffer edge;
+    m.renderer().render(vm, m.display(), edge);
+    DUET_CHECK(edge.at(250u, 191u) == 0xFF0000FFu);  // last visible line
+    DUET_CHECK(edge.at(255u, 191u) == 0xFF0000FFu);  // clipped at right edge
+    DUET_CHECK(edge.at(250u, 190u) == 0xFFFF0000u);  // row above stays BG0
+    DUET_CHECK(edge.at(250u, 0u) == 0xFFFF0000u);
+    DUET_CHECK(edge.at(0u, 191u) == 0xFFFF0000u);    // BG0 covers full row
+    DUET_CHECK(edge.at(0u, 0u) == 0xFFFF0000u);
+    // No writes past the last row/column: render after changing nothing but
+    // the sprite coordinates confirms only the intended pixels change.
+    m11WriteOamEntry(vm, 0u, 0u, 0x00C0u, 0u, 0x0000u);  // y=192: not visible
+    m.renderer().render(vm, m.display(), edge);
+    DUET_CHECK(edge.at(0u, 0u) == 0xFFFF0000u);
+    DUET_CHECK(edge.at(0u, 191u) == 0xFFFF0000u);
+    DUET_CHECK(edge.at(250u, 191u) == 0xFFFF0000u);
+    // A sprite at y=0, x=0 covers the first scanline only as expected.
+    m11WriteOamEntry(vm, 0u, 0u, 0x0000u, 0u, 0x0000u);
+    m.renderer().render(vm, m.display(), edge);
+    DUET_CHECK(edge.at(0u, 0u) == 0xFF0000FFu);
+    DUET_CHECK(edge.at(7u, 7u) == 0xFF0000FFu);
+    DUET_CHECK(edge.at(0u, 8u) == 0xFFFF0000u);
+    DUET_CHECK(edge.at(8u, 0u) == 0xFFFF0000u);
+
+    // --- Reset clears display registers and VRAMCNT; render becomes white ---
+    m.reset();
+    DUET_CHECK(m.frameSink() == &sink);
+    DUET_CHECK(m.masterCycles() == 0u);
+    DUET_CHECK(m.display().readDispCnt(DisplayController::kEngineA) == 0u);
+    DUET_CHECK(m.display().readDispCnt(DisplayController::kEngineB) == 0u);
+    for (unsigned engine = 0u; engine < 2u; ++engine) {
+        for (unsigned bg = 0u; bg < 4u; ++bg) {
+            DUET_CHECK(m.display().readBgCnt(engine, bg) == 0u);
+            DUET_CHECK(m.display().readBgHOffset(engine, bg) == 0u);
+            DUET_CHECK(m.display().readBgVOffset(engine, bg) == 0u);
+        }
+        for (unsigned affine = 0u; affine < 2u; ++affine) {
+            for (unsigned param = 0u; param < 4u; ++param) {
+                DUET_CHECK(m.display().readBgParam(engine, affine, param) == 0u);
+            }
+            DUET_CHECK(m.display().readBgRefX(engine, affine) == 0u);
+            DUET_CHECK(m.display().readBgRefY(engine, affine) == 0u);
+        }
+        for (unsigned window = 0u; window < 2u; ++window) {
+            DUET_CHECK(m.display().readWinH(engine, window) == 0u);
+            DUET_CHECK(m.display().readWinV(engine, window) == 0u);
+        }
+        DUET_CHECK(m.display().readWinIn(engine) == 0u);
+        DUET_CHECK(m.display().readWinOut(engine) == 0u);
+        DUET_CHECK(m.display().readMosaic(engine) == 0u);
+        DUET_CHECK(m.display().readBldCnt(engine) == 0u);
+        DUET_CHECK(m.display().readBldAlpha(engine) == 0u);
+        DUET_CHECK(m.display().readBldY(engine) == 0u);
+        DUET_CHECK(m.display().readMasterBright(engine) == 0u);
+    }
+    DUET_CHECK(vm.readBankControl(0u) == 0u);
+    DUET_CHECK(vm.readBankControl(1u) == 0u);
+    DUET_CHECK(vm.readBankControl(2u) == 0u);
+    DUET_CHECK(vm.bgPaletteColor(0u, 1u) == 0x001Fu);  // palette persists
+    m.runMasterCycles(vblankCycle);
+    DUET_CHECK(sink.frames == 1u);
+    m.stepMasterCycle();
+    DUET_CHECK(sink.frames == 2u);
+    DUET_CHECK(sink.lastPixel == FrameBuffer::kWhite);
+    DUET_CHECK(m.frameBuffer().at(0u, 0u) == FrameBuffer::kWhite);
+    DUET_CHECK(m.engineBFrameBuffer().at(0u, 0u) == FrameBuffer::kWhite);
 }
 
 // ---------------------------------------------------------------------------
@@ -5253,6 +6546,11 @@ int main() {
     testM7RendererTextBackgrounds();
     testM7RendererSpritesAndPriority();
     testM7FrameDeliveryThroughMachine();
+    testM11DisplayRegistersAndExtendedPalettes();
+    testM11BackgroundModesAndTransforms();
+    testM11SpritesAffineBitmapAndPriority();
+    testM11WindowsEffectsAndBlending();
+    testM11FrameIntegrationResetAndDeterminism();
     testM8SoundRegistersThroughSystemBus();
     testM8SoundPlaybackThroughMachine();
     testGameCardRegistersThroughSystemBus();

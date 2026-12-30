@@ -121,6 +121,9 @@ void Machine::serviceDisplayTriggers(std::uint64_t cycle) noexcept {
         display_.lineStart(line);
         if (line == kDisplayVisibleLines) {
             renderer_.render(videoMemory_, display_, frameBuffer_);
+            renderer_.renderEngine(videoMemory_, display_,
+                                   video::Renderer::kEngineB,
+                                   engineBFrameBuffer_);
             if (frameSink_ != nullptr) {
                 frameSink_->onFrame(frameBuffer_);
             }

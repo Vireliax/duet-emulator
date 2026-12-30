@@ -30,7 +30,14 @@ namespace duet::system {
 //   0x04000006             VCOUNT, shared 16-bit read/write (sync window)
 //   0x04000008-0x0400000F  BG0CNT-BG3CNT Engine A, ARM9, 16-bit
 //   0x04000010-0x0400001F  BG0HOFS/BG0VOFS..BG3HOFS/BG3VOFS Engine A, ARM9
+//   0x04000020-0x0400003F  BG2/BG3 affine PA/PB/PC/PD and ref X/Y, ARM9
+//   0x04000040-0x04000054  WIN0H/1H, WIN0V/1V, WININ, WINOUT, MOSAIC,
+//                           BLDCNT, BLDALPHA, BLDY, ARM9, 16-bit
+//   0x0400006C             MASTER_BRIGHT Engine A, ARM9, 16-bit
 //   0x04001008-0x0400101F  Engine B BGxCNT and BGxHOFS/BGxVOFS, ARM9
+//   0x04001020-0x0400103F  Engine B BG2/BG3 affine registers, ARM9
+//   0x04001040-0x04001054  Engine B window/mosaic/blend registers, ARM9
+//   0x0400106C             MASTER_BRIGHT Engine B, ARM9, 16-bit
 //   0x04000240-0x04000246  VRAMCNT A-G, ARM9, 8-bit read/write
 //   0x04000248-0x04000249  VRAMCNT H-I, ARM9, 8-bit read/write
 //   0x04000240             VRAMSTAT, ARM7, 8-bit read-only (writes ignored)
@@ -147,6 +154,32 @@ private:
     struct DisplayStatSlot {
         video::DisplayController* display = nullptr;
         cpu::CpuModel cpu = cpu::CpuModel::Arm7Tdmi;
+    };
+
+    struct DisplayAffineSlot {
+        video::DisplayController* display = nullptr;
+        unsigned engine = 0u;
+        unsigned affine = 0u;
+        unsigned param = 0u;
+    };
+
+    struct DisplayRefSlot {
+        video::DisplayController* display = nullptr;
+        unsigned engine = 0u;
+        unsigned affine = 0u;
+        bool isY = false;
+        unsigned half = 0u;
+    };
+
+    struct DisplayWindowSlot {
+        video::DisplayController* display = nullptr;
+        unsigned engine = 0u;
+        unsigned window = 0u;
+    };
+
+    struct DisplayRegSlot {
+        video::DisplayController* display = nullptr;
+        unsigned engine = 0u;
     };
 
     struct VramControlSlot {
@@ -285,6 +318,30 @@ private:
     static void writeBgHofs(void* context, std::uint32_t value);
     static void readBgVofs(const void* context, std::uint32_t& value);
     static void writeBgVofs(void* context, std::uint32_t value);
+    static void readBgParam(const void* context, std::uint32_t& value);
+    static void writeBgParam(void* context, std::uint32_t value);
+    static void readBgRefWord(const void* context, std::uint32_t& value);
+    static void writeBgRefWord(void* context, std::uint32_t value);
+    static void readBgRefHalf(const void* context, std::uint32_t& value);
+    static void writeBgRefHalf(void* context, std::uint32_t value);
+    static void readWinH(const void* context, std::uint32_t& value);
+    static void writeWinH(void* context, std::uint32_t value);
+    static void readWinV(const void* context, std::uint32_t& value);
+    static void writeWinV(void* context, std::uint32_t value);
+    static void readWinIn(const void* context, std::uint32_t& value);
+    static void writeWinIn(void* context, std::uint32_t value);
+    static void readWinOut(const void* context, std::uint32_t& value);
+    static void writeWinOut(void* context, std::uint32_t value);
+    static void readMosaic(const void* context, std::uint32_t& value);
+    static void writeMosaic(void* context, std::uint32_t value);
+    static void readBldCnt(const void* context, std::uint32_t& value);
+    static void writeBldCnt(void* context, std::uint32_t value);
+    static void readBldAlpha(const void* context, std::uint32_t& value);
+    static void writeBldAlpha(void* context, std::uint32_t value);
+    static void readBldY(const void* context, std::uint32_t& value);
+    static void writeBldY(void* context, std::uint32_t value);
+    static void readMasterBright(const void* context, std::uint32_t& value);
+    static void writeMasterBright(void* context, std::uint32_t value);
     static void readDispStat(const void* context, std::uint32_t& value);
     static void writeDispStat(void* context, std::uint32_t value);
     static void readVCount(const void* context, std::uint32_t& value);
@@ -320,6 +377,18 @@ private:
     DisplayBgSlot bgCntSlots_[2][4]{};
     DisplayBgSlot bgHofsSlots_[2][4]{};
     DisplayBgSlot bgVofsSlots_[2][4]{};
+    DisplayAffineSlot bgParamSlots_[2][2][4]{};
+    DisplayRefSlot bgRefSlots_[2][2][2][2]{};  // [engine][affine][isY][half]
+    DisplayRefSlot bgRefWordSlots_[2][2][2]{};  // [engine][affine][isY]
+    DisplayWindowSlot winHSlots_[2][2]{};
+    DisplayWindowSlot winVSlots_[2][2]{};
+    DisplayRegSlot winInSlots_[2]{};
+    DisplayRegSlot winOutSlots_[2]{};
+    DisplayRegSlot mosaicSlots_[2]{};
+    DisplayRegSlot bldCntSlots_[2]{};
+    DisplayRegSlot bldAlphaSlots_[2]{};
+    DisplayRegSlot bldYSlots_[2]{};
+    DisplayRegSlot masterBrightSlots_[2]{};
     DisplayStatSlot dispStatSlots_[2]{};
     VramControlSlot vramCntSlots_[video::VideoMemory::kBankCount]{};
     SoundChannelSlot soundChannelSlots_[audio::SoundUnit::kChannelCount]{};

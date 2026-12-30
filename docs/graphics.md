@@ -1,14 +1,14 @@
-# Graphics foundations (Milestone 7)
+# Graphics foundations (Milestones 7 and 11)
 
-This document describes the platform-neutral graphics layer added by Milestone 7: banked VRAM, standard palettes, OAM, display registers and timing, the initial 2D software renderer, and the Android frame-delivery adapter. It is a foundation, not a claim of Nintendo DS graphics compatibility.
+This document describes the platform-neutral graphics layer added by Milestone 7 and completed for 2D by Milestone 11: banked VRAM, standard and extended palettes, OAM, display registers and timing, the software renderer for both display engines, and the Android frame-delivery adapter. It remains a focused software reference, not a claim of Nintendo DS graphics compatibility.
 
 ## Boundaries and libraries
 
 - `duet_video` is a static library built from `display.cpp`, `renderer.cpp`, and `video_memory.cpp`. It depends only on `duet_cpu` for the `CpuModel` enum; it does not include Android, JNI, UI, or system-layer headers.
-- `VideoMemory` owns the VRAM banks, palette RAM, and OAM, and translates CPU/video-engine offsets to them. It does not render.
-- `DisplayController` owns DISPCNT, BGxCNT, BGxHOFS/BGxVOFS, the per-CPU DISPSTAT views, and the shared VCOUNT. It reports IRQ edges through non-owning callbacks so it does not depend on the interrupt controller.
-- `Renderer` samples `VideoMemory` and `DisplayController` and writes a complete 256x192 `FrameBuffer`. It is stateless and does not modify video memory or display registers.
-- `Machine` (in `duet_system`) drives `DisplayController` from the master clock, renders at the start of VBlank, and calls an optional `FrameSink`.
+- `VideoMemory` owns the VRAM banks, palette RAM (standard and extended), and OAM, and translates CPU/video-engine offsets to them. It does not render.
+- `DisplayController` owns DISPCNT, BGxCNT, BGxHOFS/BGxVOFS, BG2/BG3 affine parameters and reference points, window registers, MOSAIC, BLDCNT/BLDALPHA/BLDY, and MASTER_BRIGHT for both engines, plus the per-CPU DISPSTAT views and shared VCOUNT. It reports IRQ edges through non-owning callbacks so it does not depend on the interrupt controller.
+- `Renderer` samples `VideoMemory` and `DisplayController` and writes a complete 256x192 `FrameBuffer` for one engine at a time. It is stateless and does not modify video memory or display registers.
+- `Machine` (in `duet_system`) drives `DisplayController` from the master clock, renders both engines at the start of VBlank into persistent per-engine frame buffers, and calls an optional `FrameSink` with the primary Engine A frame.
 - `native/src/jni.cpp` is the only Android-specific adapter. It owns a `Machine`, receives completed frames as a `FrameSink`, and copies them into an Android `ARGB_8888` Bitmap. The core knows nothing about Android.
 
 ## VRAM, palettes, and OAM
@@ -31,16 +31,16 @@ VRAM consists of nine independently controlled banks totaling 656 KiB. The ARM9-
 
 `0x04000247` is `WRAMCNT`, not a VRAM bank control. ARM7 has an 8-bit read-only `VRAMSTAT` at `0x04000240`: bit 0 is set when bank C is enabled in mode 2 and bit 1 when bank D is enabled in mode 2; ARM7 writes are accepted and ignored.
 
-Bank placement follows the GBATEK/melonDS slot layout in 16 KiB slots:
+Bank placement follows the GBATEK/melonDS slot layout in 16 KiB data slots and 8 KiB extended-palette slots:
 
-- A/B: mode 1 maps 128 KiB into Engine A BG; mode 2 maps 128 KiB into Engine A OBJ when `OFS` bit 1 is clear (OFS bit 0 selects the lower or upper 128 KiB half). Mode 3 is texture data, which is not mapped for the CPU or 2D renderer.
-- C/D: mode 1 maps 128 KiB into Engine A BG; mode 2 is ARM7 work RAM (below); mode 4 maps C into Engine B BG and D into Engine B OBJ. Arm7 work RAM requires `OFS` bit 1 clear.
-- E: mode 1 maps 64 KiB into Engine A BG; mode 2 maps 64 KiB into Engine A OBJ.
-- F/G: mode 1 or 2 places the 16 KiB bank in the two 16 KiB slots of the Engine A BG or OBJ window selected by `OFS` (slot base `(OFS & 1) + ((OFS & 2) << 1)`, plus two slots).
-- H: mode 1 maps its two 16 KiB halves into Engine B BG slots 0/1 and 4/5 (a 32 KiB block at offset 0 and 64 KiB).
-- I: mode 1 maps the 16 KiB bank into Engine B BG slots 2/3/6/7; mode 2 mirrors it across Engine B OBJ.
+- A/B: mode 1 maps 128 KiB into Engine A BG slots 0-7 (each 128 KiB bank covers a 128 KiB block selected by `OFS`); mode 2 maps 128 KiB into Engine A OBJ slots 0-7 when `OFS` bit 1 is clear (bit 0 selects the lower or upper half). Mode 0 is the LCDC fixed view and mode 3 is texture data (not mapped for the CPU or 2D renderer).
+- C/D: mode 1 maps 128 KiB into Engine A BG slots 0-7; mode 2 is ARM7 work RAM (below); mode 4 maps C into all Engine B BG slots and D into all Engine B OBJ slots.
+- E: mode 1 maps 64 KiB into Engine A BG slots 0-3; mode 2 maps 64 KiB into Engine A OBJ slots 0-3; mode 4 maps four 8 KiB Engine A BG extended-palette slots.
+- F/G: mode 1 or 2 places the 16 KiB bank in the two 16 KiB slots of the Engine A BG or OBJ window selected by `OFS` (slot base `(OFS & 1) + ((OFS & 2) << 1)`, plus two slots); mode 4 fills an Engine A BG extended-palette slot pair (slots 0/1 or 2/3 selected by `OFS` bit 0); mode 5 fills Engine A OBJ extended-palette slot 0.
+- H: mode 1 maps its two 16 KiB halves into Engine B BG slots 0/1 and 4/5 (a 32 KiB block at offset 0 and 64 KiB); mode 2 maps four 8 KiB Engine B BG extended-palette slots.
+- I: mode 1 maps the 16 KiB bank into Engine B BG slots 2/3/6/7; mode 2 mirrors it across all Engine B OBJ slots; mode 3 fills Engine B OBJ extended-palette slot 0.
 
-Any other mode, or a prohibited `OFS` encoding, leaves that bank unmapped. Disabled banks are unmapped. Two banks mapped to the same slot use a deterministic emulator convention: reads are the bitwise OR of all mapped banks and writes are broadcast to all of them. Real hardware behavior for overlap is not guaranteed.
+Any other mode, or a prohibited `OFS` encoding, leaves that bank unmapped. Disabled banks are unmapped. Two banks mapped to the same slot use a deterministic emulator convention: reads are the bitwise OR of all mapped banks and writes are broadcast to all of them. Real hardware behavior for overlap is not guaranteed. To use Engine A BG and Engine A OBJ at the same time, map two different banks (for example bank A mode 1 and bank B mode 2).
 
 ### CPU windows
 
@@ -54,17 +54,32 @@ All addresses below are byte addresses. ARM9 reads accept 8, 16, and 32 bits; AR
 | Engine A OBJ VRAM | `0x06400000-0x065FFFFF` | 256 KiB, mirrored every 256 KiB. |
 | Engine B OBJ VRAM | `0x06600000-0x067FFFFF` | 128 KiB, mirrored every 128 KiB. |
 | LCDC/plain view | `0x06800000-0x068A3FFF` | Banks at fixed offsets; only enabled mode-0 banks are readable/writable and holes read zero/ignore writes. The window above `0x068A3FFF` reads zero/ignores writes. |
-| OAM | `0x07000000-0x07FFFFFF` | 2 KiB mirrored every 2 KiB: A OAM `0x000-0x3FF`, B OAM `0x400-0x7FF`. Later accessors use OAM entries; sprite rendering currently reads Engine A. |
+| OAM | `0x07000000-0x07FFFFFF` | 2 KiB mirrored every 2 KiB: A OAM `0x000-0x3FF`, B OAM `0x400-0x7FF`. |
 
 ARM7 sees only banks C and D when enabled in mode 2, at `0x06000000 + OFS.0 * 128 KiB` inside the `0x06000000-0x0603FFFF` window. Unmapped areas of that window read zero and ignore writes. Unlike other VRAM writes, ARM7 work-RAM writes accept 8-bit accesses.
 
-`VideoMemory::readBgByte`/`readObjByte` expose logical Engine A/B BG and OBJ byte spaces to the renderer. `bgPaletteColor`/`objPaletteColor` return raw BGR555 palette entries, and `oamHalfword` exposes raw Engine A/B OAM halfwords.
+`VideoMemory::readBgByte`/`readObjByte` expose logical Engine A/B BG and OBJ byte spaces to the renderer. `bgPaletteColor`/`objPaletteColor` return raw BGR555 standard palette entries; `extBgPaletteColor(engine, slot, index)` and `extObjPaletteColor(engine, index)` read the per-engine extended palettes with the same OR-overlap rule. While an extended-palette bank is mapped, reads through its CPU address window return zero (the related CPU window behaves as unreadable). `oamHalfword` exposes raw Engine A/B OAM halfwords.
 
-Bank contents, palettes, and OAM persist across remaps and across `Machine::reset()`/`VideoMemory::reset()`, which clear VRAMCNT mappings only. All backing stores start zeroed as a deterministic emulator choice.
+Bank contents, palettes (including extended palettes), and OAM persist across remaps and across `Machine::reset()`/`VideoMemory::reset()`, which clear VRAMCNT mappings only. All backing stores start zeroed as a deterministic emulator choice.
 
 ## Display registers and timing
 
-The ARM9 has a DISPCNT at `0x04000000` (Engine A) and `0x04001000` (Engine B), implemented for 32-bit and 16-bit accesses; 16-bit accesses at `+0` and `+2` read/write one halfword and preserve the other, and 8-bit accesses are rejected (as are ARM7 accesses). BGxCNT (`0x04000008`/B `0x04001008`, four 16-bit registers each), BGxHOFS/BGxVOFS (`0x04000010`/B `0x04001010`, two 16-bit registers per BG), and the per-CPU 16-bit DISPSTAT at `0x04000004` (accessible by both CPUs) are also implemented. VCOUNT at `0x04000006` is shared by both CPUs. Engine B DISPCNT masks to `0xC0B1FFF7`; offsets store all 16 bits and the renderer uses bits 0-8 as 9-bit offsets.
+The ARM9 has a DISPCNT at `0x04000000` (Engine A) and `0x04001000` (Engine B), implemented for 32-bit and 16-bit accesses; 16-bit accesses at `+0` and `+2` read/write one halfword and preserve the other, and 8-bit accesses are rejected (as are ARM7 accesses). BGxCNT (`0x04000008`/B `0x04001008`, four 16-bit registers each), BGxHOFS/BGxVOFS (`0x04000010`/B `0x04001010`, two 16-bit registers per BG), and the per-CPU 16-bit DISPSTAT at `0x04000004` (accessible by both CPUs) are also implemented. VCOUNT at `0x04000006` is shared by both CPUs. Engine B DISPCNT masks to `0xC0B1FFF7`; offsets store all 16 bits and the renderer uses bits 0-8 as 9-bit offsets. `0x04000060` (Engine A 3D control) remains unmapped.
+
+Milestone 11 adds per-engine registers at Engine A offsets and the same offsets plus `0x1000` for Engine B:
+
+| Register | Engine A | Width | Implemented bits / notes |
+|---|---|---|---|
+| BG2/BG3 affine parameters | `0x04000020-0x0400002C` (BG2), `0x04000030-0x0400003C` (BG3) | 16-bit PA/PB/PC/PD, 32-bit reference X/Y | Full 16-bit parameters; raw 32-bit reference points (internal 28-bit affine reference point is not modeled). |
+| WIN0H/WIN1H/WIN0V/WIN1V | `0x04000040-0x04000046` | 16-bit | Full 16 bits. |
+| WININ/WINOUT | `0x04000048` / `0x0400004A` | 16-bit | Mask `0x3F3F`. |
+| MOSAIC | `0x0400004C` | 16-bit | Full 16 bits. |
+| BLDCNT | `0x04000050` | 16-bit | Mask `0x3FFF`. |
+| BLDALPHA | `0x04000052` | 16-bit | Mask `0x1F1F`. |
+| BLDY | `0x04000054` | 16-bit | Mask `0x001F`. |
+| MASTER_BRIGHT | `0x0400006C` | 16-bit | Mask `0xC01F`. |
+
+All new registers are cleared by reset.
 
 Timing uses the M6 display counter: 355 dots per line at 6 master cycles per dot = 2130 cycles/line, 192 visible lines plus 71 blank lines = 263 lines, 560190 cycles/frame.
 
@@ -81,35 +96,61 @@ Timing uses the M6 display counter: 355 dots per line at 6 master cycles per dot
 
 The M6 DMA display triggers are preserved unchanged and are independent of the DISPSTAT edges: display-start at cycle 0 of lines 2..193, HBlank at cycle 1536 (dot 256) of visible lines 0..191, and VBlank at cycle 0 of line 192. The display HBlank flag/IRQ is at cycle 1606.
 
-At line 192, cycle 0, after DMA triggers and the line-start update, `Machine` renders one complete frame and synchronously calls the registered `FrameSink`. Mid-frame register changes are not rasterized per scanline.
+At line 192, cycle 0, after DMA triggers and the line-start update, `Machine` renders one complete frame for Engine A into `frameBuffer()` and one for Engine B into `engineBFrameBuffer()`, then synchronously calls the registered `FrameSink` with the Engine A frame. Mid-frame register changes are not rasterized per scanline.
 
 ## Software renderer
 
-`Renderer::render` writes an opaque 256x192 frame in `FrameBuffer`. Interior rendering is Engine A only and uses the current display registers, VRAM mapping, palettes, and OAM sampled once at frame render time. BGR555 colors convert to `0xAARRGGBB` by replicating each 5-bit channel's high bits into the low bits of its 8-bit value (for example 5-bit red `0x1F` becomes `0xFF`).
+`Renderer::renderEngine(vram, display, engine, out)` renders one engine independently; `Renderer::render(vram, display, out)` is the Engine A convenience entry point. Both write an opaque 256x192 frame in `FrameBuffer` and do not modify video memory or display state. Each engine uses its own DISPCNT, BG/OBJ layers, palettes, OAM, windows, mosaic, and colour-effect registers; only the physical VRAM contents and the bank mapping are shared. BGR555 colors convert to `0xAARRGGBB` by replicating each 5-bit channel's high bits into the low bits of its 8-bit value (for example 5-bit red `0x1F` becomes `0xFF`). Forced blank, display mode 0, and display modes 2/3 (VRAM display/main-memory display) produce an opaque white frame.
 
-Supported:
+### Background layers
 
-- Normal graphics display (DISPCNT display mode 1). Forced blank (bit 7), display off (mode 0), and modes 2/3 (VRAM display/main-memory display) produce an opaque white frame.
-- BG0-BG3 text layers according to BG mode: mode 0 has BG0-3 text; mode 1 has BG0-2 text; mode 2 has BG0-1 text; mode 3 has BG0-2 text; modes 4 and 5 have BG0-1 text; modes 6 and 7 have no text layers. BG0 is skipped when DISPCNT bit 3 selects the 3D engine.
-- Text layers: 4bpp (16 colors, 16 palette banks) and 8bpp tiles; 16-bit map entries with 10-bit tile number, H/V flip, and 4-bit palette bank for 4bpp; map sizes 256x256, 512x256, 256x512, and 512x512 using 2 KiB map blocks; `BGxHOFS`/`BGxVOFS` 9-bit scrolling; character base from the 4-bit BGxCNT character-base field (bits 2-5, 0..15 x 16 KiB) plus DISPCNT bits 24-26, and screen base from BGxCNT bits 8-12 plus DISPCNT bits 27-29. Mosaic bits are ignored.
-- OBJ layer: normal (non-affine) 4bpp/8bpp tiled sprites with all documented sprite shapes/sizes, H/V flip, 2D tile mapping, and 1D tile mapping including the DISPCNT bits 20-21 boundary; 9-bit signed X; 8-bit Y with wrap at 256; palette banks; and index-0 transparency. Disabled, affine, double-size affine, semi-transparent, OBJ-window, bitmap, and prohibited-shape sprites are skipped.
-- Composition: backdrop is Engine A BG palette entry 0. Priority 0 is front-most; painter order is priority 3 down to 0, BG3 down to BG0, with OBJ after BGs at equal priority and OBJ index 127 down to 0 so lower-numbered sprites are in front at equal priority. Only index-0 transparency is applied.
+Layer kinds are chosen per engine from the BG mode and BG index: mode 0 BG0-3 text; mode 1 BG0-2 text and BG3 classic affine; mode 2 BG0-1 text and BG2/BG3 classic affine; mode 3 BG0-2 text and BG3 extended affine; mode 4 BG0-1 text, BG2 classic affine, and BG3 extended affine; mode 5 BG0-1 text and BG2/BG3 extended affine; mode 6 BG2 large bitmap; mode 7 BG0/BG1 text (reference behavior). BG0 is skipped when DISPCNT bit 3 selects the 3D engine.
 
-Deferred and not claimed:
+- Text layers: 4bpp (16 colors, 16 palette banks) and 8bpp tiles; 16-bit map entries with 10-bit tile number, H/V flip, and 4-bit palette bank for 4bpp; map sizes 256x256, 512x256, 256x512, and 512x512 using 2 KiB map blocks; `BGxHOFS`/`BGxVOFS` 9-bit scrolling; character base from the 4-bit BGxCNT character-base field (bits 2-5, 0..15 x 16 KiB) plus DISPCNT bits 24-26, and screen base from BGxCNT bits 8-12 plus DISPCNT bits 27-29.
+- Classic affine layers: 8-bit map at the screen base, 8bpp tiles (64 bytes), 256x256 texel space, 16-bit signed PA/PB/PC/PD applied to the reference point and incremented once per rendered line, bits 8-12/27-29 base selection, and overflow-to-transparent unless BGxCNT bit 13 enables wrapping.
+- Extended affine layers: 16-bit map entries with 10-bit tile number, H/V flip, and 4-bit palette bank; tile data is 8bpp; reference point, transform, wrapping, and overflow handling as for classic affine layers.
+- Bitmap layers: 256-color (palette index, index 0 transparent) or 15-bit direct color with the alpha flag (bit 15) selecting opaque pixels; screen base from BGxCNT bits 8-12, overflow/wrap per BGxCNT bit 13, and mode 6 BG2 uses the 512x1024 large-bitmap layout ignoring the screen-base field.
+- Extended palettes: when DISPCNT bit 30 (BG) is set, the 16-color/256-color palette lookup uses the mapped extended BG palette slot selected by the BG's palette-bank/control bits instead of the standard BG palette. Extended palettes are per engine and use the same BGR555 conversion.
 
-- Engine B rendering, extended palettes (DISPCNT bits 30-31), Engine B display output.
-- Affine, extended-affine, and bitmap backgrounds; BG modes 6/7; 3D rendering; BG0 3D integration.
-- Affine and bitmap OBJs, semi-transparent OBJs, OBJ windows, mosaic, color special effects (blending, master brightness), windows, display capture, VRAM display, and main-memory display.
-- Per-scanline rasterization and mid-frame effects.
-- Audio, game-card/firmware boot, and any claim of full DS graphics compatibility.
+### Sprites
+
+OBJ rendering uses the engine's OAM and OBJ palette/extended OBJ palette and supports normal, affine, double-size affine, bitmap, semi-transparent, and OBJ-window sprites. OBJ display off (DISPCNT bit 12 clear) skips all sprite processing, including OBJ-window sprites.
+
+- Normal 4bpp/8bpp tiled sprites: all documented shapes/sizes, H/V flip, 2D mapping, and 1D mapping including the DISPCNT bits 20-21 boundary; 9-bit signed X; 8-bit Y with wrap at 256; palette banks; and index-0 transparency.
+- Affine and double-size affine tiled sprites: rotation/scaling parameters from the four halfwords at OAM byte offsets `group*32 + {6,14,22,30}` (PA/PB/PC/PD), 8bpp tile data, bounding-box and double-size centering rules, and transparent out-of-bounds pixels.
+- Bitmap sprites: 2D, 1D, and bitmap-rect addressing controlled by DISPCNT bits 5/6/22, 15-bit direct color with the alpha flag, and the attr2 alpha nibble (nibble+1 over 16, semi-transparent only when the OBJ is marked semi-transparent/blended); a clear alpha flag or zero nibble disables the pixel/sprite as documented. Reserved combinations draw nothing.
+- Semi-transparent tiled sprites (sprite mode bits 10-11 = 1) participate in alpha blending; OBJ-window sprites (mode 2) contribute only to the OBJ window mask and are never composited.
+
+### Composition and effects
+
+Composition samples all enabled layers per pixel, selects the top and second candidates by priority (BG priority from BGxCNT, OBJ priority from attr2, with the renderer's rank tie-break: lower OAM index in front at equal OBJ priority and OBJ in front of BG at equal priority), and applies effects before converting to ARGB:
+
+- Windows: WIN0, WIN1, OBJ window, and outside masks from WININ/WINOUT and WIN0H/WIN1H/WIN0V/WIN1V. WIN0 overrides WIN1, which overrides the OBJ window overlay, which overrides the outside mask. Window coordinates support the hardware's wrapped range when start > end and treat start == end as empty. If DISPCNT has no window enable bit set, the full screen is treated as one region with all layers enabled and WINOUT is ignored. Window masks gate layers and the colour-effect enable bit.
+- Alpha blending: BLDCNT target-1/target-2 selection and mode 1 blend the top and second candidates with BLDALPHA EVA/EVB (clamped to 16) using 5-bit channel math `min(31, (top * eva + second * evb + 8) >> 4)`. Blend happens only when target-1 matches the top layer, target-2 matches the second/backdrop layer, and the window effect bit allows it. Semi-transparent/bitmap OBJ blending uses the OBJ's alpha nibble against the second layer.
+- Brightness increase/decrease: BLDCNT modes 2/3 apply BLDY (clamped to 16) in 5-bit space to target-1 layers using the documented rounding bias; master brightness (MASTER_BRIGHT mode 1 increase / mode 2 decrease) applies to the final composited pixel with its own factor and bias, after BG/OBJ effects.
+- Mosaic: MOSAIC horizontal/vertical sizes affect text BG (when BGxCNT bit 6 is set), affine BG, and OBJ layers; vertical sampling uses the block start line and horizontal sampling is applied as a post-pass for OBJ. OBJ-window sprites skip mosaic.
+- Backdrop: Engine palette entry 0 (BG palette index 0) is the backdrop for that engine.
+
+### Deferred and accuracy limitations
+
+- Engine B is rendered into its own core `FrameBuffer`, but Android presentation still shows only the primary Engine A frame. There is no combined two-screen Android surface yet.
+- No 3D rendering, texture mapping, BG0 3D layer integration, display capture, or VRAM/main-memory display modes. These produce white/blank as described above or are skipped.
+- Rendering is a frame snapshot at VBlank (line 192, cycle 0), not per-scanline rasterization: mid-frame register, palette, OAM, and VRAM changes do not affect earlier lines, and effects/raster splits are not cycle-accurate. Affine reference points are stored as raw written values rather than an internal accumulated reference register.
+- Colour math is performed on 5-bit BGR555 channels with integer rounding; it is not a bit-exact hardware model. Mode 6 large-bitmap and mode 7 BG behavior follow this renderer's reference interpretation (mode 7 draws BG0/BG1 as text). Some obscure extended-palette/blending/priority corner cases remain implementation-defined.
+- Tests use synthetic VRAM/palette/OAM fixtures and reference vectors only; passing them does not demonstrate commercial game compatibility or full DS graphics accuracy.
+- Audio, game-card/firmware boot, and the other deferred machine features are outside this layer.
 
 ## Frame delivery and Android presentation
 
-`FrameBuffer` is a single reusable 256x192 buffer owned by `Machine`. Pixels are `uint32_t` `0xAARRGGBB` with alpha `0xFF`; on a little-endian host the bytes are B, G, R, A. `FrameSink::onFrame(const FrameBuffer&)` is called synchronously during `Machine::stepMasterCycle()` at the VBlank render point. A sink must finish consuming the frame before returning and must not retain the reference. The sink pointer is retained across `Machine::reset()`, and a sink can be attached or detached at any time; passing `nullptr` stops delivery.
+`Machine` owns two reusable `FrameBuffer` objects: `frameBuffer()` for Engine A and `engineBFrameBuffer()` for Engine B. `Renderer::renderEngine` writes directly into them at the VBlank render point with fixed per-scanline stack buffers and no renderer heap allocation per frame. Pixels are `uint32_t` `0xAARRGGBB` with alpha `0xFF`; on a little-endian host the bytes are B, G, R, A. `FrameSink::onFrame(const FrameBuffer&)` is called synchronously during `Machine::stepMasterCycle()` with the primary Engine A frame. A sink must finish consuming the frame before returning and must not retain the reference. The sink pointer is retained across `Machine::reset()`, and a sink can be attached or detached at any time; passing `nullptr` stops delivery. Determinism is preserved: repeated renders with unchanged state are bit-identical, and the existing display timing/scheduler is unchanged.
 
 The Android adapter in `native/src/jni.cpp` exposes a session to `MainActivity`:
 
 - `nativeCreateFrameSession()` returns a handle to an `AndroidFrameSession` that owns a `Machine` and registers itself as the frame sink. `nativeDestroyFrameSession(handle)` removes the sink and frees the session.
 - `nativePresentFrame(handle, bitmap)` validates that the Bitmap is 256x192 `ARGB_8888`, locks its pixels with `AndroidBitmap_lockPixels`, runs the machine for exactly `kDisplayFrameCycles` (560190) master cycles so one completed frame is delivered, and unlocks the Bitmap. It returns whether a frame was delivered.
-- The sink copies directly from the core's FrameBuffer into the locked Bitmap stride by stride, swapping red and blue channels in one pass to produce Android's RGBA byte order. No intermediate frame buffer or per-frame allocation is used; this is the single unavoidable copy from core output to the Android surface-bitmap format.
+- The sink copies directly from the core's primary FrameBuffer into the locked Bitmap stride by stride, swapping red and blue channels in one pass to produce Android's RGBA byte order. No intermediate frame buffer or per-frame allocation is used; this is the single unavoidable copy from core output to the Android surface-bitmap format.
 - Android presentation lives entirely outside the core: `MainActivity` creates the Bitmap, presents one frame on startup, shows it in an `ImageView`, and destroys the session when the activity is destroyed. Because no BIOS/firmware or game loader exists yet, the frame is the core's power-on output (currently white).
+
+## Tests
+
+The M11 coverage lives in `native/tests/system_tests.cpp` as five focused test functions using synthetic fixtures: display register access/masks/reset and extended-palette mapping; background modes and affine/extended/bitmap transforms, wrapping, overflow, and mosaic; sprite affine/double-size/bitmap/semi-transparent/priority/OBJ-window cases; windows, blending, brightness, and independent Engine B effects; and machine-level dual-engine VBlank integration, reset, determinism, and scanline/frame-boundary coverage. Existing Milestone 7-10 tests and all other host suites (CPU, memory, CPU-memory, audio, cartridge, boot) are kept as regressions. CI also runs the Android debug build. These tests are synthetic and do not claim game compatibility.

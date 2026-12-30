@@ -60,7 +60,16 @@ namespace duet::video {
 // mapped banks and writes are broadcast to all of them. Real hardware does not
 // guarantee behavior for overlapping mappings.
 //
-// Extended palettes and texture allocations are not mapped to either CPU.
+// Extended palettes are resolved from the VRAM bank backing store even though
+// the CPU cannot address them directly in extended-palette modes:
+//   E mode 4      Engine A BG extended slots 0-3 (lower 32 KiB used)
+//   F/G mode 4    Engine A BG extended slots 2*OFS.0 and 2*OFS.0+1
+//   F/G mode 5    Engine A OBJ extended slot 0
+//   H mode 2      Engine B BG extended slots 0-3
+//   I mode 3      Engine B OBJ extended slot 0
+// Each extended slot is 8 KiB (4096 BGR555 entries); overlapping sources
+// follow the same OR-read convention as ordinary VRAM slots. Texture
+// allocations and CPU access to extended-palette modes remain unmapped.
 // Bank contents, palettes, and OAM persist across remaps and across reset();
 // reset() clears only VRAMCNT. Backing stores start zeroed, which is a
 // deterministic emulator choice (power-on contents are undefined on hardware).
@@ -146,6 +155,15 @@ public:
     std::uint16_t bgPaletteColor(unsigned engine, unsigned index) const noexcept;
     std::uint16_t objPaletteColor(unsigned engine, unsigned index) const noexcept;
 
+    // Extended palette entries (BGR555). BG slots are 0..3 (8 KiB each);
+    // OBJ has one 8 KiB slot per engine. index is masked to 0..4095.
+    static constexpr unsigned kExtBgSlotCount = 4u;
+    static constexpr unsigned kExtObjSlotCount = 1u;
+    static constexpr std::uint32_t kExtSlotSize = 0x2000u;
+    std::uint16_t extBgPaletteColor(unsigned engine, unsigned slot,
+                                    unsigned index) const noexcept;
+    std::uint16_t extObjPaletteColor(unsigned engine, unsigned index) const noexcept;
+
     // Raw OAM halfword at byte offset 0..1023 within an engine's OAM.
     std::uint16_t oamHalfword(unsigned engine, std::uint32_t byteOffset) const noexcept;
 
@@ -193,6 +211,10 @@ private:
     std::array<Slot, kAObjSlots> aObjSlots_{};
     std::array<Slot, kBbgSlots> bBgSlots_{};
     std::array<Slot, kBObjSlots> bObjSlots_{};
+    std::array<Slot, kExtBgSlotCount> aBgExtSlots_{};
+    std::array<Slot, kExtObjSlotCount> aObjExtSlots_{};
+    std::array<Slot, kExtBgSlotCount> bBgExtSlots_{};
+    std::array<Slot, kExtObjSlotCount> bObjExtSlots_{};
 };
 
 }  // namespace duet::video

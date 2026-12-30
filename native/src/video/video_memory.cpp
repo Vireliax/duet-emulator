@@ -86,6 +86,10 @@ void VideoMemory::clearSlots() noexcept {
     for (auto& slot : aObjSlots_) slot = Slot{};
     for (auto& slot : bBgSlots_) slot = Slot{};
     for (auto& slot : bObjSlots_) slot = Slot{};
+    for (auto& slot : aBgExtSlots_) slot = Slot{};
+    for (auto& slot : aObjExtSlots_) slot = Slot{};
+    for (auto& slot : bBgExtSlots_) slot = Slot{};
+    for (auto& slot : bObjExtSlots_) slot = Slot{};
 }
 
 void VideoMemory::addSource(Slot* slots, unsigned slotCount, unsigned slot,
@@ -179,6 +183,12 @@ void VideoMemory::mapBank(unsigned bank, bool enabled, unsigned mode,
             for (unsigned i = 0u; i < 4u; ++i) {
                 addSource(aObjSlots_.data(), kAObjSlots, i, bank, i * kSlotSize);
             }
+        } else if (mode == 4u) {
+            // Engine A BG extended palette: 4 x 8 KiB slots (lower 32 KiB).
+            for (unsigned i = 0u; i < kExtBgSlotCount; ++i) {
+                addSource(aBgExtSlots_.data(), kExtBgSlotCount, i, bank,
+                          i * kExtSlotSize);
+            }
         }
         break;
     case Bank::F:
@@ -187,6 +197,15 @@ void VideoMemory::mapBank(unsigned bank, bool enabled, unsigned mode,
             addFg(aBgSlots_.data(), kABgSlots, bank, ofs);
         } else if (mode == 2u) {
             addFg(aObjSlots_.data(), kAObjSlots, bank, ofs);
+        } else if (mode == 4u) {
+            // Engine A BG extended palette: 16 KiB fills a pair of 8 KiB slots.
+            const unsigned first = (ofs & 0x1u) != 0u ? 2u : 0u;
+            addSource(aBgExtSlots_.data(), kExtBgSlotCount, first, bank, 0u);
+            addSource(aBgExtSlots_.data(), kExtBgSlotCount, first + 1u, bank,
+                      kExtSlotSize);
+        } else if (mode == 5u) {
+            // Engine A OBJ extended palette: one slot, lower 8 KiB used.
+            addSource(aObjExtSlots_.data(), kExtObjSlotCount, 0u, bank, 0u);
         }
         break;
     case Bank::H:
@@ -195,6 +214,12 @@ void VideoMemory::mapBank(unsigned bank, bool enabled, unsigned mode,
             addSource(bBgSlots_.data(), kBbgSlots, 1u, bank, kSlotSize);
             addSource(bBgSlots_.data(), kBbgSlots, 4u, bank, 0u);
             addSource(bBgSlots_.data(), kBbgSlots, 5u, bank, kSlotSize);
+        } else if (mode == 2u) {
+            // Engine B BG extended palette: 4 x 8 KiB slots.
+            for (unsigned i = 0u; i < kExtBgSlotCount; ++i) {
+                addSource(bBgExtSlots_.data(), kExtBgSlotCount, i, bank,
+                          i * kExtSlotSize);
+            }
         }
         break;
     case Bank::I:
@@ -207,6 +232,9 @@ void VideoMemory::mapBank(unsigned bank, bool enabled, unsigned mode,
             for (unsigned s = 0u; s < kBObjSlots; ++s) {
                 addSource(bObjSlots_.data(), kBObjSlots, s, bank, 0u);
             }
+        } else if (mode == 3u) {
+            // Engine B OBJ extended palette: one slot, lower 8 KiB used.
+            addSource(bObjExtSlots_.data(), kExtObjSlotCount, 0u, bank, 0u);
         }
         break;
     }
@@ -604,6 +632,42 @@ std::uint16_t VideoMemory::objPaletteColor(unsigned engine, unsigned index) cons
     const std::uint32_t base = engine * 0x400u + 0x200u + (index & 0xFFu) * 2u;
     return static_cast<std::uint16_t>(palette_[base] |
                                        (static_cast<std::uint16_t>(palette_[base + 1u]) << 8));
+}
+
+std::uint16_t VideoMemory::extBgPaletteColor(unsigned engine, unsigned slot,
+                                             unsigned index) const noexcept {
+    if (engine > kEngineB || slot >= kExtBgSlotCount) {
+        return 0u;
+    }
+    const Slot& sourceSlot =
+        engine == kEngineA ? aBgExtSlots_[slot] : bBgExtSlots_[slot];
+    const std::uint32_t within = (index & 0xFFFu) * 2u;
+    std::uint8_t low = 0u;
+    std::uint8_t high = 0u;
+    for (unsigned i = 0u; i < sourceSlot.count; ++i) {
+        const Source& source = sourceSlot.sources[i];
+        const std::uint32_t base = kBankOffsets[source.bank] + source.offset + within;
+        low = static_cast<std::uint8_t>(low | vram_[base]);
+        high = static_cast<std::uint8_t>(high | vram_[base + 1u]);
+    }
+    return static_cast<std::uint16_t>(low | (static_cast<std::uint16_t>(high) << 8));
+}
+
+std::uint16_t VideoMemory::extObjPaletteColor(unsigned engine, unsigned index) const noexcept {
+    if (engine > kEngineB) {
+        return 0u;
+    }
+    const Slot& sourceSlot = engine == kEngineA ? aObjExtSlots_[0] : bObjExtSlots_[0];
+    const std::uint32_t within = (index & 0xFFFu) * 2u;
+    std::uint8_t low = 0u;
+    std::uint8_t high = 0u;
+    for (unsigned i = 0u; i < sourceSlot.count; ++i) {
+        const Source& source = sourceSlot.sources[i];
+        const std::uint32_t base = kBankOffsets[source.bank] + source.offset + within;
+        low = static_cast<std::uint8_t>(low | vram_[base]);
+        high = static_cast<std::uint8_t>(high | vram_[base + 1u]);
+    }
+    return static_cast<std::uint16_t>(low | (static_cast<std::uint16_t>(high) << 8));
 }
 
 std::uint16_t VideoMemory::oamHalfword(unsigned engine, std::uint32_t byteOffset) const noexcept {
