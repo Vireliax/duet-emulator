@@ -4,6 +4,8 @@ All notable changes to Duet are documented here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
 ### Highlights
 
 - **Bring your own ROM folder.** On Android you can now pick a folder of your own Nintendo DS ROMs once in the loader; the ROM button then lists the `.nds`, `.srl`, `.dsi`, and `.ids` files in it and loads the one you pick in place, without copying it into the project. ROM files stay untracked and are never committed to Git. Duet still bundles no ROMs, BIOS, firmware, or keys.
