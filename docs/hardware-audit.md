@@ -259,13 +259,13 @@ Host suites were rebuilt from the current working tree (all core objects recompi
 | `memory tests` (`duet_memory_tests`) | 723 | 0 |
 | `duet_cpu_memory_tests` | 25,000 | 0 |
 | `duet_audio_tests` | 3,166 | 0 |
-| `duet_cart_tests` | 4,610 | 0 |
+| `duet_cart_tests` | 5,505 | 0 |
 | `duet_system_tests` | 20,878 | 0 |
 | `duet_boot_tests` | 6,879 | 0 |
-| `session tests` (`duet_session_tests`) | 507 | 0 |
-| **Total** | **90,393** | **0** |
+| `session tests` (`duet_session_tests`) | 545 | 0 |
+| **Total** | **91,326** | **0** |
 
-Added coverage in this pass: EEPROM/FRAM/FLASH save-chip command, protection, busy, boundary, storage/persistence, and AUXSPI integration tests in `duet_cart_tests` (including 0A page erase of untouched bytes, post-reset WP/SRWD retention, and status-only SRWD); Powerman direct/SPI-through-machine tests, EXTKEYIN host-input tests, and RTC alarm/flag/IRQ-7 tests (including AM/PM comparison in 24- and 12-hour modes) in `duet_system_tests`; extra-input masking/application/pause-stop-release clearing tests in `duet_session_tests`.
+Added coverage in this pass: EEPROM/FRAM/FLASH save-chip command, protection, busy, boundary, storage/persistence, and AUXSPI integration tests in `duet_cart_tests` (including 0A page erase of untouched bytes, post-reset WP/SRWD retention, status-only SRWD, transactional failed `attachStorage()`, reset/commit while selected, storage lifecycle boundaries, busy/tick boundaries, deterministic write/erase stress, and AUXSPI ownership/reset commit paths); Powerman direct/SPI-through-machine tests, EXTKEYIN host-input tests, and RTC alarm/flag/IRQ-7 tests (including AM/PM comparison in 24- and 12-hour modes) in `duet_system_tests`; extra-input masking/application/pause-stop-release clearing tests and a session-level synthetic guest EXTKEYIN read (ARM7 reads `0x04000136`, ARM9 renders the value to the backdrop) in `duet_session_tests`. Validation fixes: failed `attachStorage()` loads are now transactional, and FLASH `0A` erase marks the chip dirty even when no data byte follows.
 
 **Android:** the Kotlin/JNI changes (`nativeSetExtraInputs`, gamepad X/Y mapping, extra-input mask lifecycle) were reviewed against the existing native signatures but **not compiled locally**: this machine has no Android SDK, no JDK 17, and no `local.properties`. Android CI (`./gradlew :app:assembleDebug` with JDK 17/NDK 27) remains the first real compile check; no device/emulator run was available.
 

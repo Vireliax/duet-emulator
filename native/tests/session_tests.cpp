@@ -8,6 +8,7 @@
 #include "duet/cart/cartridge.h"
 #include "duet/firmware/firmware.h"
 #include "duet/system/machine.h"
+#include "duet/video/renderer.h"
 #include "test_support.h"
 
 #ifdef _WIN32
@@ -142,6 +143,46 @@ std::vector<std::uint8_t> makeDisplayCartridgeBytes() {
     };
     for (std::size_t i = 0u; i < sizeof(code) / sizeof(code[0]); ++i) {
         put32(rom, 0x200u + i * 4u, code[i]);
+    }
+    const std::uint16_t crc =
+        duet::firmware::crc16(rom.data(), 0x15Eu, 0xFFFFu);
+    put16(rom, 0x15Eu, crc);
+    return rom;
+}
+
+std::vector<std::uint8_t> makeExtKeyInCartridgeBytes() {
+    std::vector<std::uint8_t> rom = makeCartridgeBytes(true, 0x40u);
+    // ARM9: enable Engine A in display mode 1 and repeatedly copy the word
+    // shared main RAM at 0x02001000 into palette entry 0 (backdrop).
+    static const std::uint32_t arm9[] = {
+        0xE59F0018u,  // ldr r0, [pc, #0x18] -> 0x04000000
+        0xE59F1018u,  // ldr r1, [pc, #0x18] -> 0x00010000
+        0xE5801000u,  // str r1, [r0] (DISPCNT engine A)
+        0xE59F4014u,  // ldr r4, [pc, #0x14] -> 0x02001000
+        0xE59F2014u,  // ldr r2, [pc, #0x14] -> 0x05000000
+        0xE1D430B0u,  // ldrh r3, [r4]
+        0xE1C230B0u,  // strh r3, [r2]
+        0xEAFFFFFCu,  // b back to ldrh
+        0x04000000u,
+        0x00010000u,
+        0x02001000u,
+        0x05000000u,
+    };
+    // ARM7: repeatedly read EXTKEYIN and publish it to shared main RAM.
+    static const std::uint32_t arm7[] = {
+        0xE59F400Cu,  // ldr r4, [pc, #0x0C] -> 0x04000136
+        0xE59F500Cu,  // ldr r5, [pc, #0x0C] -> 0x02001000
+        0xE1D430B0u,  // ldrh r3, [r4]
+        0xE1C530B0u,  // strh r3, [r5]
+        0xEAFFFFFCu,  // b back to ldrh
+        0x04000136u,
+        0x02001000u,
+    };
+    for (std::size_t i = 0u; i < sizeof(arm9) / sizeof(arm9[0]); ++i) {
+        put32(rom, 0x200u + i * 4u, arm9[i]);
+    }
+    for (std::size_t i = 0u; i < sizeof(arm7) / sizeof(arm7[0]); ++i) {
+        put32(rom, 0x300u + i * 4u, arm7[i]);
     }
     const std::uint16_t crc =
         duet::firmware::crc16(rom.data(), 0x15Eu, 0xFFFFu);
@@ -697,6 +738,80 @@ void testTouchPressureAndKeyTable() {
     DUET_CHECK(session.hasKeyTable());
 }
 
+void testGuestExtKeyInReadThroughSession() {
+    EmulatorSession session;
+    const std::vector<std::uint8_t> firmware = makeFirmware();
+    const std::vector<std::uint8_t> rom = makeExtKeyInCartridgeBytes();
+    DUET_CHECK(session.loadFirmware(firmware.data(), firmware.size()) ==
+               SessionError::None);
+    DUET_CHECK(session.loadRom(rom.data(), rom.size()) == SessionError::None);
+    DUET_CHECK(session.start(BootMode::Direct) == SessionError::None);
+
+    static std::uint32_t pixels[256u * 192u];
+    auto waitPixel = [&](std::uint16_t extKeyIn) {
+        const std::uint32_t expected =
+            duet::video::Renderer::bgr555ToArgb(extKeyIn);
+        return waitFor([&] {
+            return session.copyFrame(0u, pixels, 256u, false) &&
+                   pixels[0] == expected;
+        }, 3000u);
+    };
+    auto applyExtra = [&](std::uint8_t mask) {
+        session.setExtraInputs(mask);
+        const std::uint8_t masked =
+            static_cast<std::uint8_t>(mask & EmulatorSession::kExtraInputMask);
+        return waitFor([&] { return session.extraInputs() == masked; }, 1000u);
+    };
+    auto expectMask = [&](std::uint8_t mask, std::uint16_t extKeyIn) {
+        DUET_CHECK(applyExtra(mask));
+        DUET_CHECK(waitPixel(extKeyIn));
+    };
+
+    // Idle EXTKEYIN is 0x7F, read by the ARM7 guest and rendered through the
+    // ARM9 guest into palette entry 0 (the whole backdrop).
+    DUET_CHECK(session.extraInputs() == 0u);
+    DUET_CHECK(waitPixel(0x007Fu));
+    DUET_CHECK(pixels[0] == duet::video::Renderer::bgr555ToArgb(0x007Fu));
+    DUET_CHECK(pixels[255u] == duet::video::Renderer::bgr555ToArgb(0x007Fu));
+
+    // Each host extra input drives its active-low EXTKEYIN bit, hinge sets
+    // bit 7, and combined masks are observed by the guest.
+    expectMask(EmulatorSession::kExtraInputX, 0x007Eu);
+    expectMask(EmulatorSession::kExtraInputY, 0x007Du);
+    expectMask(EmulatorSession::kExtraInputDebug, 0x0077u);
+    expectMask(EmulatorSession::kExtraInputX | EmulatorSession::kExtraInputY |
+                   EmulatorSession::kExtraInputDebug,
+               0x0074u);
+    expectMask(EmulatorSession::kExtraInputHingeClosed, 0x00FFu);
+    expectMask(0xFFu, 0x00F4u);
+    DUET_CHECK(applyExtra(0u));
+    DUET_CHECK(waitPixel(0x007Fu));
+
+    // A pen-down touch forces EXTKEYIN bit 6 low; releasing restores idle.
+    session.setTouch(true, 10u, 20u, 128u);
+    DUET_CHECK(waitFor([&] { return session.touchActive(); }, 1000u));
+    DUET_CHECK(waitPixel(0x003Fu));
+    session.setTouch(false, 0u, 0u, 0u);
+    DUET_CHECK(waitFor([&] { return !session.touchActive(); }, 1000u));
+    DUET_CHECK(waitPixel(0x007Fu));
+
+    // Pause releases pending/extra inputs and resume does not restore them;
+    // the guest observes the idle register after resume.
+    expectMask(EmulatorSession::kExtraInputMask, 0x00F4u);
+    DUET_CHECK(session.pause() == SessionError::None);
+    DUET_CHECK(session.extraInputs() == 0u);
+    DUET_CHECK(session.resume() == SessionError::None);
+    DUET_CHECK(waitPixel(0x007Fu));
+
+    // Stop/start also clears extra inputs and the restarted guest sees idle.
+    expectMask(EmulatorSession::kExtraInputMask, 0x00F4u);
+    DUET_CHECK(session.stop() == SessionError::None);
+    DUET_CHECK(session.extraInputs() == 0u);
+    DUET_CHECK(session.start(BootMode::Direct) == SessionError::None);
+    DUET_CHECK(waitPixel(0x007Fu));
+    DUET_CHECK(session.stop() == SessionError::None);
+}
+
 }  // namespace
 
 int main() {
@@ -707,6 +822,7 @@ int main() {
     testAudioStreamingAndOverflow();
     testConcurrentInputDuringPauseResume();
     testTouchPressureAndKeyTable();
+    testGuestExtKeyInReadThroughSession();
 
     std::printf("session tests: %d checks, %d failures\n",
                 duet::test::checks, duet::test::failures);

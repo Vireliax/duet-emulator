@@ -74,16 +74,20 @@ void SaveChipBase::tick(std::uint64_t masterCycle) noexcept {
 
 bool SaveChipBase::attachStorage(BackupStorage* storage,
                                  bool loadExisting) noexcept {
-    storage_ = storage;
-    lastStorageWriteOk_ = true;
-    if (storage_ == nullptr || !loadExisting) {
+    if (storage == nullptr || !loadExisting) {
+        storage_ = storage;
+        lastStorageWriteOk_ = true;
         return true;
     }
     std::vector<std::uint8_t> candidate(data_.size(), 0xFFu);
-    if (!storage_->read(candidate.data(), candidate.size())) {
+    if (!storage->read(candidate.data(), candidate.size())) {
+        // Failed loads are transactional: keep the previous storage and data
+        // rather than leaving a failing storage attached.
         return false;
     }
     data_.swap(candidate);
+    storage_ = storage;
+    lastStorageWriteOk_ = true;
     return true;
 }
 
@@ -765,6 +769,10 @@ std::uint8_t FlashBackupMemory::onTransfer(std::uint8_t out) noexcept {
                 for (std::uint32_t i = 0u; i < count; ++i) {
                     data_[base + i] = 0xFFu;
                 }
+                // The erase itself is a performed operation and must be
+                // committed/busy even if this byte later wraps out of range.
+                dirty_ = true;
+                operationPerformed_ = true;
             }
             if (actual < data_.size()) {
                 if (state_ == State::ProgramData) {

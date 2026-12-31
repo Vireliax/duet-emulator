@@ -1908,6 +1908,33 @@ std::vector<std::uint8_t> chipExchange(Chip& chip,
     return response;
 }
 
+template <typename Chip>
+void chipSendBytes(Chip& chip, std::initializer_list<std::uint8_t> prefix,
+                   const std::vector<std::uint8_t>& payload) {
+    chip.setChipSelect(true);
+    for (std::uint8_t byte : prefix) {
+        (void)chip.transfer(byte);
+    }
+    for (std::uint8_t byte : payload) {
+        (void)chip.transfer(byte);
+    }
+    chip.setChipSelect(false);
+}
+
+template <typename Chip>
+void chipReadBytes(Chip& chip, std::initializer_list<std::uint8_t> prefix,
+                   std::vector<std::uint8_t>& out, std::size_t count) {
+    out.clear();
+    chip.setChipSelect(true);
+    for (std::uint8_t byte : prefix) {
+        (void)chip.transfer(byte);
+    }
+    for (std::size_t i = 0u; i < count; ++i) {
+        out.push_back(chip.transfer(0xFFu));
+    }
+    chip.setChipSelect(false);
+}
+
 void testSaveChipsEeprom() {
     // Default page sizes and addressing by documented EEPROM capacity.
     EepromBackupMemory default512(512u);
@@ -2376,6 +2403,651 @@ void testSaveChipsThroughAuxSpi() {
     endTransaction();
 }
 
+void testSaveChipStorageLifecycle() {
+    // A failed attach must not replace previously working storage, reset the
+    // last-write status, or alter the save data.
+    MemoryBackupStorage first;
+    first.bytes.assign(8192u, 0xFFu);
+    EepromBackupMemory chip(8192u, 32u);
+    chip.tick(0u);
+    DUET_CHECK(chip.attachStorage(&first));
+    DUET_CHECK(chip.storage() == &first);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x10u, 0x11u});
+    chip.tick(EepromBackupMemory::kWriteCycleMasterCycles);
+    DUET_CHECK(first.writes == 1 && first.bytes[0x10u] == 0x11u);
+    DUET_CHECK(chip.lastStorageWriteOk());
+
+    first.failWrite = true;
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x11u, 0x22u});
+    DUET_CHECK(!chip.lastStorageWriteOk());
+    chip.tick(2u * EepromBackupMemory::kWriteCycleMasterCycles);
+    first.failWrite = false;
+
+    MemoryBackupStorage wrongSize;
+    wrongSize.bytes.assign(16u, 0x00u);
+    DUET_CHECK(!chip.attachStorage(&wrongSize));
+    DUET_CHECK(chip.storage() == &first);
+    DUET_CHECK(chip.hasStorage());
+    DUET_CHECK(!chip.lastStorageWriteOk());
+    DUET_CHECK(chip.data()[0x11u] == 0x22u);
+    DUET_CHECK(first.bytes[0x11u] == 0xFFu);
+    DUET_CHECK(wrongSize.reads == 1 && wrongSize.writes == 0);
+
+    // The next commit still targets the original storage.
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x12u, 0x33u});
+    chip.tick(3u * EepromBackupMemory::kWriteCycleMasterCycles);
+    DUET_CHECK(chip.lastStorageWriteOk());
+    DUET_CHECK(first.writes == 3);
+    DUET_CHECK(first.bytes[0x11u] == 0x22u && first.bytes[0x12u] == 0x33u);
+
+    // A failed initial attach leaves the chip detached.
+    MemoryBackupStorage failing;
+    failing.bytes.assign(8192u, 0xFFu);
+    failing.failRead = true;
+    EepromBackupMemory fresh(8192u, 32u);
+    fresh.tick(0u);
+    DUET_CHECK(!fresh.attachStorage(&failing));
+    DUET_CHECK(!fresh.hasStorage());
+    DUET_CHECK(fresh.data()[0] == 0xFFu);
+    chipSend(fresh, {0x06u});
+    chipSend(fresh, {0x02u, 0x00u, 0x20u, 0x44u});
+    DUET_CHECK(fresh.data()[0x20u] == 0x44u);
+    DUET_CHECK(failing.writes == 0);
+
+    // Detach, modify in memory, and attach without loading: memory wins and
+    // only the next save commit updates storage.
+    MemoryBackupStorage stored;
+    stored.bytes.assign(32768u, 0xFFu);
+    FramBackupMemory fram(32768u);
+    fram.tick(0u);
+    DUET_CHECK(fram.attachStorage(&stored));
+    chipSend(fram, {0x06u});
+    chipSend(fram, {0x02u, 0x01u, 0x00u, 0xAAu});
+    DUET_CHECK(stored.bytes[0x100u] == 0xAAu);
+    DUET_CHECK(fram.attachStorage(nullptr));
+    DUET_CHECK(!fram.hasStorage());
+    DUET_CHECK(fram.storage() == nullptr);
+    chipSend(fram, {0x06u});
+    chipSend(fram, {0x02u, 0x01u, 0x01u, 0xBBu});
+    DUET_CHECK(fram.data()[0x101u] == 0xBBu);
+    DUET_CHECK(stored.bytes[0x101u] == 0xFFu);
+    const int readsBefore = stored.reads;
+    DUET_CHECK(fram.attachStorage(&stored, false));
+    DUET_CHECK(fram.hasStorage() && fram.storage() == &stored);
+    DUET_CHECK(stored.reads == readsBefore);
+    DUET_CHECK(fram.data()[0x100u] == 0xAAu &&
+               fram.data()[0x101u] == 0xBBu);
+    chipSend(fram, {0x06u});
+    chipSend(fram, {0x02u, 0x01u, 0x02u, 0xCCu});
+    DUET_CHECK(stored.bytes[0x100u] == 0xAAu &&
+               stored.bytes[0x101u] == 0xBBu &&
+               stored.bytes[0x102u] == 0xCCu);
+
+    // Reattaching with loadExisting restores the stored image and a valid
+    // switch to another storage reads that image instead.
+    (void)fram.attachStorage(nullptr);
+    chipSend(fram, {0x06u});
+    chipSend(fram, {0x02u, 0x01u, 0x00u, 0x99u});
+    DUET_CHECK(fram.attachStorage(&stored, true));
+    DUET_CHECK(fram.data()[0x100u] == 0xAAu);
+    MemoryBackupStorage second;
+    second.bytes.assign(32768u, 0x11u);
+    DUET_CHECK(fram.attachStorage(&second));
+    DUET_CHECK(fram.storage() == &second);
+    DUET_CHECK(fram.data()[0] == 0x11u && fram.data()[0x100u] == 0x11u);
+
+    // loadData validates exact size, copies into memory, and defers the
+    // storage commit until the next save event.
+    MemoryBackupStorage loadStore;
+    loadStore.bytes.assign(32768u, 0xFFu);
+    FramBackupMemory loadChip(32768u);
+    loadChip.tick(0u);
+    DUET_CHECK(loadChip.attachStorage(&loadStore));
+    std::vector<std::uint8_t> image(32768u, 0x5Au);
+    DUET_CHECK(!loadChip.loadData(nullptr, image.size()));
+    DUET_CHECK(!loadChip.loadData(image.data(), image.size() - 1u));
+    DUET_CHECK(loadChip.data()[0] == 0xFFu);
+    const int loadWritesBefore = loadStore.writes;
+    DUET_CHECK(loadChip.loadData(image.data(), image.size()));
+    DUET_CHECK(loadChip.data()[0] == 0x5Au &&
+               loadChip.data()[32767] == 0x5Au);
+    DUET_CHECK(loadStore.writes == loadWritesBefore);
+    DUET_CHECK(loadStore.bytes[0] == 0xFFu);
+    chipSend(loadChip, {0x06u});
+    chipSend(loadChip, {0x02u, 0x00u, 0x20u, 0x77u});
+    DUET_CHECK(loadStore.bytes[0] == 0x5Au &&
+               loadStore.bytes[0x20u] == 0x77u);
+
+    // Reset commits dirty in-flight data from each chip and clears transient
+    // state. EEPROM: data written but not yet deselected is committed.
+    MemoryBackupStorage eepromStore;
+    eepromStore.bytes.assign(8192u, 0xFFu);
+    EepromBackupMemory eeprom(8192u, 32u);
+    eeprom.tick(0u);
+    DUET_CHECK(eeprom.attachStorage(&eepromStore));
+    eeprom.setChipSelect(true);
+    (void)eeprom.transfer(0x06u);
+    eeprom.setChipSelect(false);
+    eeprom.setChipSelect(true);
+    (void)eeprom.transfer(0x02u);
+    (void)eeprom.transfer(0x01u);
+    (void)eeprom.transfer(0x00u);
+    (void)eeprom.transfer(0xABu);
+    DUET_CHECK(eeprom.data()[0x100u] == 0xABu);
+    DUET_CHECK(eepromStore.bytes[0x100u] == 0xFFu &&
+               eepromStore.writes == 0);
+    eeprom.reset();
+    DUET_CHECK(eepromStore.writes == 1 &&
+               eepromStore.bytes[0x100u] == 0xABu);
+    auto response = chipExchange(eeprom, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);  // WIP/WEL cleared by reset
+
+    // EEPROM busy status is also cleared by reset.
+    chipSend(eeprom, {0x06u});
+    chipSend(eeprom, {0x02u, 0x01u, 0x01u, 0xCDu});
+    response = chipExchange(eeprom, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x01u);
+    eeprom.reset();
+    response = chipExchange(eeprom, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+    DUET_CHECK(eepromStore.bytes[0x101u] == 0xCDu);
+
+    // FRAM: write applied in memory while selected is committed by reset.
+    MemoryBackupStorage framStore;
+    framStore.bytes.assign(32768u, 0xFFu);
+    FramBackupMemory framInFlight(32768u);
+    framInFlight.tick(0u);
+    DUET_CHECK(framInFlight.attachStorage(&framStore));
+    framInFlight.setChipSelect(true);
+    (void)framInFlight.transfer(0x06u);
+    framInFlight.setChipSelect(false);
+    framInFlight.setChipSelect(true);
+    (void)framInFlight.transfer(0x02u);
+    (void)framInFlight.transfer(0x00u);
+    (void)framInFlight.transfer(0x30u);
+    (void)framInFlight.transfer(0xEEu);
+    DUET_CHECK(framInFlight.data()[0x30u] == 0xEEu);
+    DUET_CHECK(framStore.writes == 0 && framStore.bytes[0x30u] == 0xFFu);
+    framInFlight.reset();
+    DUET_CHECK(framStore.writes == 1 && framStore.bytes[0x30u] == 0xEEu);
+    response = chipExchange(framInFlight, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+
+    // FLASH: page-program data applies in memory and is committed by reset;
+    // reset also clears deep power-down and busy status.
+    MemoryBackupStorage flashStore;
+    flashStore.bytes.assign(256u * 1024u, 0xFFu);
+    FlashBackupMemory flashInFlight(256u * 1024u);
+    flashInFlight.tick(0u);
+    DUET_CHECK(flashInFlight.attachStorage(&flashStore));
+    flashInFlight.setChipSelect(true);
+    (void)flashInFlight.transfer(0x06u);
+    flashInFlight.setChipSelect(false);
+    flashInFlight.setChipSelect(true);
+    (void)flashInFlight.transfer(0x02u);
+    (void)flashInFlight.transfer(0x00u);
+    (void)flashInFlight.transfer(0x00u);
+    (void)flashInFlight.transfer(0x40u);
+    (void)flashInFlight.transfer(0x99u);
+    DUET_CHECK(flashInFlight.data()[0x40u] == 0x99u);
+    DUET_CHECK(flashStore.writes == 0 && flashStore.bytes[0x40u] == 0xFFu);
+    flashInFlight.reset();
+    DUET_CHECK(flashStore.writes == 1 && flashStore.bytes[0x40u] == 0x99u);
+    response = chipExchange(flashInFlight, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+}
+
+void testSaveChipBoundariesAndTiming() {
+    // Constructors clamp sizes and page sizes as documented.
+    {
+        EepromBackupMemory zero(0u);
+        DUET_CHECK(zero.sizeBytes() == 1u);
+        DUET_CHECK(zero.pageSize() == 1u);
+        EepromBackupMemory largePage(8192u, 0xFFFFu);
+        DUET_CHECK(largePage.pageSize() == 8192u);
+    }
+    {
+        FlashBackupMemory maximumSize(0xFFFFFFFFu);
+        DUET_CHECK(maximumSize.sizeBytes() == 16u * 1024u * 1024u);
+    }
+
+    // Busy countdown: equal cycles do nothing, a backwards cycle only rebases,
+    // boundary elapsed clears on the exact cycle, and large gaps saturate.
+    EepromBackupMemory chip(8192u, 32u);
+    chip.tick(100u);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x10u, 0x55u});
+    auto response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x01u);
+    chip.tick(100u);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x01u);
+    chip.tick(50u);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x01u);
+    chip.tick(50u + EepromBackupMemory::kWriteCycleMasterCycles - 1u);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x01u);
+    chip.tick(50u + EepromBackupMemory::kWriteCycleMasterCycles);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+    chip.tick(50u + 20u * EepromBackupMemory::kWriteCycleMasterCycles);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+
+    // Reset drops the tick baseline; the next tick re-bases and an equal
+    // cycle does not consume the new write's busy period.
+    chip.reset();
+    chip.tick(1000000u);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x11u, 0x66u});
+    chip.tick(1000000u);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x01u);
+    chip.tick(1000000u + EepromBackupMemory::kWriteCycleMasterCycles);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+
+    // Non-power-of-two EEPROM: in-bounds page wrap stays in bounds and
+    // out-of-range addresses return 0xFF without wrapping or writing.
+    EepromBackupMemory odd(300u, 16u);
+    odd.tick(0u);
+    DUET_CHECK(odd.sizeBytes() == 300u && odd.pageSize() == 16u);
+    chipSend(odd, {0x06u});
+    chipSend(odd, {0x02u, 0x01u, 0x2Bu, 0x5Au});
+    odd.tick(EepromBackupMemory::kWriteCycleMasterCycles);
+    response = chipExchange(odd, {0x03u, 0x01u, 0x2Bu, 0xFFu});
+    DUET_CHECK(response[3] == 0x5Au);
+    chipSend(odd, {0x06u});
+    // Bytes after 0x12B map to 0x12C..0x12F (past the 300-byte end, skipped)
+    // before the sixth supplied byte wraps within the page to 0x120.
+    chipSend(odd, {0x02u, 0x01u, 0x2Bu, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u,
+                   0x66u});
+    odd.tick(2u * EepromBackupMemory::kWriteCycleMasterCycles);
+    DUET_CHECK(odd.data()[0x12Bu] == 0x11u);
+    DUET_CHECK(odd.data()[0x120u] == 0x66u);
+    chipSend(odd, {0x06u});
+    chipSend(odd, {0x02u, 0x01u, 0x2Cu, 0xEEu});
+    odd.tick(3u * EepromBackupMemory::kWriteCycleMasterCycles);
+    response = chipExchange(odd, {0x03u, 0x01u, 0x2Cu, 0xFFu, 0xFFu});
+    DUET_CHECK(response[3] == 0xFFu && response[4] == 0xFFu);
+    DUET_CHECK(odd.data()[0] == 0xFFu);
+
+    // Non-power-of-two FRAM skips out-of-range writes and reads 0xFF.
+    FramBackupMemory oddFram(1000u);
+    oddFram.tick(0u);
+    chipSend(oddFram, {0x06u});
+    chipSend(oddFram, {0x02u, 0x03u, 0xE7u, 0xAAu, 0xBBu});
+    DUET_CHECK(oddFram.data()[999] == 0xAAu);
+    DUET_CHECK(oddFram.data()[0] == 0xFFu);
+    response = chipExchange(oddFram, {0x03u, 0x03u, 0xE7u, 0xFFu, 0xFFu});
+    DUET_CHECK(response[3] == 0xAAu && response[4] == 0xFFu);
+    DUET_CHECK(chipExchange(oddFram, {0x9Fu, 0xFFu})[1] == 0xFFu);
+
+    // Power-of-two FRAM wraps reads and writes at the end of the array.
+    FramBackupMemory wrap(8u);
+    wrap.tick(0u);
+    chipSend(wrap, {0x06u});
+    chipSend(wrap, {0x02u, 0x00u, 0x07u, 0x12u, 0x34u});
+    DUET_CHECK(wrap.data()[7] == 0x12u && wrap.data()[0] == 0x34u);
+    response = chipExchange(wrap, {0x03u, 0x00u, 0x07u, 0xFFu, 0xFFu});
+    DUET_CHECK(response[3] == 0x12u && response[4] == 0x34u);
+
+    // Non-power-of-two FLASH page write: 0A erases the valid part of the page,
+    // skipped wrapped-tail bytes do not clear dirty/busy, and the next write
+    // wraps to the page base. Out-of-range 0A is ignored.
+    MemoryBackupStorage oddStore;
+    oddStore.bytes.assign(0x1F0u, 0xFFu);
+    FlashBackupMemory oddFlash(0x1F0u);
+    oddFlash.tick(0u);
+    DUET_CHECK(oddFlash.attachStorage(&oddStore));
+    chipSend(oddFlash, {0x06u});
+    oddFlash.setChipSelect(true);
+    (void)oddFlash.transfer(0x0Au);
+    (void)oddFlash.transfer(0x00u);
+    (void)oddFlash.transfer(0x01u);
+    (void)oddFlash.transfer(0xE0u);
+    for (unsigned i = 0u; i < 0x20u; ++i) {
+        (void)oddFlash.transfer(static_cast<std::uint8_t>(0x40u + i));
+    }
+    DUET_CHECK(oddFlash.data()[0x1E0u] == 0x40u);
+    DUET_CHECK(oddFlash.data()[0x1EFu] == 0x4Fu);
+    DUET_CHECK(oddFlash.data()[0x100u] == 0xFFu);
+    DUET_CHECK(oddStore.writes == 0);
+    (void)oddFlash.transfer(0x5Au);
+    oddFlash.setChipSelect(false);
+    DUET_CHECK(oddFlash.data()[0x100u] == 0x5Au);
+    DUET_CHECK(oddStore.writes == 1);
+    DUET_CHECK(oddStore.bytes[0x100u] == 0x5Au &&
+               oddStore.bytes[0x1E0u] == 0x40u &&
+               oddStore.bytes[0x1EFu] == 0x4Fu);
+    DUET_CHECK(oddStore.bytes == oddFlash.data());
+    response = chipExchange(oddFlash, {0x05u, 0xFFu});
+    DUET_CHECK((response[1] & 0x01u) != 0u);
+    oddFlash.tick(FlashBackupMemory::kPageWriteCycles);
+    response = chipExchange(oddFlash, {0x05u, 0xFFu});
+    DUET_CHECK((response[1] & 0x01u) == 0u);
+    chipSend(oddFlash, {0x06u});
+    chipSend(oddFlash, {0x0Au, 0x00u, 0x01u, 0xF0u, 0x77u});
+    response = chipExchange(oddFlash, {0x05u, 0xFFu});
+    DUET_CHECK((response[1] & 0x01u) == 0u);
+    DUET_CHECK(oddFlash.data()[0] == 0xFFu &&
+               oddFlash.data()[0x100u] == 0x5Au);
+    DUET_CHECK(oddStore.writes == 1);
+}
+
+void testSaveChipStressAndPersistence() {
+    // EEPROM write/commit/readback stress with every write committed.
+    MemoryBackupStorage eepromStore;
+    eepromStore.bytes.assign(8192u, 0xFFu);
+    EepromBackupMemory eeprom(8192u, 32u);
+    eeprom.tick(0u);
+    DUET_CHECK(eeprom.attachStorage(&eepromStore));
+    std::uint64_t cycle = 0u;
+    for (unsigned i = 0u; i < 48u; ++i) {
+        const std::uint32_t address = (i * 73u + 5u) % 8192u;
+        const std::uint8_t value =
+            static_cast<std::uint8_t>((i * 37u + 11u) & 0xFFu);
+        chipSend(eeprom, {0x06u});
+        chipSend(eeprom, {0x02u, static_cast<std::uint8_t>(address >> 8u),
+                          static_cast<std::uint8_t>(address & 0xFFu), value});
+        cycle += EepromBackupMemory::kWriteCycleMasterCycles;
+        eeprom.tick(cycle);
+        DUET_CHECK(eepromStore.writes == static_cast<int>(i + 1u));
+        DUET_CHECK(eeprom.data()[address] == value);
+        DUET_CHECK(eepromStore.bytes[address] == value);
+        const auto read = chipExchange(
+            eeprom, {0x03u, static_cast<std::uint8_t>(address >> 8u),
+                     static_cast<std::uint8_t>(address & 0xFFu), 0xFFu});
+        DUET_CHECK(read[3] == value);
+    }
+    DUET_CHECK(eepromStore.bytes == eeprom.data());
+
+    // FRAM write/commit/readback stress including end-of-array wrap.
+    MemoryBackupStorage framStore;
+    framStore.bytes.assign(32768u, 0xFFu);
+    FramBackupMemory fram(32768u);
+    fram.tick(0u);
+    DUET_CHECK(fram.attachStorage(&framStore));
+    for (unsigned i = 0u; i < 64u; ++i) {
+        const std::uint32_t address = (i * 257u + 13u) % 32768u;
+        const std::uint8_t v0 =
+            static_cast<std::uint8_t>((i * 19u + 7u) & 0xFFu);
+        const std::uint8_t v1 = static_cast<std::uint8_t>(v0 ^ 0xFFu);
+        const std::uint8_t v2 = static_cast<std::uint8_t>(v0 + 1u);
+        chipSend(fram, {0x06u});
+        chipSend(fram, {0x02u,
+                        static_cast<std::uint8_t>(address >> 8u),
+                        static_cast<std::uint8_t>(address & 0xFFu),
+                        v0, v1, v2});
+        DUET_CHECK(framStore.writes == static_cast<int>(i + 1u));
+        const std::uint32_t p0 = address;
+        const std::uint32_t p1 = (address + 1u) % 32768u;
+        const std::uint32_t p2 = (address + 2u) % 32768u;
+        DUET_CHECK(fram.data()[p0] == v0 && fram.data()[p1] == v1 &&
+                   fram.data()[p2] == v2);
+        DUET_CHECK(framStore.bytes == fram.data());
+        const auto read = chipExchange(
+            fram, {0x03u, static_cast<std::uint8_t>(address >> 8u),
+                   static_cast<std::uint8_t>(address & 0xFFu),
+                   0xFFu, 0xFFu, 0xFFu});
+        DUET_CHECK(read[3] == v0 && read[4] == v1 && read[5] == v2);
+    }
+
+    // FLASH page write / program / page erase / sector erase stress, each
+    // operation committed to storage and read back.
+    MemoryBackupStorage flashStore;
+    flashStore.bytes.assign(256u * 1024u, 0xFFu);
+    FlashBackupMemory flash(256u * 1024u);
+    flash.tick(0u);
+    DUET_CHECK(flash.attachStorage(&flashStore));
+    int expectedWrites = 0;
+    cycle = 0u;
+    auto flashPageWrite = [&](std::uint32_t address,
+                              const std::vector<std::uint8_t>& data) {
+        chipSend(flash, {0x06u});
+        const std::uint8_t b0 = static_cast<std::uint8_t>((address >> 16u) & 0xFFu);
+        const std::uint8_t b1 = static_cast<std::uint8_t>((address >> 8u) & 0xFFu);
+        const std::uint8_t b2 = static_cast<std::uint8_t>(address & 0xFFu);
+        chipSendBytes(flash, {0x0Au, b0, b1, b2}, data);
+        ++expectedWrites;
+        cycle += FlashBackupMemory::kPageWriteCycles;
+        flash.tick(cycle);
+        DUET_CHECK(flashStore.writes == expectedWrites);
+        DUET_CHECK(flashStore.bytes == flash.data());
+    };
+    for (unsigned i = 0u; i < 24u; ++i) {
+        const std::uint32_t page = (i * 37u + 3u) % 1024u;
+        const std::uint32_t base = page * 0x100u;
+        const std::uint32_t offset = (i * 7u) & 0x3Fu;
+        const std::uint32_t address = base + offset;
+        std::vector<std::uint8_t> payload;
+        for (unsigned j = 0u; j < 4u; ++j) {
+            payload.push_back(static_cast<std::uint8_t>(
+                (i * 29u + j * 17u + 5u) & 0xFFu));
+        }
+        flashPageWrite(address, payload);
+        for (unsigned j = 0u; j < 4u; ++j) {
+            DUET_CHECK(flash.data()[address + j] == payload[j]);
+        }
+        const std::uint8_t b0 = static_cast<std::uint8_t>((address >> 16u) & 0xFFu);
+        const std::uint8_t b1 = static_cast<std::uint8_t>((address >> 8u) & 0xFFu);
+        const std::uint8_t b2 = static_cast<std::uint8_t>(address & 0xFFu);
+        std::vector<std::uint8_t> read;
+        chipReadBytes(flash, {0x03u, b0, b1, b2}, read, 4u);
+        DUET_CHECK(read.size() == 4u);
+        for (unsigned j = 0u; j < 4u; ++j) {
+            DUET_CHECK(read[j] == payload[j]);
+        }
+    }
+    for (unsigned i = 0u; i < 8u; ++i) {
+        const std::uint32_t page = 100u + i * 3u;
+        const std::uint32_t base = page * 0x100u;
+        const std::uint32_t offset = (i * 5u) & 0x3Fu;
+        const std::uint32_t address = base + offset;
+        const std::uint8_t value =
+            static_cast<std::uint8_t>((i * 41u + 0x31u) & 0xFFu);
+        std::vector<std::uint8_t> payload(1u, value);
+        flashPageWrite(address, payload);
+        DUET_CHECK(flash.data()[address] == value);
+        chipSend(flash, {0x06u});
+        const std::uint8_t b0 = static_cast<std::uint8_t>((address >> 16u) & 0xFFu);
+        const std::uint8_t b1 = static_cast<std::uint8_t>((address >> 8u) & 0xFFu);
+        const std::uint8_t b2 = static_cast<std::uint8_t>(address & 0xFFu);
+        chipSend(flash, {0xDBu, b0, b1, b2});
+        ++expectedWrites;
+        cycle += FlashBackupMemory::kPageEraseCycles;
+        flash.tick(cycle);
+        DUET_CHECK(flashStore.writes == expectedWrites);
+        DUET_CHECK(flash.data()[address] == 0xFFu);
+        DUET_CHECK(flashStore.bytes == flash.data());
+    }
+    // Sector erase clears the targeted sector and preserves the next one.
+    flashPageWrite(0x00100u, std::vector<std::uint8_t>(1u, 0xA5u));
+    flashPageWrite(0x10100u, std::vector<std::uint8_t>(1u, 0x5Au));
+    chipSend(flash, {0x06u});
+    chipSend(flash, {0xD8u, 0x00u, 0x01u, 0x00u});
+    ++expectedWrites;
+    cycle += FlashBackupMemory::kSectorEraseCycles;
+    flash.tick(cycle);
+    DUET_CHECK(flashStore.writes == expectedWrites);
+    DUET_CHECK(flash.data()[0x100u] == 0xFFu);
+    DUET_CHECK(flash.data()[0x10100u] == 0x5Au);
+    DUET_CHECK(flashStore.bytes == flash.data());
+}
+
+void testSaveChipsThroughAuxSpiLifecycle() {
+    // FLASH through AUXSPI: storage commit on /CS release, WIP timeout, and
+    // reset commit/deselect while chip select is held.
+    MemoryBackupStorage flashStore;
+    flashStore.bytes.assign(256u * 1024u, 0xFFu);
+    FlashBackupMemory flash(256u * 1024u);
+    flash.tick(0u);
+    DUET_CHECK(flash.attachStorage(&flashStore));
+    BackupCartridge flashCart;
+    fillSyntheticRom(flashCart.rom);
+    flashCart.chip = &flash;
+    GameCardController gc;
+    gc.tick(0u);
+    gc.mount(&flashCart);
+    std::uint64_t now = 0u;
+    auto begin = [&]() { gc.writeAuxSpiCnt(0u, 0xA040u); };
+    auto transferByte = [&](std::uint8_t out) -> std::uint8_t {
+        gc.writeAuxSpiData(0u, out);
+        for (unsigned cycle = 0u; cycle < 64u; ++cycle) {
+            gc.tick(++now);
+        }
+        return gc.readAuxSpiData(0u);
+    };
+    auto end = [&]() { gc.writeAuxSpiCnt(0u, 0xA000u); };
+
+    begin();
+    (void)transferByte(0x06u);
+    end();
+    begin();
+    (void)transferByte(0x0Au);
+    (void)transferByte(0x00u);
+    (void)transferByte(0x01u);
+    (void)transferByte(0x00u);
+    (void)transferByte(0xDEu);
+    (void)transferByte(0xADu);
+    end();
+    DUET_CHECK(flashStore.bytes[0x100u] == 0xDEu &&
+               flashStore.bytes[0x101u] == 0xADu);
+    DUET_CHECK(flashStore.writes == 1);
+    begin();
+    (void)transferByte(0x05u);
+    const std::uint8_t busyStatus = transferByte(0xFFu);
+    end();
+    DUET_CHECK((busyStatus & 0x01u) != 0u);
+    now += FlashBackupMemory::kPageWriteCycles / 2u;
+    gc.tick(now);
+    begin();
+    (void)transferByte(0x05u);
+    const std::uint8_t halfStatus = transferByte(0xFFu);
+    end();
+    DUET_CHECK((halfStatus & 0x01u) != 0u);
+    now += FlashBackupMemory::kPageWriteCycles;
+    gc.tick(now);
+    begin();
+    (void)transferByte(0x05u);
+    const std::uint8_t doneStatus = transferByte(0xFFu);
+    end();
+    DUET_CHECK((doneStatus & 0x01u) == 0u);
+    begin();
+    (void)transferByte(0x03u);
+    (void)transferByte(0x00u);
+    (void)transferByte(0x01u);
+    (void)transferByte(0x00u);
+    DUET_CHECK(transferByte(0xFFu) == 0xDEu);
+    DUET_CHECK(transferByte(0xFFu) == 0xADu);
+    end();
+
+    // Leave a FLASH page write selected with CS hold; reset must deselect and
+    // commit the dirty page before clearing busy/WEL state.
+    MemoryBackupStorage heldStore;
+    heldStore.bytes.assign(256u * 1024u, 0xFFu);
+    FlashBackupMemory heldFlash(256u * 1024u);
+    heldFlash.tick(0u);
+    DUET_CHECK(heldFlash.attachStorage(&heldStore));
+    BackupCartridge heldCart;
+    fillSyntheticRom(heldCart.rom);
+    heldCart.chip = &heldFlash;
+    GameCardController heldGc;
+    heldGc.tick(0u);
+    heldGc.mount(&heldCart);
+    std::uint64_t heldNow = 0u;
+    auto heldBegin = [&]() { heldGc.writeAuxSpiCnt(0u, 0xA040u); };
+    auto heldTransfer = [&](std::uint8_t out) -> std::uint8_t {
+        heldGc.writeAuxSpiData(0u, out);
+        for (unsigned cycle = 0u; cycle < 64u; ++cycle) {
+            heldGc.tick(++heldNow);
+        }
+        return heldGc.readAuxSpiData(0u);
+    };
+    auto heldEnd = [&]() { heldGc.writeAuxSpiCnt(0u, 0xA000u); };
+    heldBegin();
+    (void)heldTransfer(0x06u);
+    heldEnd();
+    heldBegin();
+    (void)heldTransfer(0x0Au);
+    (void)heldTransfer(0x00u);
+    (void)heldTransfer(0x00u);
+    (void)heldTransfer(0x80u);
+    (void)heldTransfer(0x5Au);
+    DUET_CHECK(heldFlash.data()[0x80u] == 0x5Au);
+    DUET_CHECK(heldStore.writes == 0 && heldStore.bytes[0x80u] == 0xFFu);
+    heldGc.reset();
+    DUET_CHECK(heldStore.writes == 1 && heldStore.bytes[0x80u] == 0x5Au);
+    heldGc.mount(&heldCart);
+    heldNow += 1u;
+    heldGc.tick(heldNow);
+    heldBegin();
+    (void)heldTransfer(0x05u);
+    const std::uint8_t resetStatus = heldTransfer(0xFFu);
+    heldEnd();
+    DUET_CHECK(resetStatus == 0x00u);
+    heldBegin();
+    (void)heldTransfer(0x03u);
+    (void)heldTransfer(0x00u);
+    (void)heldTransfer(0x00u);
+    (void)heldTransfer(0x80u);
+    DUET_CHECK(heldTransfer(0xFFu) == 0x5Au);
+    heldEnd();
+
+    // FRAM through AUXSPI: a held chip select is released by an EXMEMCNT
+    // ownership change, which commits the pending write to storage.
+    MemoryBackupStorage framStore;
+    framStore.bytes.assign(32768u, 0xFFu);
+    FramBackupMemory fram(32768u);
+    fram.tick(0u);
+    DUET_CHECK(fram.attachStorage(&framStore));
+    BackupCartridge framCart;
+    fillSyntheticRom(framCart.rom);
+    framCart.chip = &fram;
+    GameCardController framGc;
+    framGc.tick(0u);
+    framGc.mount(&framCart);
+    std::uint64_t framNow = 0u;
+    auto framBegin = [&]() { framGc.writeAuxSpiCnt(0u, 0xA040u); };
+    auto framTransfer = [&](std::uint8_t out) -> std::uint8_t {
+        framGc.writeAuxSpiData(0u, out);
+        for (unsigned cycle = 0u; cycle < 64u; ++cycle) {
+            framGc.tick(++framNow);
+        }
+        return framGc.readAuxSpiData(0u);
+    };
+    auto framEnd = [&]() { framGc.writeAuxSpiCnt(0u, 0xA000u); };
+    framBegin();
+    (void)framTransfer(0x06u);
+    framEnd();
+    framBegin();
+    (void)framTransfer(0x02u);
+    (void)framTransfer(0x00u);
+    (void)framTransfer(0x20u);
+    (void)framTransfer(0x77u);
+    DUET_CHECK(fram.data()[0x20u] == 0x77u);
+    DUET_CHECK(framStore.bytes[0x20u] == 0xFFu && framStore.writes == 0);
+    framGc.writeExmemCnt(0u, 0x0800u);  // ARM7 takes ownership
+    DUET_CHECK(framStore.writes == 1 && framStore.bytes[0x20u] == 0x77u);
+    framGc.writeAuxSpiData(0u, 0x99u);  // non-owner write ignored
+    for (unsigned cycle = 0u; cycle < 64u; ++cycle) {
+        framGc.tick(++framNow);
+    }
+    DUET_CHECK(framStore.writes == 1);
+    DUET_CHECK(fram.data()[0x20u] == 0x77u);
+    framGc.writeExmemCnt(0u, 0x0000u);  // ARM9 owns again
+    framBegin();
+    (void)framTransfer(0x03u);
+    (void)framTransfer(0x00u);
+    (void)framTransfer(0x20u);
+    DUET_CHECK(framTransfer(0xFFu) == 0x77u);
+    framEnd();
+}
+
 }  // namespace
 
 int main() {
@@ -2398,6 +3070,10 @@ int main() {
     testSaveChipsFram();
     testSaveChipsFlash();
     testSaveChipsThroughAuxSpi();
+    testSaveChipStorageLifecycle();
+    testSaveChipBoundariesAndTiming();
+    testSaveChipStressAndPersistence();
+    testSaveChipsThroughAuxSpiLifecycle();
 
     std::printf("duet_cart_tests: %d checks, %d failures\n",
                 duet::test::checks, duet::test::failures);

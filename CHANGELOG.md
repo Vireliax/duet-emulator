@@ -16,15 +16,18 @@ All notable changes to Duet are documented here. The format follows [Keep a Chan
 - Added `Powerman` (`native/include/duet/system/powerman.h`, `native/src/system/powerman.cpp`) as SPI device 0: index-register protocol, old-DS/DS-Lite register mirroring, control/battery/microphone/DS-Lite brightness registers, and host battery/external-power flags; register model only, with no audio/video/backlight/shutdown gating yet. `SpiController` and `Machine` attach and reset it; reserved device 3 remains absent.
 - Added host-only `EXTKEYIN` X/Y/DEBUG/hinge inputs (`Touchscreen::setExtraButtons()`, `EmulatorSession::setExtraInputs()`/`extraInputs()`, `kExtraInputX/Y/Debug/HingeClosed`/`kExtraInputMask`): idle `EXTKEYIN` stays `0x7F`, pressed flags clear bits 0/1/3, hinge-closed sets bit 7, and pause/stop/start/release/reset clear them. JNI adds `nativeSetExtraInputs`; Android maps gamepad `KEYCODE_BUTTON_X`/`Y` to the X/Y extra flags and clears the mask on input release. DEBUG/hinge have no Android UI.
 - Added RTC alarm support in `native/include/duet/system/rtc.h` / `native/src/system/rtc.cpp`: alarm 1/2 compare fields with per-field enable bits, minute-boundary evaluation (hour compare includes AM/PM), read-to-clear status-1 flags, persistent general-purpose bits, and active-low `/INT` assertion while an enabled alarm flag is set. `Machine` wires `/INT` to SIO SI, raising ARM7 IRQ 7 only on a high-to-low edge when `RCNT` is in general-purpose mode (`(rcnt & 0xC000) == 0x8000`) and SI interrupt enable bit 8 is set; enabling bit 8 while `/INT` is already low does not create an edge.
-- Added regression coverage for save chips (EEPROM/FRAM/FLASH commands, busy, protection and post-reset protection retention, `0A` page erase of untouched bytes, boundaries, `BackupStorage`, AUXSPI integration), Powerman, `EXTKEYIN` host inputs, RTC alarms/flags/IRQ 7 (including AM/PM comparison in 24- and 12-hour modes), and session extra-input masking/clearing.
-
+- Added regression coverage for save chips (EEPROM/FRAM/FLASH commands, busy, protection and post-reset protection retention, `0A` page erase of untouched bytes, boundaries, `BackupStorage`, AUXSPI integration), Powerman, `EXTKEYIN` host inputs, RTC alarms/flags/IRQ 7 (including AM/PM comparison in 24- and 12-hour modes), and session extra-input masking/clearing. Follow-up validation coverage adds save-chip storage lifecycle (transactional failed attach, detach/reattach, loadData deferral, in-flight reset commit), busy/tick and non-power-of-two wrap boundaries, deterministic write/erase stress with full image comparison, AUXSPI held-CS reset/ownership commit paths, and a session-level synthetic guest `EXTKEYIN` read through rendered frames.
 ### Changed
 
 - Reconciled `README.md`, `docs/architecture.md`, `docs/game-card.md`, `docs/boot.md`, `docs/audio.md`, `docs/execution.md`, `docs/android.md`, `docs/bios-independence.md`, and `docs/performance.md` with the implemented save chips, Powerman, host extra inputs, RTC alarms/IRQ 7, and remaining gaps.
 
+### Fixed
+
+- Save-chip edge cases found during validation: a failed `SaveChipBase::attachStorage()` load now leaves the previous storage, data, and last-write status unchanged (transactional), and FLASH `0A` page erase now marks the chip dirty even when no data bytes follow.
+
 ### Verification
 
-- All eight host suites pass on 2026-12-31: **90,393 checks, 0 failures** (CPU 28,630; memory 723; CPU-memory 25,000; audio 3,166; cart 4,610; system 20,878; boot 6,879; session 507).
+- All eight host suites pass on 2026-12-31: **91,326 checks, 0 failures** (CPU 28,630; memory 723; CPU-memory 25,000; audio 3,166; cart 5,505; system 20,878; boot 6,879; session 545).
 - The Android JNI/Kotlin changes are not locally compiled: this host has no Android SDK, no JDK 17, and no `local.properties` (only Java 8 and `gradlew.bat`); Android CI's `./gradlew :app:assembleDebug` (JDK 17/NDK 27) is the first compile check. No Android device/emulator run is available locally.
 
 ## [0.2.0] - 2026-12-31
