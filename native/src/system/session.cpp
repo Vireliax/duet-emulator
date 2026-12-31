@@ -250,6 +250,7 @@ const char* sessionErrorName(SessionError error) noexcept {
     case SessionError::InvalidCartridge: return "invalid-cartridge";
     case SessionError::BootFailed: return "boot-failed";
     case SessionError::ThreadCreateFailed: return "thread-create-failed";
+    case SessionError::FirmwareBootUnsupported: return "firmware-boot-unsupported";
     }
     return "unknown-session-error";
 }
@@ -600,6 +601,20 @@ bool EmulatorSession::hasKeyTable() const noexcept {
     return impl_ != nullptr && impl_->machine.gameCard().hasKeyTable();
 }
 
+bool EmulatorSession::firmwareBuiltIn() const noexcept {
+    return impl_ != nullptr && impl_->machine.firmware().isBuiltIn();
+}
+
+bool EmulatorSession::arm7BiosBuiltIn() const noexcept {
+    return impl_ != nullptr &&
+           impl_->machine.memory().arm7BiosOrigin() == memory::BiosOrigin::BuiltIn;
+}
+
+bool EmulatorSession::arm9BiosBuiltIn() const noexcept {
+    return impl_ != nullptr &&
+           impl_->machine.memory().arm9BiosOrigin() == memory::BiosOrigin::BuiltIn;
+}
+
 firmware::FirmwareError EmulatorSession::lastFirmwareError() const noexcept {
     if (impl_ == nullptr) return firmware::FirmwareError::MissingImage;
     return impl_->machine.firmware().validationError();
@@ -607,16 +622,41 @@ firmware::FirmwareError EmulatorSession::lastFirmwareError() const noexcept {
 
 SessionError EmulatorSession::checkBoot(BootMode mode) const noexcept {
     if (impl_ == nullptr) return SessionError::BootFailed;
-    if (mode != BootMode::Firmware && mode != BootMode::Direct) {
+    const bool autoMode = mode == BootMode::Auto;
+    if (mode != BootMode::Firmware && mode != BootMode::Direct && !autoMode) {
         return SessionError::InvalidBootMode;
+    }
+    if (autoMode) {
+        if (impl_->romData == nullptr) {
+            return SessionError::MissingRom;
+        }
+        cart::RomImage view;
+        view.setImage(impl_->romData, impl_->romSize);
+        if (validateCartridgeForBoot(&view) != CartridgeIssue::None) {
+            return SessionError::InvalidCartridge;
+        }
+        return SessionError::None;
     }
     if (!impl_->machine.firmware().loaded()) {
         return SessionError::MissingFirmware;
     }
     if (mode == BootMode::Firmware) {
+        // Built-in firmware/BIOS are direct-boot helpers, not a complete
+        // firmware boot implementation. Firmware boot stays available only
+        // for an authentic user-supplied set.
+        if (impl_->machine.firmware().origin() !=
+            firmware::FirmwareOrigin::User) {
+            return SessionError::FirmwareBootUnsupported;
+        }
         if (!impl_->machine.memory().hasArm7Bios() ||
             !impl_->machine.memory().hasArm9Bios()) {
             return SessionError::MissingBios;
+        }
+        if (impl_->machine.memory().arm7BiosOrigin() !=
+                memory::BiosOrigin::User ||
+            impl_->machine.memory().arm9BiosOrigin() !=
+                memory::BiosOrigin::User) {
+            return SessionError::FirmwareBootUnsupported;
         }
         if (impl_->romData != nullptr) {
             cart::RomImage view;
@@ -646,6 +686,25 @@ SessionError EmulatorSession::start(BootMode mode) noexcept {
     const SessionError check = checkBoot(mode);
     if (check != SessionError::None) return check;
 
+    if (mode == BootMode::Auto) {
+        // ROM-only auto boot: fill only what the user did not supply. Any
+        // user-loaded firmware/BIOS image keeps precedence and identity.
+        if (!impl_->machine.firmware().loaded()) {
+            if (impl_->machine.firmware().loadDefault() !=
+                firmware::FirmwareError::None) {
+                return SessionError::FirmwareInvalid;
+            }
+        }
+        if (!impl_->machine.memory().hasArm7Bios() &&
+            !impl_->machine.memory().loadBuiltinArm7Bios()) {
+            return SessionError::BootFailed;
+        }
+        if (!impl_->machine.memory().hasArm9Bios() &&
+            !impl_->machine.memory().loadBuiltinArm9Bios()) {
+            return SessionError::BootFailed;
+        }
+    }
+
     if (impl_->romData != nullptr) {
         impl_->romView.setImage(impl_->romData, impl_->romSize);
         impl_->machine.gameCard().mount(&impl_->romView);
@@ -653,6 +712,8 @@ SessionError EmulatorSession::start(BootMode mode) noexcept {
         impl_->machine.gameCard().unmount();
     }
 
+    // Auto resolves to the reliable ROM-only direct-boot path; built-in
+    // FreeBIOS vectors/SWIs remain mapped for guest service calls.
     const bool booted = (mode == BootMode::Firmware)
                             ? impl_->machine.bootFirmware()
                             : impl_->machine.bootDirect();

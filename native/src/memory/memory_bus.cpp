@@ -60,6 +60,7 @@ bool MemoryBus::loadArm7Bios(const std::uint8_t* data, std::size_t size) noexcep
     }
     std::memcpy(arm7Bios_.data(), data, kArm7BiosSize);
     arm7BiosLoaded_ = true;
+    arm7BiosOrigin_ = BiosOrigin::User;
     return true;
 }
 
@@ -69,6 +70,29 @@ bool MemoryBus::loadArm9Bios(const std::uint8_t* data, std::size_t size) noexcep
     }
     std::memcpy(arm9Bios_.data(), data, kArm9BiosSize);
     arm9BiosLoaded_ = true;
+    arm9BiosOrigin_ = BiosOrigin::User;
+    return true;
+}
+
+bool MemoryBus::loadBuiltinArm7Bios() noexcept {
+    const std::uint8_t* image = builtinArm7Bios();
+    if (image == nullptr) {
+        return false;
+    }
+    std::memcpy(arm7Bios_.data(), image, kArm7BiosSize);
+    arm7BiosLoaded_ = true;
+    arm7BiosOrigin_ = BiosOrigin::BuiltIn;
+    return true;
+}
+
+bool MemoryBus::loadBuiltinArm9Bios() noexcept {
+    const std::uint8_t* image = builtinArm9Bios();
+    if (image == nullptr) {
+        return false;
+    }
+    std::memcpy(arm9Bios_.data(), image, kArm9BiosSize);
+    arm9BiosLoaded_ = true;
+    arm9BiosOrigin_ = BiosOrigin::BuiltIn;
     return true;
 }
 

@@ -2,7 +2,7 @@
 
 This document is the reference for Duet's platform-neutral Game Card controller, cartridge/ROM abstraction, KEY1/KEY2 encryption, timing, interrupts, DMA integration, and save-memory chips. The implementation lives in `native/include/duet/cart/` and `native/src/cart/`; `SystemBus` maps its registers and `Machine` ticks it on the shared master clock.
 
-Duet bundles no ROMs, BIOS images, key tables, or firmware. Every cartridge and key table is supplied at runtime by the host.
+Duet bundles no Nintendo ROMs, BIOS images, key tables, or firmware. Every cartridge and key table is supplied at runtime by the host; built-in BIOS/firmware fallbacks are documented in [docs/boot.md](boot.md) and `THIRD_PARTY_NOTICES.md`.
 
 ## Clean-room scope
 

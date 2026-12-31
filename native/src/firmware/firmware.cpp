@@ -18,6 +18,11 @@ std::uint32_t loadLe32(const std::uint8_t* bytes) noexcept {
            (static_cast<std::uint32_t>(bytes[3]) << 24);
 }
 
+void storeLe16(std::uint8_t* bytes, std::uint16_t value) noexcept {
+    bytes[0] = static_cast<std::uint8_t>(value & 0xFFu);
+    bytes[1] = static_cast<std::uint8_t>((value >> 8) & 0xFFu);
+}
+
 }  // namespace
 
 const char* firmwareErrorName(FirmwareError error) noexcept {
@@ -147,6 +152,53 @@ FirmwareError Firmware::validateImage(const std::uint8_t* data,
     return FirmwareError::None;
 }
 
+FirmwareError Firmware::generateDefaultImage(std::uint8_t* out) noexcept {
+    if (out == nullptr) {
+        return FirmwareError::MissingImage;
+    }
+    std::memset(out, 0, kImageSize);
+
+    // Header identifier and boot-part address fields. The values are internally
+    // consistent placeholders that satisfy the documented header layout; the
+    // image contains no Nintendo boot code, so it is only a settings/defaults
+    // carrier for direct boot.
+    out[0x08] = 'M';
+    out[0x09] = 'A';
+    out[0x0A] = 'C';
+    out[0x0B] = 0u;
+    storeLe16(out + 0x00u, 0x0020u);  // part3 field -> 0x00000100
+    storeLe16(out + 0x02u, 0x0020u);  // part4 field -> 0x00000100
+    storeLe16(out + 0x04u, 0u);       // part3/4 CRC placeholder (unused)
+    storeLe16(out + 0x0Cu, 0x0100u);  // part1 field -> 0x00000400
+    storeLe16(out + 0x10u, 0x0100u);  // part2 field -> 0x00000400
+    storeLe16(out + 0x14u, 0x2000u);  // chip-size code 2, both shifts 2
+    storeLe16(out + 0x16u, 0x0020u);  // part5 field -> 0x00000100
+    out[0x1Du] = 0xFFu;               // original DS console type
+    storeLe16(out + 0x20u, 0x7FC0u);  // user settings at 0x0003FE00
+    storeLe16(out + 0x26u, 0u);       // part5 CRC placeholder (unused)
+
+    // Zeroed Wi-Fi configuration block with a valid length/CRC pair. The MAC
+    // address and other fields stay zero (no identity or Nintendo data).
+    constexpr std::uint16_t kWifiLength = 0x00E0u;
+    storeLe16(out + 0x2Cu, kWifiLength);
+    storeLe16(out + 0x2Au,
+              crc16(out + 0x2Cu, kWifiLength, 0x0000u));
+
+    // Both user-settings areas are valid; area 1 is the newest (count 1
+    // follows area 0's count 0). Version is 5 and CRC covers the first 0x70
+    // bytes with seed 0xFFFF, matching Firmware::validateImage().
+    const std::uint32_t areas[2] = {kUserSettingsArea0, kUserSettingsArea1};
+    for (std::uint32_t i = 0u; i < 2u; ++i) {
+        std::uint8_t* area = out + areas[i];
+        storeLe16(area + 0x00u, 5u);
+        storeLe16(area + 0x70u, static_cast<std::uint16_t>(i));
+        storeLe16(area + 0x72u,
+                  crc16(area, kUserSettingsChecksumLength, 0xFFFFu));
+    }
+
+    return validateImage(out, kImageSize);
+}
+
 FirmwareError Firmware::load(const std::uint8_t* data,
                              std::size_t size) noexcept {
     const FirmwareError error = validateImage(data, size);
@@ -156,6 +208,22 @@ FirmwareError Firmware::load(const std::uint8_t* data,
     }
     image_.assign(data, data + size);
     loaded_ = true;
+    origin_ = FirmwareOrigin::User;
+    resetProtocolState();
+    return FirmwareError::None;
+}
+
+FirmwareError Firmware::loadDefault() noexcept {
+    std::vector<std::uint8_t> generated(kImageSize, 0u);
+    const FirmwareError error = generateDefaultImage(generated.data());
+    if (error != FirmwareError::None) {
+        validationError_ = error;
+        return error;
+    }
+    image_ = static_cast<std::vector<std::uint8_t>&&>(generated);
+    loaded_ = true;
+    origin_ = FirmwareOrigin::BuiltIn;
+    validationError_ = FirmwareError::None;
     resetProtocolState();
     return FirmwareError::None;
 }
@@ -163,6 +231,7 @@ FirmwareError Firmware::load(const std::uint8_t* data,
 void Firmware::clear() noexcept {
     image_.clear();
     loaded_ = false;
+    origin_ = FirmwareOrigin::None;
     validationError_ = FirmwareError::MissingImage;
     resetProtocolState();
 }

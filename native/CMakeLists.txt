@@ -27,6 +27,7 @@ target_compile_options(duet_cpu PRIVATE -Wall -Wextra -Wpedantic)
 
 # Platform-neutral shared memory bus. It depends only on the CPU bus interface.
 add_library(duet_memory STATIC
+    src/memory/builtin_bios.cpp
     src/memory/memory_bus.cpp
 )
 target_include_directories(duet_memory PUBLIC include)

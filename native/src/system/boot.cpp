@@ -324,6 +324,8 @@ const char* bootModeName(BootMode mode) noexcept {
         return "firmware";
     case BootMode::Direct:
         return "direct";
+    case BootMode::Auto:
+        return "auto";
     }
     return "unknown-boot-mode";
 }

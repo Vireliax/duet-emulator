@@ -35,6 +35,10 @@ enum class SessionError : std::uint8_t {
     BootFailed,
     ThreadCreateFailed,
     KeyTableWrongSize,
+    // Explicit Firmware boot was requested but at least one loaded asset is
+    // Duet's built-in fallback (or otherwise not a user-supplied authentic
+    // image). Built-ins only support the direct-boot path.
+    FirmwareBootUnsupported,
 };
 
 const char* sessionErrorName(SessionError error) noexcept;
@@ -96,17 +100,27 @@ public:
     bool hasArm7Bios() const noexcept;
     bool hasArm9Bios() const noexcept;
     bool hasKeyTable() const noexcept;
+    // True only when the loaded asset is Duet's built-in replacement. User
+    // uploads always take precedence and report false here.
+    bool firmwareBuiltIn() const noexcept;
+    bool arm7BiosBuiltIn() const noexcept;
+    bool arm9BiosBuiltIn() const noexcept;
     firmware::FirmwareError lastFirmwareError() const noexcept;
 
     // --- Boot and continuous execution -------------------------------------
     // Validates the requirements for the selected path without changing any
-    // machine state. Firmware boot requires firmware and both BIOS images;
-    // direct boot requires firmware and a validated ROM.
+    // machine state. Auto requires a validated ROM and resolves to direct boot
+    // with built-in firmware/BIOS fallback. Direct requires a loaded firmware
+    // image (user or built-in) and a validated ROM. Firmware requires loaded
+    // user-supplied firmware and both user-supplied BIOS images.
     SessionError checkBoot(BootMode mode) const noexcept;
 
     // Boots using the existing Machine/BootController path and starts the
-    // continuous worker thread. On failure no thread is left running and the
-    // machine is not left in a partially booted state.
+    // continuous worker thread. For Auto, missing firmware/BIOS images are
+    // filled from Duet's built-ins before booting direct; user-supplied
+    // assets are left untouched. Explicit Firmware rejects built-in assets
+    // with FirmwareBootUnsupported. On failure no thread is left running and
+    // the machine is not left in a partially booted state.
     SessionError start(BootMode mode) noexcept;
 
     // Parks the worker between slices and releases all held inputs in the

@@ -338,25 +338,38 @@ Java_dev_duet_emulator_MainActivity_nativeAssetMask(
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_dev_duet_emulator_MainActivity_nativeBuiltinMask(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native == nullptr) return 0;
+    const EmulatorSession& session = *native->session;
+    jint mask = 0;
+    // Effective auto-boot origin: a missing asset will be supplied by Duet's
+    // built-in fallback, and an already-loaded built-in stays reported as such.
+    // User-supplied assets always report 0 here.
+    if (!session.hasFirmware() || session.firmwareBuiltIn()) mask |= 1;
+    if (!session.hasArm7Bios() || session.arm7BiosBuiltIn()) mask |= 2;
+    if (!session.hasArm9Bios() || session.arm9BiosBuiltIn()) mask |= 4;
+    return mask;
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_dev_duet_emulator_MainActivity_nativeCheckBoot(
-    JNIEnv* /* env */, jobject /* activity */, jlong handle,
-    jboolean firmwareBoot) {
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
     std::lock_guard<std::mutex> lock(gSessionMutex);
     NativeSession* native = lookup(handle);
     if (native == nullptr) return static_cast<jint>(SessionError::BootFailed);
-    return static_cast<jint>(native->session->checkBoot(
-        firmwareBoot ? BootMode::Firmware : BootMode::Direct));
+    return static_cast<jint>(native->session->checkBoot(BootMode::Auto));
 }
 
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_duet_emulator_MainActivity_nativeStart(
-    JNIEnv* /* env */, jobject /* activity */, jlong handle,
-    jboolean firmwareBoot) {
+    JNIEnv* /* env */, jobject /* activity */, jlong handle) {
     std::lock_guard<std::mutex> lock(gSessionMutex);
     NativeSession* native = lookup(handle);
     if (native == nullptr) return static_cast<jint>(SessionError::BootFailed);
-    return static_cast<jint>(native->session->start(
-        firmwareBoot ? BootMode::Firmware : BootMode::Direct));
+    return static_cast<jint>(native->session->start(BootMode::Auto));
 }
 
 extern "C" JNIEXPORT jint JNICALL

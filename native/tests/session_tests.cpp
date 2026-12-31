@@ -812,11 +812,155 @@ void testGuestExtKeyInReadThroughSession() {
     DUET_CHECK(session.stop() == SessionError::None);
 }
 
+void testAutoBootUsesBuiltinsAndPreservesUserAssets() {
+    DUET_CHECK(std::strcmp(sessionErrorName(SessionError::FirmwareBootUnsupported),
+                           "firmware-boot-unsupported") == 0);
+    const std::vector<std::uint8_t> rom = makeDisplayCartridgeBytes();
+    const std::vector<std::uint8_t> firmware = makeFirmware();
+    const std::vector<std::uint8_t> bios7(0x4000u, 0u);
+    const std::vector<std::uint8_t> bios9(0x1000u, 0u);
+    static std::uint32_t frame[256u * 192u];
+
+    // Fresh session: Auto needs only a ROM and installs every built-in.
+    {
+        EmulatorSession session;
+        DUET_CHECK(session.checkBoot(BootMode::Auto) == SessionError::MissingRom);
+        DUET_CHECK(session.start(BootMode::Auto) == SessionError::MissingRom);
+        DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+        DUET_CHECK(!session.hasFirmware());
+        DUET_CHECK(!session.firmwareBuiltIn());
+        DUET_CHECK(!session.hasArm7Bios());
+        DUET_CHECK(!session.arm7BiosBuiltIn());
+        DUET_CHECK(!session.hasArm9Bios());
+        DUET_CHECK(!session.arm9BiosBuiltIn());
+        DUET_CHECK(session.loadRom(rom.data(), rom.size()) == SessionError::None);
+        DUET_CHECK(session.checkBoot(BootMode::Auto) == SessionError::None);
+        DUET_CHECK(session.start(BootMode::Auto) == SessionError::None);
+        DUET_CHECK(session.isRunning());
+        DUET_CHECK(session.bootMode() == BootMode::Direct);
+        DUET_CHECK(session.bootStage() == BootStage::Handoff);
+        DUET_CHECK(session.bootError() == BootError::None);
+        DUET_CHECK(session.hasFirmware() && session.firmwareBuiltIn());
+        DUET_CHECK(session.hasArm7Bios() && session.arm7BiosBuiltIn());
+        DUET_CHECK(session.hasArm9Bios() && session.arm9BiosBuiltIn());
+        DUET_CHECK(session.lastFirmwareError() ==
+                   duet::firmware::FirmwareError::None);
+        DUET_CHECK(waitFor([&] { return session.frameSequence() >= 2u; }, 2000u));
+        DUET_CHECK(session.copyFrame(0u, frame, 256u, true));
+        DUET_CHECK(frame[0] == 0xFF0000FFu);
+        DUET_CHECK(session.stop() == SessionError::None);
+
+        // Built-ins persist like user assets across stop/start.
+        DUET_CHECK(session.hasFirmware() && session.firmwareBuiltIn());
+        DUET_CHECK(session.hasArm7Bios() && session.arm7BiosBuiltIn());
+        DUET_CHECK(session.hasArm9Bios() && session.arm9BiosBuiltIn());
+        DUET_CHECK(session.checkBoot(BootMode::Direct) == SessionError::None);
+        DUET_CHECK(session.start(BootMode::Direct) == SessionError::None);
+        DUET_CHECK(session.bootMode() == BootMode::Direct);
+        DUET_CHECK(waitFor([&] { return session.frameSequence() >= 1u; }, 2000u));
+        DUET_CHECK(session.stop() == SessionError::None);
+
+        // Explicit Firmware never treats built-ins as a bootable firmware set.
+        DUET_CHECK(session.checkBoot(BootMode::Firmware) ==
+                   SessionError::FirmwareBootUnsupported);
+        DUET_CHECK(session.start(BootMode::Firmware) ==
+                   SessionError::FirmwareBootUnsupported);
+        DUET_CHECK(session.state() == EmulatorSession::State::Idle);
+        DUET_CHECK(session.bootMode() == BootMode::None);
+        DUET_CHECK(session.bootStage() == BootStage::Idle);
+        DUET_CHECK(session.bootError() == BootError::None);
+
+        // Clearing built-in firmware restores the explicit Direct failure
+        // and makes Auto regenerate the generated image.
+        session.clearFirmware();
+        DUET_CHECK(!session.hasFirmware());
+        DUET_CHECK(!session.firmwareBuiltIn());
+        DUET_CHECK(session.checkBoot(BootMode::Direct) ==
+                   SessionError::MissingFirmware);
+        DUET_CHECK(session.checkBoot(BootMode::Auto) == SessionError::None);
+        DUET_CHECK(session.start(BootMode::Auto) == SessionError::None);
+        DUET_CHECK(session.firmwareBuiltIn());
+        DUET_CHECK(session.arm7BiosBuiltIn());
+        DUET_CHECK(session.arm9BiosBuiltIn());
+        DUET_CHECK(session.stop() == SessionError::None);
+        session.clearRom();
+        DUET_CHECK(session.checkBoot(BootMode::Auto) == SessionError::MissingRom);
+    }
+
+    // User firmware with built-in BIOS: Auto fills only the missing BIOS,
+    // keeps user origins, and explicit Firmware rejects the mixed set.
+    {
+        EmulatorSession session;
+        DUET_CHECK(session.loadFirmware(firmware.data(), firmware.size()) ==
+                   SessionError::None);
+        DUET_CHECK(session.loadRom(rom.data(), rom.size()) == SessionError::None);
+        DUET_CHECK(session.start(BootMode::Auto) == SessionError::None);
+        DUET_CHECK(!session.firmwareBuiltIn());
+        DUET_CHECK(session.hasArm7Bios() && session.arm7BiosBuiltIn());
+        DUET_CHECK(session.hasArm9Bios() && session.arm9BiosBuiltIn());
+        DUET_CHECK(session.stop() == SessionError::None);
+        DUET_CHECK(session.checkBoot(BootMode::Firmware) ==
+                   SessionError::FirmwareBootUnsupported);
+        DUET_CHECK(session.start(BootMode::Firmware) ==
+                   SessionError::FirmwareBootUnsupported);
+
+        // Replacing ARM7 with a user image leaves ARM9 built-in: Auto keeps
+        // both origins, and Firmware boot is still refused.
+        DUET_CHECK(session.loadArm7Bios(bios7.data(), bios7.size()) ==
+                   SessionError::None);
+        DUET_CHECK(!session.arm7BiosBuiltIn());
+        DUET_CHECK(session.arm9BiosBuiltIn());
+        DUET_CHECK(session.start(BootMode::Auto) == SessionError::None);
+        DUET_CHECK(!session.firmwareBuiltIn());
+        DUET_CHECK(!session.arm7BiosBuiltIn());
+        DUET_CHECK(session.arm9BiosBuiltIn());
+        DUET_CHECK(session.stop() == SessionError::None);
+        DUET_CHECK(session.checkBoot(BootMode::Firmware) ==
+                   SessionError::FirmwareBootUnsupported);
+
+        // With all three user assets supplied, no built-in is used and
+        // explicit Firmware boot is available again.
+        DUET_CHECK(session.loadArm9Bios(bios9.data(), bios9.size()) ==
+                   SessionError::None);
+        DUET_CHECK(!session.arm9BiosBuiltIn());
+        DUET_CHECK(session.start(BootMode::Auto) == SessionError::None);
+        DUET_CHECK(!session.firmwareBuiltIn());
+        DUET_CHECK(!session.arm7BiosBuiltIn());
+        DUET_CHECK(!session.arm9BiosBuiltIn());
+        DUET_CHECK(session.stop() == SessionError::None);
+        DUET_CHECK(session.checkBoot(BootMode::Firmware) == SessionError::None);
+        DUET_CHECK(session.start(BootMode::Firmware) == SessionError::None);
+        DUET_CHECK(session.bootMode() == BootMode::Firmware);
+        DUET_CHECK(session.bootStage() == BootStage::Handoff);
+        DUET_CHECK(session.stop() == SessionError::None);
+    }
+
+    // User BIOS with no firmware: Auto fills only the generated firmware.
+    {
+        EmulatorSession session;
+        DUET_CHECK(session.loadArm7Bios(bios7.data(), bios7.size()) ==
+                   SessionError::None);
+        DUET_CHECK(session.loadArm9Bios(bios9.data(), bios9.size()) ==
+                   SessionError::None);
+        DUET_CHECK(session.loadRom(rom.data(), rom.size()) == SessionError::None);
+        DUET_CHECK(session.start(BootMode::Auto) == SessionError::None);
+        DUET_CHECK(session.hasFirmware() && session.firmwareBuiltIn());
+        DUET_CHECK(!session.arm7BiosBuiltIn());
+        DUET_CHECK(!session.arm9BiosBuiltIn());
+        DUET_CHECK(session.stop() == SessionError::None);
+        DUET_CHECK(session.checkBoot(BootMode::Firmware) ==
+                   SessionError::FirmwareBootUnsupported);
+        DUET_CHECK(session.start(BootMode::Firmware) ==
+                   SessionError::FirmwareBootUnsupported);
+    }
+}
+
 }  // namespace
 
 int main() {
     testAssetValidationAndRejection();
     testBootValidationFailuresAreClean();
+    testAutoBootUsesBuiltinsAndPreservesUserAssets();
     testFirmwareBootFramesPauseResumeAndStop();
     testDirectBootEnginesInputAndRepeatedCycles();
     testAudioStreamingAndOverflow();

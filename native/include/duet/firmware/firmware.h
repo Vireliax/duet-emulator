@@ -7,9 +7,11 @@
 
 namespace duet::firmware {
 
-// Original Nintendo DS firmware flash is a 256 KiB SPI flash chip. Duet only
-// accepts complete user-supplied images of this size; it never ships,
-// generates or embeds firmware, BIOS, ROMs or keys.
+// Original Nintendo DS firmware flash is a 256 KiB SPI flash chip. Duet
+// accepts complete user-supplied images of this size and can also generate an
+// original, non-Nintendo default image (header + default user settings only)
+// for ROM-only direct boot. It never ships Nintendo firmware, BIOS, ROMs or
+// keys.
 inline constexpr std::uint32_t kImageSize = 0x00040000u;
 inline constexpr std::uint32_t kUserSettingsAreaSize = 0x00000100u;
 inline constexpr std::uint32_t kUserSettingsArea0 = 0x0003FE00u;
@@ -30,6 +32,15 @@ enum class FirmwareError : std::uint8_t {
 };
 
 const char* firmwareErrorName(FirmwareError error) noexcept;
+
+// Where the currently loaded flash image came from. Built-in images are
+// generated locally by Duet and contain no Nintendo data; they are suitable
+// for direct-boot settings/defaults but are not a complete bootable firmware.
+enum class FirmwareOrigin : std::uint8_t {
+    None,
+    User,
+    BuiltIn,
+};
 
 // Reflected CRC-16 used by the DS BIOS (SWI 0Eh) and firmware structures.
 // Seed 0xFFFF is used by user settings and cartridge header checksums, seed
@@ -58,9 +69,14 @@ public:
     // image (if any) is left unchanged and the error is recorded in
     // validationError().
     FirmwareError load(const std::uint8_t* data, std::size_t size) noexcept;
+    // Generates and installs Duet's original default image (valid header,
+    // default Wi-Fi block and user-settings areas). Marks the origin BuiltIn.
+    FirmwareError loadDefault() noexcept;
     void clear() noexcept;
 
     bool loaded() const noexcept { return loaded_; }
+    FirmwareOrigin origin() const noexcept { return origin_; }
+    bool isBuiltIn() const noexcept { return loaded_ && origin_ == FirmwareOrigin::BuiltIn; }
     FirmwareError validationError() const noexcept { return validationError_; }
     const std::uint8_t* data() const noexcept { return image_.data(); }
     std::size_t size() const noexcept { return image_.size(); }
@@ -89,6 +105,10 @@ public:
     // Complete structural validation; does not require an existing instance.
     static FirmwareError validateImage(const std::uint8_t* data,
                                        std::size_t size) noexcept;
+
+    // Fills out with kImageSize original default bytes. Returns MissingImage
+    // for a null pointer; the generated image always passes validateImage().
+    static FirmwareError generateDefaultImage(std::uint8_t* out) noexcept;
 
     // --- SPI flash device -------------------------------------------------
     // Power-on/reset protocol state: deselect, WEL=0, leave deep power-down,
@@ -132,6 +152,7 @@ private:
 
     std::vector<std::uint8_t> image_;
     bool loaded_ = false;
+    FirmwareOrigin origin_ = FirmwareOrigin::None;
     FirmwareError validationError_ = FirmwareError::MissingImage;
 
     // SPI flash protocol/device state.

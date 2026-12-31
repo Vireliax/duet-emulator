@@ -6291,12 +6291,16 @@ void testGameCardRegistersThroughSystemBus() {
     std::uint16_t half = 0u;
     std::uint32_t word = 0u;
 
-    // AUXSPICNT has 16-bit and byte-lane access at +0/+1; its 32-bit view
-    // and the other Game Card register widths remain rejected.
+    // AUXSPICNT has 16-bit and byte-lane access at +0/+1; AUXSPIDATA also
+    // accepts halfword access at 0x040001A2 (low byte is the transfer byte).
+    // The 32-bit AUXSPICNT view and the other Game Card register widths
+    // remain rejected.
     DUET_CHECK(!m.bus().read32(kArm9, kCardAuxSpiCnt, word));
     DUET_CHECK(!m.bus().write32(kArm9, kCardAuxSpiCnt, 0u));
-    DUET_CHECK(!m.bus().read16(kArm9, kCardAuxSpiData, half));
-    DUET_CHECK(!m.bus().write16(kArm9, kCardAuxSpiData, 0u));
+    DUET_CHECK(m.bus().read16(kArm9, kCardAuxSpiData, half) && half == 0u);
+    DUET_CHECK(m.bus().write16(kArm9, kCardAuxSpiData, 0u));
+    DUET_CHECK(!m.bus().read32(kArm9, kCardAuxSpiData, word));
+    DUET_CHECK(!m.bus().write32(kArm9, kCardAuxSpiData, 0u));
     DUET_CHECK(!m.bus().read16(kArm9, kCardRomCtrl, half));
     DUET_CHECK(!m.bus().write16(kArm9, kCardRomCtrl, 0u));
     DUET_CHECK(!m.bus().read16(kArm9, kCardCommand, half));
@@ -7311,6 +7315,52 @@ void testSpiDataHalfwordAccessThroughSystemBus() {
     DUET_CHECK(value16 == 0x0014u);
     DUET_CHECK(m.bus().read8(kArm7, kSpiData, value8));
     DUET_CHECK(value8 == 0x14u);
+}
+
+// Regression for Pokemon HeartGold's ARM7 code issuing a 16-bit STRH to
+// AUXSPIDATA at 0x040001A2. The low byte is the transfer byte, the unused
+// upper byte (0x040001A3) is ignored, and a halfword access must not raise a
+// data abort. Each CPU still has its own slot register copy and register
+// ownership rules apply.
+void testAuxSpiDataHalfwordAccessThroughSystemBus() {
+    constexpr std::uint32_t kAuxSpiCnt = cart::GameCardController::kAuxSpiCntAddress;
+    constexpr std::uint32_t kAuxSpiData = cart::GameCardController::kAuxSpiDataAddress;
+    Machine m;
+    std::uint16_t value16 = 0u;
+    std::uint32_t value32 = 0u;
+    std::uint8_t value8 = 0u;
+
+    // 32-bit access remains rejected; halfword reads are zero-extended.
+    DUET_CHECK(!m.bus().read32(kArm9, kAuxSpiData, value32));
+    DUET_CHECK(!m.bus().write32(kArm9, kAuxSpiData, 0x00000001u));
+    DUET_CHECK(m.bus().read16(kArm9, kAuxSpiData, value16));
+    DUET_CHECK(value16 == 0u);
+
+    // Enable SPI mode on ARM9 with the card owned by ARM9 (reset default).
+    DUET_CHECK(m.bus().write16(kArm9, kAuxSpiCnt, 0xA000u));
+    DUET_CHECK(m.bus().read16(kArm9, kAuxSpiCnt, value16) && value16 == 0xA000u);
+
+    // Halfword write: low byte 0xD4 is stored/transferred, high byte 0xAB
+    // ignored. The halfword read returns the stored byte zero-extended.
+    DUET_CHECK(m.bus().write16(kArm9, kAuxSpiData, 0xABD4u));
+    DUET_CHECK(m.bus().read16(kArm9, kAuxSpiData, value16) && value16 == 0x00D4u);
+    DUET_CHECK(m.bus().read8(kArm9, kAuxSpiData, value8) && value8 == 0xD4u);
+    std::uint64_t guard = 0u;
+    while (m.gameCard().spiBusy(0u) && guard < 1000u) {
+        m.stepMasterCycle();
+        ++guard;
+    }
+    DUET_CHECK(!m.gameCard().spiBusy(0u));
+
+    // The completed transfer with no cartridge returned 0xFF into ARM9's
+    // register. ARM7's register copy is private and ARM7 does not own the
+    // card here, so its halfword write is accepted (no abort) but does not
+    // transfer and does not disturb ARM9's value.
+    DUET_CHECK(m.bus().read16(kArm9, kAuxSpiData, value16) && value16 == 0x00FFu);
+    DUET_CHECK(m.bus().read16(kArm7, kAuxSpiData, value16) && value16 == 0u);
+    DUET_CHECK(m.bus().write16(kArm7, kAuxSpiData, 0xFF55u));
+    DUET_CHECK(m.bus().read16(kArm7, kAuxSpiData, value16) && value16 == 0u);
+    DUET_CHECK(m.bus().read16(kArm9, kAuxSpiData, value16) && value16 == 0x00FFu);
 }
 
 void testTouchscreenSpiAndExtKeyInThroughMachine() {
@@ -8343,6 +8393,7 @@ int main() {
     testM8SoundRegistersThroughSystemBus();
     testM8SoundPlaybackThroughMachine();
     testGameCardRegistersThroughSystemBus();
+    testAuxSpiDataHalfwordAccessThroughSystemBus();
     testGbaSlotOpenBusThroughSystemBus();
     testGameCardInterruptsMountAndOwnershipThroughMachine();
     testGameCardDmaIntegrationThroughMachine();

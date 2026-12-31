@@ -9,6 +9,8 @@
 #include "duet/cart/cartridge.h"
 #include "duet/cart/game_card.h"
 #include "duet/firmware/firmware.h"
+#include "duet/memory/builtin_bios.h"
+#include "duet/memory/memory_bus.h"
 #include "duet/system/spi.h"
 #include "key1_fixture.h"
 #include "test_support.h"
@@ -273,6 +275,264 @@ void testFirmwareValidationAndUserSettings() {
                FirmwareError::InvalidUserSettings);
     image.clear();
     DUET_CHECK(!image.loaded());
+}
+
+void testGeneratedDefaultFirmware() {
+    using namespace duet::firmware;
+    DUET_CHECK(Firmware::generateDefaultImage(nullptr) ==
+               FirmwareError::MissingImage);
+    std::vector<std::uint8_t> generated(kImageSize, 0xCCu);
+    DUET_CHECK(Firmware::generateDefaultImage(generated.data()) ==
+               FirmwareError::None);
+    DUET_CHECK(Firmware::validateImage(generated.data(), generated.size()) ==
+               FirmwareError::None);
+    DUET_CHECK(generated[0x08] == 'M' && generated[0x09] == 'A' &&
+               generated[0x0A] == 'C' && generated[0x0B] == 0u);
+    DUET_CHECK(generated[0x1Du] == 0xFFu);
+    DUET_CHECK(get16(generated, 0x20u) == 0x7FC0u);
+    const std::uint16_t wifiLength = get16(generated, 0x2Cu);
+    DUET_CHECK(wifiLength == 0x00E0u);
+    DUET_CHECK(get16(generated, 0x2Au) ==
+               crc16(generated.data() + 0x2Cu, wifiLength, 0x0000u));
+    bool wifiZeroed = true;
+    for (std::uint32_t i = 2u; i < wifiLength; ++i) {
+        if (generated[0x2Cu + i] != 0u) {
+            wifiZeroed = false;
+        }
+    }
+    DUET_CHECK(wifiZeroed);
+    DUET_CHECK(get16(generated, kUserSettingsArea0 + 0x70u) == 0u);
+    DUET_CHECK(get16(generated, kUserSettingsArea1 + 0x70u) == 1u);
+
+    Firmware image;
+    DUET_CHECK(!image.loaded());
+    DUET_CHECK(image.origin() == FirmwareOrigin::None);
+    DUET_CHECK(!image.isBuiltIn());
+    DUET_CHECK(image.loadDefault() == FirmwareError::None);
+    DUET_CHECK(image.loaded());
+    DUET_CHECK(image.origin() == FirmwareOrigin::BuiltIn);
+    DUET_CHECK(image.isBuiltIn());
+    DUET_CHECK(image.size() == kImageSize);
+    DUET_CHECK(image.validationError() == FirmwareError::None);
+    DUET_CHECK(std::memcmp(image.data(), generated.data(), kImageSize) == 0);
+    DUET_CHECK(image.isValidUserSettingsArea(kUserSettingsArea0));
+    DUET_CHECK(image.isValidUserSettingsArea(kUserSettingsArea1));
+    std::uint32_t newest = 0u;
+    DUET_CHECK(image.newestUserSettingsOffset(newest));
+    DUET_CHECK(newest == kUserSettingsArea1);
+    std::array<std::uint8_t, kUserSettingsChecksumLength> settings{};
+    DUET_CHECK(image.copyUserSettings(settings.data()));
+    DUET_CHECK(settings[0] == 5u && settings[1] == 0u);
+    bool settingsZeroed = true;
+    for (std::uint32_t i = 2u; i < kUserSettingsChecksumLength; ++i) {
+        if (settings[i] != 0u) {
+            settingsZeroed = false;
+        }
+    }
+    DUET_CHECK(settingsZeroed);
+    DUET_CHECK(image.readByte(0u) == generated[0]);
+    DUET_CHECK(image.readByte(kImageSize) == generated[0]);
+    DUET_CHECK(image.readByte(kImageSize + 0x20u) == generated[0x20u]);
+
+    // User uploads keep their own origin; loadDefault switches back to BuiltIn.
+    std::vector<std::uint8_t> user = makeFirmware();
+    DUET_CHECK(image.load(user.data(), user.size()) == FirmwareError::None);
+    DUET_CHECK(image.origin() == FirmwareOrigin::User);
+    DUET_CHECK(!image.isBuiltIn());
+    DUET_CHECK(image.loadDefault() == FirmwareError::None);
+    DUET_CHECK(image.origin() == FirmwareOrigin::BuiltIn);
+    DUET_CHECK(image.isBuiltIn());
+    image.clear();
+    DUET_CHECK(!image.loaded());
+    DUET_CHECK(image.origin() == FirmwareOrigin::None);
+    DUET_CHECK(!image.isBuiltIn());
+    DUET_CHECK(image.size() == 0u);
+    DUET_CHECK(image.readByte(0u) == 0xFFu);
+}
+
+void testBuiltinBiosImagesAndFreeBiosServices() {
+    using duet::memory::BiosOrigin;
+    using duet::memory::MemoryBus;
+    const std::uint8_t* arm7 = duet::memory::builtinArm7Bios();
+    const std::uint8_t* arm9 = duet::memory::builtinArm9Bios();
+    DUET_CHECK(arm7 != nullptr);
+    DUET_CHECK(arm9 != nullptr);
+    DUET_CHECK(duet::memory::kBuiltinBiosArm7ImageLength > 0u);
+    DUET_CHECK(duet::memory::kBuiltinBiosArm7ImageLength <
+               MemoryBus::kArm7BiosSize);
+    DUET_CHECK(duet::memory::kBuiltinBiosArm9ImageLength > 0u);
+    DUET_CHECK(duet::memory::kBuiltinBiosArm9ImageLength <
+               MemoryBus::kArm9BiosSize);
+    // Both images begin with an unconditional ARM branch vector.
+    DUET_CHECK((arm7[3] & 0x0Fu) == 0x0Au);
+    DUET_CHECK((arm9[3] & 0x0Fu) == 0x0Au);
+
+    MemoryBus bus;
+    DUET_CHECK(!bus.hasArm7Bios());
+    DUET_CHECK(!bus.hasArm9Bios());
+    DUET_CHECK(bus.arm7BiosOrigin() == BiosOrigin::None);
+    DUET_CHECK(bus.arm9BiosOrigin() == BiosOrigin::None);
+    DUET_CHECK(bus.loadBuiltinArm7Bios());
+    DUET_CHECK(bus.hasArm7Bios());
+    DUET_CHECK(bus.arm7BiosOrigin() == BiosOrigin::BuiltIn);
+    DUET_CHECK(bus.loadBuiltinArm9Bios());
+    DUET_CHECK(bus.hasArm9Bios());
+    DUET_CHECK(bus.arm9BiosOrigin() == BiosOrigin::BuiltIn);
+
+    bool arm7SourceMatches = true;
+    for (std::uint32_t i = 0u;
+         i < duet::memory::kBuiltinBiosArm7ImageLength; ++i) {
+        std::uint8_t byte = 0xAAu;
+        if (!bus.read8(kArm7, i, byte) || byte != arm7[i]) {
+            arm7SourceMatches = false;
+        }
+    }
+    DUET_CHECK(arm7SourceMatches);
+    bool arm7PaddingZero = true;
+    for (std::uint32_t i = duet::memory::kBuiltinBiosArm7ImageLength;
+         i < MemoryBus::kArm7BiosSize; ++i) {
+        std::uint8_t byte = 0xAAu;
+        if (!bus.read8(kArm7, i, byte) || byte != 0u) {
+            arm7PaddingZero = false;
+        }
+    }
+    DUET_CHECK(arm7PaddingZero);
+    bool arm9SourceMatches = true;
+    for (std::uint32_t i = 0u;
+         i < duet::memory::kBuiltinBiosArm9ImageLength; ++i) {
+        std::uint8_t byte = 0xAAu;
+        if (!bus.read8(kArm9, MemoryBus::kArm9BiosBase + i, byte) ||
+            byte != arm9[i]) {
+            arm9SourceMatches = false;
+        }
+    }
+    DUET_CHECK(arm9SourceMatches);
+    bool arm9PaddingZero = true;
+    for (std::uint32_t i = duet::memory::kBuiltinBiosArm9ImageLength;
+         i < MemoryBus::kArm9BiosSize; ++i) {
+        std::uint8_t byte = 0xAAu;
+        if (!bus.read8(kArm9, MemoryBus::kArm9BiosBase + i, byte) ||
+            byte != 0u) {
+            arm9PaddingZero = false;
+        }
+    }
+    DUET_CHECK(arm9PaddingZero);
+
+    // A user replacement takes the User origin until built-in reload.
+    std::vector<std::uint8_t> user7(MemoryBus::kArm7BiosSize, 0x5Au);
+    DUET_CHECK(bus.loadArm7Bios(user7.data(), user7.size()));
+    DUET_CHECK(bus.arm7BiosOrigin() == BiosOrigin::User);
+    std::uint8_t first = 0u;
+    DUET_CHECK(bus.read8(kArm7, 0u, first) && first == 0x5Au);
+    DUET_CHECK(bus.loadBuiltinArm7Bios());
+    DUET_CHECK(bus.arm7BiosOrigin() == BiosOrigin::BuiltIn);
+    DUET_CHECK(bus.read8(kArm7, 0u, first) && first == arm7[0]);
+
+    // Execute FreeBIOS SWI 09h (signed divide) through each CPU's vector.
+    // ARM SWI comments are carried in bits 23:16 because the handler reads
+    // the byte at LR-2.
+    auto runDivide = [&](CpuModel model) {
+        MemoryBus swiBus;
+        const bool loaded = model == kArm7 ? swiBus.loadBuiltinArm7Bios()
+                                           : swiBus.loadBuiltinArm9Bios();
+        DUET_CHECK(loaded);
+        duet::cpu::Cpu cpu(model);
+        cpu.reset();
+        // The handler switches to System mode, so give both banked SPs room.
+        cpu.setCpsr(0x000000DFu);
+        cpu.setReg(13u, 0x02006000u);
+        cpu.setCpsr(0x000000D3u);
+        cpu.setReg(13u, 0x02008000u);
+        DUET_CHECK(swiBus.write32(model, 0x02000000u, 0xEF090000u));
+        DUET_CHECK(swiBus.write32(model, 0x02000004u, 0xEAFFFFFEu));
+        cpu.setReg(0u, 100u);
+        cpu.setReg(1u, 7u);
+        cpu.setPc(0x02000000u);
+        bool ok = true;
+        std::uint32_t steps = 0u;
+        while (cpu.pc() != 0x02000004u && steps < 100000u) {
+            if (cpu.step(swiBus) != StepResult::Ok) {
+                ok = false;
+                break;
+            }
+            ++steps;
+        }
+        DUET_CHECK(ok);
+        DUET_CHECK(cpu.pc() == 0x02000004u);
+        DUET_CHECK(cpu.reg(0u) == 14u);
+        DUET_CHECK(cpu.reg(1u) == 2u);
+        DUET_CHECK(cpu.mode() == duet::cpu::ProcessorMode::Supervisor);
+    };
+    runDivide(kArm7);
+    runDivide(kArm9);
+}
+
+void testBuiltinAssetsDirectBootWithGeneratedFirmware() {
+    Machine machine;
+    DUET_CHECK(machine.firmware().loadDefault() ==
+               duet::firmware::FirmwareError::None);
+    DUET_CHECK(machine.firmware().origin() ==
+               duet::firmware::FirmwareOrigin::BuiltIn);
+    DUET_CHECK(machine.firmware().isBuiltIn());
+    DUET_CHECK(machine.memory().loadBuiltinArm7Bios());
+    DUET_CHECK(machine.memory().loadBuiltinArm9Bios());
+    DUET_CHECK(machine.memory().arm7BiosOrigin() ==
+               duet::memory::BiosOrigin::BuiltIn);
+    DUET_CHECK(machine.memory().arm9BiosOrigin() ==
+               duet::memory::BiosOrigin::BuiltIn);
+    // Both built-in BIOS vector tables are mapped before direct boot.
+    auto loadLe32 = [](const std::uint8_t* bytes) {
+        return static_cast<std::uint32_t>(bytes[0]) |
+               (static_cast<std::uint32_t>(bytes[1]) << 8) |
+               (static_cast<std::uint32_t>(bytes[2]) << 16) |
+               (static_cast<std::uint32_t>(bytes[3]) << 24);
+    };
+    std::uint32_t vector = 0u;
+    DUET_CHECK(machine.bus().read32(kArm9, 0xFFFF0008u, vector));
+    DUET_CHECK(vector == loadLe32(duet::memory::builtinArm9Bios() + 8u));
+    DUET_CHECK(machine.bus().read32(kArm7, 0x00000008u, vector));
+    DUET_CHECK(vector == loadLe32(duet::memory::builtinArm7Bios() + 8u));
+    CartFixture cart = makeCartridge();
+    DUET_CHECK(machine.gameCard().mountRom(cart.rom.data(), cart.rom.size()));
+    DUET_CHECK(machine.bootDirect());
+    DUET_CHECK(machine.boot().succeeded());
+    DUET_CHECK(machine.boot().mode() == BootMode::Direct);
+    DUET_CHECK(machine.boot().stage() == BootStage::Handoff);
+    DUET_CHECK(machine.boot().error() == BootError::None);
+    DUET_CHECK(machine.arm9().pc() == 0x02000000u);
+    DUET_CHECK(machine.arm7().pc() == 0x03800000u);
+    // The first 0x70 bytes of generated default settings (newest area 1:
+    // version 5, zeroed payload) are copied to RAM at 0x027FFC80.
+    std::uint8_t byte = 0xFFu;
+    bool copiedSettingsMatch = true;
+    for (std::uint32_t i = 0u;
+         i < duet::firmware::kUserSettingsChecksumLength; ++i) {
+        if (!machine.bus().read8(kArm9, 0x027FFC80u + i, byte) ||
+            byte != machine.firmware().data()[
+                        duet::firmware::kUserSettingsArea1 + i]) {
+            copiedSettingsMatch = false;
+        }
+    }
+    DUET_CHECK(copiedSettingsMatch);
+    DUET_CHECK(machine.bus().read8(kArm9, 0x027FFC80u, byte) && byte == 5u);
+    DUET_CHECK(machine.bus().read8(kArm9, 0x027FFC81u, byte) && byte == 0u);
+    DUET_CHECK(machine.bus().read8(kArm9, 0x027FFCF0u, byte) && byte == 0u);
+    // Built-in origins survive the boot; ARM9 BIOS stays readable while
+    // direct boot's BIOSPROT protects the ARM7 BIOS from outside reads.
+    DUET_CHECK(machine.firmware().isBuiltIn());
+    DUET_CHECK(machine.memory().arm7BiosOrigin() ==
+               duet::memory::BiosOrigin::BuiltIn);
+    DUET_CHECK(machine.memory().arm9BiosOrigin() ==
+               duet::memory::BiosOrigin::BuiltIn);
+    DUET_CHECK(machine.bus().read32(kArm9, 0xFFFF0008u, vector));
+    DUET_CHECK(vector == loadLe32(duet::memory::builtinArm9Bios() + 8u));
+    // Blocked ARM7 BIOS reads complete with all-ones, not the vector.
+    DUET_CHECK(machine.bus().read32(kArm7, 0x00000008u, vector));
+    DUET_CHECK(vector == 0xFFFFFFFFu);
+    // Handoff still executes the cartridge entries.
+    machine.stepMasterCycle();
+    DUET_CHECK(machine.arm9().reg(0u) == 0x42u);
+    DUET_CHECK(machine.arm7().reg(1u) == 0x55u);
 }
 
 void testFirmwareSpiFlashProtocol() {
@@ -1543,6 +1803,9 @@ void testDirectBootStartsWithKey2CardMode() {
 
 int main() {
     testFirmwareValidationAndUserSettings();
+    testGeneratedDefaultFirmware();
+    testBuiltinBiosImagesAndFreeBiosServices();
+    testBuiltinAssetsDirectBootWithGeneratedFirmware();
     testFirmwareSpiFlashProtocol();
     testSpiHostTimingIrqAndDevices();
     testSpiThroughMachineBusAndInterrupts();

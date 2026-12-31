@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "duet/cpu/cpu.h"
+#include "duet/memory/builtin_bios.h"
 
 namespace duet::memory {
 
@@ -20,11 +21,13 @@ namespace duet::memory {
 //   WRAMCNT        0x04000247              ARM9 only, 8-bit control register
 //   ARM9 BIOS      0xFFFF0000-0xFFFFFFFF   ARM9 only, 4 KiB image mirrored every 4 KiB
 //
-// BIOS memory is driven only by images the host supplies through
-// loadArm7Bios()/loadArm9Bios(); Duet bundles no BIOS or firmware. Until an
-// image is loaded the corresponding region is unmapped (accesses fail rather
-// than return zeros). Loaded BIOS memory is readable and fetchable; guest
-// writes are ignored.
+// BIOS memory is driven by images the host supplies through
+// loadArm7Bios()/loadArm9Bios() (user-supplied origin), or by the built-in
+// FreeBIOS helper images via loadBuiltinArm7Bios()/loadBuiltinArm9Bios()
+// (BuiltIn origin). Duet bundles no Nintendo BIOS or firmware. Until an image
+// is loaded the corresponding region is unmapped (accesses fail rather than
+// return zeros). Loaded BIOS memory is readable and fetchable; guest writes
+// are ignored.
 //
 // ARM7 BIOS read protection (controlled through BIOSPROT at 0x04000308):
 // when the register is zero (reset value) protection is disabled and, as in
@@ -110,13 +113,20 @@ public:
     // Host-side upload of user-supplied BIOS images. The ARM7 image must be
     // exactly kArm7BiosSize bytes and the ARM9 image exactly kArm9BiosSize
     // bytes; a null pointer or any other size is rejected and leaves the bus
-    // unchanged. An uploaded image remains in place until replaced;
-    // MemoryBus::reset() keeps it too. Without an image, accesses to that
-    // CPU's BIOS region fail.
+    // unchanged (including provenance). An uploaded image remains in place
+    // until replaced; MemoryBus::reset() keeps it too. Without an image,
+    // accesses to that CPU's BIOS region fail. Successful uploads record the
+    // User origin.
     bool loadArm7Bios(const std::uint8_t* data, std::size_t size) noexcept;
     bool loadArm9Bios(const std::uint8_t* data, std::size_t size) noexcept;
+    // Installs the zero-padded built-in FreeBIOS helper image and records the
+    // BuiltIn origin. Existing guest-visible bytes are replaced.
+    bool loadBuiltinArm7Bios() noexcept;
+    bool loadBuiltinArm9Bios() noexcept;
     bool hasArm7Bios() const noexcept { return arm7BiosLoaded_; }
     bool hasArm9Bios() const noexcept { return arm9BiosLoaded_; }
+    BiosOrigin arm7BiosOrigin() const noexcept { return arm7BiosOrigin_; }
+    BiosOrigin arm9BiosOrigin() const noexcept { return arm9BiosOrigin_; }
 
     bool fetch16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t& value) const override;
     bool fetch32(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t& value) const override;
@@ -165,6 +175,8 @@ private:
     std::array<std::uint8_t, kArm9BiosSize> arm9Bios_{};
     bool arm7BiosLoaded_ = false;
     bool arm9BiosLoaded_ = false;
+    BiosOrigin arm7BiosOrigin_ = BiosOrigin::None;
+    BiosOrigin arm9BiosOrigin_ = BiosOrigin::None;
     std::uint8_t wramControl_ = 0u;
     std::uint32_t arm7BiosProt_ = 0u;
     bool arm7BiosProtLocked_ = false;

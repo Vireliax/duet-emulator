@@ -29,8 +29,6 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import java.util.concurrent.ExecutorService
@@ -70,9 +68,6 @@ class MainActivity : Activity() {
     private lateinit var loaderStatus: TextView
     private lateinit var loaderMessage: TextView
     private lateinit var startButton: Button
-    private lateinit var firmwareRadio: RadioButton
-    private lateinit var directRadio: RadioButton
-    private lateinit var bootModeGroup: RadioGroup
     private lateinit var romLabel: TextView
     private lateinit var romFolderLabel: TextView
     private lateinit var firmwareLabel: TextView
@@ -228,7 +223,7 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(142, 164, 178))
         }
         loaderStatus = TextView(this).apply {
-            text = "Select a ROM, firmware, and BIOS files you own."
+            text = "Choose a Nintendo DS ROM to launch."
             textSize = 15f
             setTextColor(Color.rgb(201, 212, 220))
             setLineSpacing(0f, 1.25f)
@@ -240,7 +235,7 @@ class MainActivity : Activity() {
             textSize = 12f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             setTextColor(Color.rgb(142, 164, 178))
-            setPadding(0, dp(12), 0, dp(4))
+            setPadding(0, dp(12), 0, dp(6))
         }
 
         romLabel = assetLabel()
@@ -258,41 +253,8 @@ class MainActivity : Activity() {
         pickBios9Button = assetButton("Choose") { pickAsset(KIND_BIOS9, REQUEST_BIOS9) }
         pickKeyTableButton = assetButton("Choose") { pickAsset(KIND_KEYTABLE, REQUEST_KEYTABLE) }
 
-        val bootTitle = TextView(this).apply {
-            text = "BOOT MODE"
-            textSize = 12f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            setTextColor(Color.rgb(142, 164, 178))
-            setPadding(0, dp(16), 0, dp(4))
-        }
-        firmwareRadio = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = "Firmware boot"
-            textSize = 14f
-            setTextColor(Color.rgb(201, 212, 220))
-        }
-        directRadio = RadioButton(this).apply {
-            id = View.generateViewId()
-            text = "Direct boot"
-            textSize = 14f
-            setTextColor(Color.rgb(201, 212, 220))
-        }
-        bootModeGroup = RadioGroup(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(firmwareRadio)
-            addView(directRadio)
-        }
-        val savedDirect = prefs.getBoolean(PREF_BOOT_DIRECT, false)
-        if (savedDirect) directRadio.isChecked = true else firmwareRadio.isChecked = true
-        bootModeGroup.setOnCheckedChangeListener { _, _ ->
-            prefs.edit().putBoolean(PREF_BOOT_DIRECT, directRadio.isChecked).apply()
-            if (!emulatorActive && !operationInFlight && !loaderBusy) {
-                requestLoaderRefresh()
-            }
-        }
-
         startButton = Button(this).apply {
-            text = "Start emulation"
+            text = "Launch"
             textSize = 17f
             isAllCaps = false
             setOnClickListener { startEmulation() }
@@ -306,6 +268,9 @@ class MainActivity : Activity() {
         }
         val note = TextView(this).apply {
             text = "Duet does not include ROMs, firmware, BIOS files, or key tables. Use files you own. " +
+                "Firmware and BIOS files are optional: when omitted, Duet uses its generated default " +
+                "firmware settings image and the BSD-licensed FreeBIOS helper (ARM7/ARM9) for automatic " +
+                "direct boot. Selected firmware/BIOS files are used instead. " +
                 "Direct boot of KEY1-encrypted ROMs needs the 0x1048-byte key table. " +
                 "Files are opened read-only in place through Android's document picker, " +
                 "or from an optional ROM folder you choose."
@@ -324,16 +289,14 @@ class MainActivity : Activity() {
         column.addView(assetsTitle)
         column.addView(assetRow("ROM", romLabel, pickRomButton))
         column.addView(assetRow("ROM folder (optional)", romFolderLabel, pickRomFolderButton))
-        column.addView(assetRow("Firmware (256 KiB)", firmwareLabel, pickFirmwareButton))
-        column.addView(assetRow("ARM7 BIOS (16 KiB)", bios7Label, pickBios7Button))
-        column.addView(assetRow("ARM9 BIOS (4 KiB)", bios9Label, pickBios9Button))
+        column.addView(assetRow("Firmware (optional, 256 KiB)", firmwareLabel, pickFirmwareButton))
+        column.addView(assetRow("ARM7 BIOS (optional, 16 KiB)", bios7Label, pickBios7Button))
+        column.addView(assetRow("ARM9 BIOS (optional, 4 KiB)", bios9Label, pickBios9Button))
         column.addView(assetRow("Key table (optional, 4,168 bytes)", keyTableLabel, pickKeyTableButton))
-        column.addView(bootTitle)
-        column.addView(bootModeGroup)
         column.addView(startButton, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = dp(16) })
+        ).apply { topMargin = dp(20) })
         column.addView(loaderMessage)
         column.addView(note)
 
@@ -879,46 +842,56 @@ class MainActivity : Activity() {
 
     // --- Loader state --------------------------------------------------------
 
-    private fun currentBootModeFirmware(): Boolean = firmwareRadio.isChecked
-
     // Asks the ops worker to read native asset/boot state and post the result
-    // back to the UI thread, so loader checks never block the UI.
+    // back to the UI thread, so loader checks never block the UI. Android always
+    // uses the session's automatic boot path; there is no user-facing boot mode.
     private fun requestLoaderRefresh() {
         val executor = ops ?: return
         val handle = sessionHandle
         if (handle == 0L) return
-        val firmwareBoot = currentBootModeFirmware()
         executor.execute {
             val mask = nativeAssetMask(handle)
-            val check = nativeCheckBoot(handle, firmwareBoot)
+            val builtinMask = nativeBuiltinMask(handle)
+            val check = nativeCheckBoot(handle)
             val firmwareError = runCatching { nativeFirmwareErrorName(handle) }.getOrDefault("")
             mainHandler.post {
                 if (destroyed) return@post
-                applyLoaderState(mask, check, firmwareBoot, firmwareError)
+                applyLoaderState(mask, builtinMask, check, firmwareError)
             }
         }
     }
 
-    private fun applyLoaderState(mask: Int, check: Int, firmwareBoot: Boolean, firmwareError: String) {
+    private fun applyLoaderState(
+        mask: Int,
+        builtinMask: Int,
+        check: Int,
+        firmwareError: String,
+    ) {
         if (emulatorActive) return
         romLabel.text = assetLabelText(KIND_ROM, mask and ASSET_ROM != 0)
-        firmwareLabel.text = assetLabelText(KIND_FIRMWARE, mask and ASSET_FIRMWARE != 0)
-        bios7Label.text = assetLabelText(KIND_BIOS7, mask and ASSET_BIOS7 != 0)
-        bios9Label.text = assetLabelText(KIND_BIOS9, mask and ASSET_BIOS9 != 0)
+        firmwareLabel.text = if (builtinMask and BUILTIN_FIRMWARE != 0) {
+            "Built-in defaults (auto)"
+        } else {
+            assetLabelText(KIND_FIRMWARE, mask and ASSET_FIRMWARE != 0)
+        }
+        bios7Label.text = if (builtinMask and BUILTIN_BIOS7 != 0) {
+            "FreeBIOS helper (auto)"
+        } else {
+            assetLabelText(KIND_BIOS7, mask and ASSET_BIOS7 != 0)
+        }
+        bios9Label.text = if (builtinMask and BUILTIN_BIOS9 != 0) {
+            "FreeBIOS helper (auto)"
+        } else {
+            assetLabelText(KIND_BIOS9, mask and ASSET_BIOS9 != 0)
+        }
         keyTableLabel.text = assetLabelText(KIND_KEYTABLE, mask and ASSET_KEYTABLE != 0)
         loaderReady = check == 0
         when {
-            check == 0 -> {
-                loaderStatus.text = if (firmwareBoot) {
-                    "Ready for firmware boot."
-                } else {
-                    "Ready for direct boot."
-                }
-            }
+            check == 0 -> loaderStatus.text = "Ready to launch."
             check == SESSION_MISSING_ROM -> loaderStatus.text = "Select a valid Nintendo DS ROM."
             check == SESSION_MISSING_FIRMWARE -> loaderStatus.text = "Select a 256 KiB firmware image."
             check == SESSION_MISSING_BIOS -> loaderStatus.text =
-                "Firmware boot needs the ARM7 and ARM9 BIOS images."
+                "Select the ARM7 and ARM9 BIOS images."
             else -> {
                 val message = sessionErrorMessage(check)
                 loaderStatus.text = if (firmwareError.isNotEmpty() && firmwareError != "none") {
@@ -942,8 +915,6 @@ class MainActivity : Activity() {
         for (button in listOf(pickRomButton, pickRomFolderButton, pickFirmwareButton, pickBios7Button, pickBios9Button, pickKeyTableButton)) {
             button.isEnabled = enabled
         }
-        firmwareRadio.isEnabled = enabled
-        directRadio.isEnabled = enabled
         startButton.isEnabled = enabled && loaderReady
     }
 
@@ -954,13 +925,12 @@ class MainActivity : Activity() {
         val handle = sessionHandle
         if (handle == 0L) return
         val executor = ops ?: return
-        val firmwareBoot = currentBootModeFirmware()
         operationInFlight = true
         startButton.isEnabled = false
         updateLoaderControls()
-        loaderMessage.text = "Starting emulation\u2026"
+        loaderMessage.text = "Launching\u2026"
         executor.execute {
-            val check = nativeCheckBoot(handle, firmwareBoot)
+            val check = nativeCheckBoot(handle)
             if (check != 0) {
                 mainHandler.post {
                     if (destroyed) return@post
@@ -970,7 +940,7 @@ class MainActivity : Activity() {
                 }
                 return@execute
             }
-            val code = nativeStart(handle, firmwareBoot)
+            val code = nativeStart(handle)
             if (code != 0) {
                 val stage = runCatching { nativeBootStageName(handle) }.getOrDefault("idle")
                 val bootError = runCatching { nativeBootErrorName(handle) }.getOrDefault("none")
@@ -1563,11 +1533,13 @@ class MainActivity : Activity() {
             "invalid-boot-mode" -> "That boot mode is not supported."
             "missing-firmware" -> "Select a 256 KiB firmware image before starting."
             "missing-bios" ->
-                "Firmware boot needs both the ARM7 (16 KiB) and ARM9 (4 KiB) BIOS images."
+                "The ARM7 (16 KiB) and ARM9 (4 KiB) BIOS images are required."
             "missing-rom" -> "Select a Nintendo DS ROM before starting."
             "invalid-cartridge" -> "The selected ROM is not valid for booting."
             "boot-failed" -> "The emulator could not boot with these files."
             "thread-create-failed" -> "Could not start the emulation thread."
+            "firmware-boot-unsupported" ->
+                "Firmware boot requires user-supplied firmware and BIOS images; built-in helpers only support automatic direct boot."
             else -> "Operation failed: $name."
         }
     }
@@ -1582,8 +1554,9 @@ class MainActivity : Activity() {
     private external fun nativeLoadBios9(handle: Long, fd: Int): Int
     private external fun nativeLoadKeyTable(handle: Long, fd: Int): Int
     private external fun nativeAssetMask(handle: Long): Int
-    private external fun nativeCheckBoot(handle: Long, firmwareBoot: Boolean): Int
-    private external fun nativeStart(handle: Long, firmwareBoot: Boolean): Int
+    private external fun nativeBuiltinMask(handle: Long): Int
+    private external fun nativeCheckBoot(handle: Long): Int
+    private external fun nativeStart(handle: Long): Int
     private external fun nativePause(handle: Long): Int
     private external fun nativeResume(handle: Long): Int
     private external fun nativeStop(handle: Long): Int
@@ -1601,7 +1574,6 @@ class MainActivity : Activity() {
 
     private companion object {
         const val PREFS_NAME = "duet_loader"
-        const val PREF_BOOT_DIRECT = "boot_direct"
         const val REQUEST_ROM = 1001
         const val REQUEST_FIRMWARE = 1002
         const val REQUEST_BIOS7 = 1003
@@ -1626,6 +1598,11 @@ class MainActivity : Activity() {
         const val ASSET_BIOS7 = 4
         const val ASSET_BIOS9 = 8
         const val ASSET_KEYTABLE = 16
+
+        // Must match nativeBuiltinMask() in native/src/jni.cpp.
+        const val BUILTIN_FIRMWARE = 1
+        const val BUILTIN_BIOS7 = 2
+        const val BUILTIN_BIOS9 = 4
 
         // Must match SessionError in native/include/duet/system/session.h.
         const val SESSION_FIRMWARE_INVALID = 9

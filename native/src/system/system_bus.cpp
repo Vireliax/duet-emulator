@@ -209,6 +209,13 @@ void SystemBus::addGameCardRegisters(cart::GameCardController& gameCard) {
         }
         add(cart::GameCardController::kAuxSpiDataAddress, MmioWidth::Byte,
             owner, true, true, &readAuxSpiData, &writeAuxSpiData, &slot);
+        // AUXSPIDATA is an 8-bit register, but code may issue a 16-bit STRH
+        // to 0x040001A2 (the upper byte belongs to the unused 0x040001A3).
+        // Accept the halfword access so the low-byte transfer occurs and the
+        // write does not turn into an ARM7 data abort (seen in HeartGold's
+        // ARM7 code under FreeBIOS).
+        add(cart::GameCardController::kAuxSpiDataAddress, MmioWidth::Halfword,
+            owner, true, true, &readAuxSpiData, &writeAuxSpiData, &slot);
         add(cart::GameCardController::kRomCtrlAddress, MmioWidth::Word,
             owner, true, true, &readRomCtrl, &writeRomCtrl, &slot);
 

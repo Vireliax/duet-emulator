@@ -30,6 +30,10 @@ enum class BootMode : std::uint8_t {
     None,
     Firmware,
     Direct,
+    // Automatic boot selection used by the app and default session flow. It
+    // resolves to ROM-only Direct boot and fills missing firmware/BIOS assets
+    // with Duet's built-ins while preserving any user-supplied assets.
+    Auto,
 };
 
 enum class BootStage : std::uint8_t {
@@ -61,7 +65,8 @@ const char* bootStageName(BootStage stage) noexcept;
 const char* bootErrorName(BootError error) noexcept;
 
 // Owns the documented POSTFLG register (0x04000300) and orchestrates the two
-// supported DS boot paths:
+// low-level DS boot paths (BootMode::Auto is resolved by EmulatorSession to
+// Direct before calling bootDirect()):
 //
 //   * Firmware boot: requires a validated user firmware image and both user
 //     BIOS images, optionally accepts a mounted cartridge, resets the machine,
