@@ -28,7 +28,7 @@ All notable changes to Duet are documented here. The format follows [Keep a Chan
 ### Verification
 
 - All eight host suites pass on 2026-12-31: **91,326 checks, 0 failures** (CPU 28,630; memory 723; CPU-memory 25,000; audio 3,166; cart 5,505; system 20,878; boot 6,879; session 545).
-- The Android JNI/Kotlin changes are not locally compiled: this host has no Android SDK, no JDK 17, and no `local.properties` (only Java 8 and `gradlew.bat`); Android CI's `./gradlew :app:assembleDebug` (JDK 17/NDK 27) is the first compile check. No Android device/emulator run is available locally.
+- Android CI run `52983910047` on `feat/hardware-completion` (commit `5011c84`) passed both `cpu-tests` (all eight host suites) and `build-debug` (`./gradlew :app:assembleDebug`, JDK 17/NDK 27, APK uploaded). The JNI/Kotlin changes are not compiled locally (no Android SDK/JDK 17/`local.properties`), and no Android device/emulator run is available. A local outside-repository HeartGold validation re-run rendered the ESRB notice at frame 150 and the `GAME FREAK PRESENTS` intro from frame 600 through 900 under direct boot, with no title screen or gameplay; firmware boot still produced no display/audio.
 
 ## [0.2.0] - 2026-12-31
 
