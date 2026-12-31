@@ -29,7 +29,11 @@ public:
     static constexpr unsigned kSpiDevice = 2u;
     static constexpr std::uint32_t kExtKeyInAddress = 0x04000136u;
     static constexpr std::uint16_t kExtKeyInIdleValue = 0x007Fu;
+    static constexpr std::uint16_t kExtKeyInXMask = 0x0001u;
+    static constexpr std::uint16_t kExtKeyInYMask = 0x0002u;
+    static constexpr std::uint16_t kExtKeyInDebugMask = 0x0008u;
     static constexpr std::uint16_t kExtKeyInPenDownMask = 0x0040u;
+    static constexpr std::uint16_t kExtKeyInHingeMask = 0x0080u;
 
     Touchscreen() noexcept = default;
 
@@ -41,6 +45,20 @@ public:
     // derived from X); zero is treated as the minimum contact strength.
     void setTouch(bool active, std::uint16_t x, std::uint16_t y,
                   std::uint8_t pressure = 128u) noexcept;
+
+    // EXTKEYIN host inputs (independent from the GBA KEYINPUT buttons). X, Y
+    // and DEBUG are active-high host press flags; the register reports them
+    // active-low. Hinge closed sets bit 7 of EXTKEYIN.
+    void setXButton(bool pressed) noexcept { xPressed_ = pressed; }
+    void setYButton(bool pressed) noexcept { yPressed_ = pressed; }
+    void setDebugButton(bool pressed) noexcept { debugPressed_ = pressed; }
+    void setHingeClosed(bool closed) noexcept { hingeClosed_ = closed; }
+    void setExtraButtons(bool xPressed, bool yPressed, bool debugPressed,
+                         bool hingeClosed) noexcept;
+    bool xButtonPressed() const noexcept { return xPressed_; }
+    bool yButtonPressed() const noexcept { return yPressed_; }
+    bool debugButtonPressed() const noexcept { return debugPressed_; }
+    bool hingeClosed() const noexcept { return hingeClosed_; }
 
     bool touchActive() const noexcept { return active_; }
     std::uint16_t touchX() const noexcept { return x_; }
@@ -60,9 +78,8 @@ public:
     bool penDown() const noexcept;
 
     // EXTKEYIN (0x04000136, ARM7 read-only): bit 0 X button, bit 1 Y button,
-    // bit 2 set, bit 3 DEBUG released, bits 4-5 set, bit 6 pen down (0 =
-    // pressed or disabled), bit 7 hinge (0 = open). X/Y/debug are host-only
-    // buttons not modelled here, so they read released.
+    // bit 2 set, bit 3 DEBUG, bits 4-5 set, bit 6 pen down (0 = pressed or
+    // disabled), bit 7 hinge (0 = open, 1 = closed).
     std::uint16_t extKeyIn() const noexcept;
 
     std::uint8_t controlByte() const noexcept { return control_; }
@@ -75,6 +92,10 @@ private:
     std::uint16_t x_ = 0u;
     std::uint16_t y_ = 0u;
     std::uint8_t pressure_ = 128u;
+    bool xPressed_ = false;
+    bool yPressed_ = false;
+    bool debugPressed_ = false;
+    bool hingeClosed_ = false;
 
     bool selected_ = false;
     bool commandActive_ = false;

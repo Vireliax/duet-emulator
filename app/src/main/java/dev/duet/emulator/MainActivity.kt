@@ -105,6 +105,7 @@ class MainActivity : Activity() {
     private var inputEnabled = false
     private var touchButtonsMask = 0
     private var gamepadMask = 0
+    private var extraInputMask = 0
     private var lastFrameSequence = 0L
     private var frameCallbackScheduled = false
     private var restoreInFlight = false
@@ -998,6 +999,7 @@ class MainActivity : Activity() {
         inputEnabled = foreground
         touchButtonsMask = 0
         gamepadMask = 0
+        extraInputMask = 0
         lastFrameSequence = 0L
         loaderRoot.visibility = View.GONE
         emulatorRoot.visibility = View.VISIBLE
@@ -1176,17 +1178,23 @@ class MainActivity : Activity() {
 
     private fun pushButtons() {
         if (sessionHandle == 0L) return
-        val mask = if (inputEnabled && foreground && emulatorActive && !pausedByUser && !autoPaused) {
+        val active = inputEnabled && foreground && emulatorActive && !pausedByUser && !autoPaused
+        val mask = if (active) {
             (touchButtonsMask or gamepadMask) and KEY_MASK
         } else {
             0
         }
-        runOnOps { handle -> nativeSetButtons(handle, mask) }
+        val extra = if (active) extraInputMask and EXTRA_INPUT_MASK else 0
+        runOnOps { handle ->
+            nativeSetButtons(handle, mask)
+            nativeSetExtraInputs(handle, extra)
+        }
     }
 
     private fun clearAndReleaseInputs() {
         touchButtonsMask = 0
         gamepadMask = 0
+        extraInputMask = 0
         for (button in controlButtons) {
             button.isPressed = false
         }
@@ -1238,22 +1246,31 @@ class MainActivity : Activity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (!emulatorActive) return super.dispatchKeyEvent(event)
         val bit = keyBitForKeyCode(event.keyCode)
-        if (bit != 0) {
+        val extraBit = if (bit == 0) extraBitForKeyCode(event.keyCode) else 0
+        if (bit != 0 || extraBit != 0) {
             val down = event.action == KeyEvent.ACTION_DOWN
             val up = event.action == KeyEvent.ACTION_UP
             if (down || up) {
                 // Ignore auto-repeat downs; the button is already held.
                 if (down && event.repeatCount > 0) return true
-                if (down) {
-                    gamepadMask = gamepadMask or bit
+                if (bit != 0) {
+                    gamepadMask = if (down) gamepadMask or bit else gamepadMask and bit.inv()
                 } else {
-                    gamepadMask = gamepadMask and bit.inv()
+                    extraInputMask = if (down) extraInputMask or extraBit else extraInputMask and extraBit.inv()
                 }
                 pushButtons()
                 return true
             }
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    // Extra ARM7 EXTKEYIN host inputs (X, Y). These are not part of the GBA
+    // KEYINPUT mask; nativeSetExtraInputs forwards them to Touchscreen.
+    private fun extraBitForKeyCode(keyCode: Int): Int = when (keyCode) {
+        KeyEvent.KEYCODE_BUTTON_X -> EXTRA_INPUT_X
+        KeyEvent.KEYCODE_BUTTON_Y -> EXTRA_INPUT_Y
+        else -> 0
     }
 
     private fun keyBitForKeyCode(keyCode: Int): Int = when (keyCode) {
@@ -1379,6 +1396,7 @@ class MainActivity : Activity() {
         inputEnabled = false
         touchButtonsMask = 0
         gamepadMask = 0
+        extraInputMask = 0
         val executor = ops
         if (executor != null) {
             executor.execute {
@@ -1574,6 +1592,7 @@ class MainActivity : Activity() {
     private external fun nativeReadAudio(handle: Long, buffer: ShortArray, maxFrames: Int): Int
     private external fun nativeClearAudio(handle: Long)
     private external fun nativeSetButtons(handle: Long, pressedMask: Int)
+    private external fun nativeSetExtraInputs(handle: Long, mask: Int)
     private external fun nativeSetTouch(handle: Long, active: Boolean, x: Int, y: Int, pressure: Int)
     private external fun nativeReleaseInputs(handle: Long)
     private external fun nativeFirmwareErrorName(handle: Long): String
@@ -1630,6 +1649,10 @@ class MainActivity : Activity() {
         const val BUTTON_DOWN = 1 shl 7
         const val BUTTON_R = 1 shl 8
         const val BUTTON_L = 1 shl 9
+        // Must match EmulatorSession::kExtraInput* in session.h.
+        const val EXTRA_INPUT_MASK = 0x0F
+        const val EXTRA_INPUT_X = 1 shl 0
+        const val EXTRA_INPUT_Y = 1 shl 1
 
         // The core mixes one stereo sample every 1024 master cycles:
         // 33513982 / 1024 = 32728.498 Hz. 32728 Hz is the nearest integer

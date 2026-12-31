@@ -13,7 +13,7 @@ Duet treats performance as a product feature, but only measurable changes are ac
 
 ## Current status
 
-The core is still a correctness-first interpreter (Milestone 13): both ARM CPUs implement the exception model and ARM/Thumb instruction subsets, and the ARM9 implements the CP15/TCM/cache registers; the shared MMIO bus, timers, DMA, IPC, SPI, Game Card controller, display timing, Engine A 2D renderer, SPU, boot controller, and deterministic master-clock scheduler are all in place. There is still no JIT, no 3D renderer, and no per-scanline rasterization, and no benchmark tool emits the JSON Lines record below yet, so the format is a target rather than an implemented feature. Any later interpreter optimization or JIT backend must pass the same instruction tests and conformance scenes as this reference path.
+The core is still a correctness-first interpreter (Milestone 13 plus uncommitted hardware-completion work on `feat/hardware-completion`): both ARM CPUs implement the exception model and ARM/Thumb instruction subsets, and the ARM9 implements the CP15/TCM/cache registers; the shared MMIO bus, timers, DMA, IPC, SPI (with Powerman, firmware flash, and TSC2046), Game Card controller with EEPROM/FRAM/FLASH save chips, host-only `EXTKEYIN` inputs, RTC alarms and IRQ 7, display timing, Engine A 2D renderer, SPU, boot controller, and deterministic master-clock scheduler are all in place. There is still no JIT, no 3D renderer, no display capture, no per-scanline rasterization, and no host save-persistence wiring, and no benchmark tool emits the JSON Lines record below yet, so the format is a target rather than an implemented feature. Any later interpreter optimization or JIT backend must pass the same instruction tests and conformance scenes as this reference path.
 
 ### Synthetic host baseline (Milestone 13, reference only)
 
@@ -24,7 +24,7 @@ On 2026-12-30, a temporary standalone benchmark linked against the Milestone 13 
 | `cpu_loop_display_off` | 600 | 63.375 s | 5,303,574 | 9.47 | 0.16x | 105.625 |
 | `cpu_loop_2d_4bg_both_engines` | 180 | 21.484 s | 4,693,456 | 8.38 | 0.14x | 119.356 |
 
-These are synthetic, single-run, wall-clock numbers from an unoptimized `-O1` build: they show the current host interpreter/software-renderer order of magnitude (well below real-time) and are **not** real-game performance, an Android measurement, or a benchmark record. They are recorded only so future optimization work has a baseline to beat; frame-time percentiles, Android device classes, thermal data, and audio health have not been measured yet.
+These are synthetic, single-run, wall-clock numbers from an unoptimized `-O1` build taken before the hardware-completion additions (save chips, Powerman, RTC alarms/IRQ 7, and extra-input plumbing, which add a small amount of per-cycle work): they show the interpreter/software-renderer order of magnitude (well below real-time) and are **not** real-game performance, an Android measurement, or a benchmark record. Re-measure after the hardware-completion branch lands before treating them as the current baseline. They are recorded only so future optimization work has a baseline to beat; frame-time percentiles, Android device classes, thermal data, and audio health have not been measured yet.
 
 ## Metrics
 

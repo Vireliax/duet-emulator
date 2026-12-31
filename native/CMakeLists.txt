@@ -57,6 +57,7 @@ target_compile_options(duet_audio PRIVATE -Wall -Wextra -Wpedantic)
 # Platform-neutral Game Card controller, cartridge/ROM view and backup
 # transport hook. No Android, JNI, OS, or system-layer dependencies.
 add_library(duet_cart STATIC
+    src/cart/backup_chip.cpp
     src/cart/cartridge.cpp
     src/cart/game_card.cpp
 )
@@ -86,6 +87,7 @@ add_library(duet_system STATIC
     src/system/rtc.cpp
     src/system/machine.cpp
     src/system/mmio_bus.cpp
+    src/system/powerman.cpp
     src/system/session.cpp
     src/system/spi.cpp
     src/system/boot.cpp

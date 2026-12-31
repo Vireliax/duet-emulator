@@ -7,6 +7,10 @@ void Touchscreen::reset() noexcept {
     x_ = 0u;
     y_ = 0u;
     pressure_ = 128u;
+    xPressed_ = false;
+    yPressed_ = false;
+    debugPressed_ = false;
+    hingeClosed_ = false;
     selected_ = false;
     commandActive_ = false;
     control_ = 0u;
@@ -119,6 +123,15 @@ std::uint8_t Touchscreen::transfer(std::uint8_t out) noexcept {
     return reply;
 }
 
+void Touchscreen::setExtraButtons(bool xPressed, bool yPressed,
+                                  bool debugPressed,
+                                  bool hingeClosed) noexcept {
+    xPressed_ = xPressed;
+    yPressed_ = yPressed;
+    debugPressed_ = debugPressed;
+    hingeClosed_ = hingeClosed;
+}
+
 bool Touchscreen::penDown() const noexcept {
     if (!active_) {
         return false;
@@ -129,8 +142,20 @@ bool Touchscreen::penDown() const noexcept {
 
 std::uint16_t Touchscreen::extKeyIn() const noexcept {
     std::uint16_t value = kExtKeyInIdleValue;
+    if (xPressed_) {
+        value = static_cast<std::uint16_t>(value & ~kExtKeyInXMask);
+    }
+    if (yPressed_) {
+        value = static_cast<std::uint16_t>(value & ~kExtKeyInYMask);
+    }
+    if (debugPressed_) {
+        value = static_cast<std::uint16_t>(value & ~kExtKeyInDebugMask);
+    }
     if (penDown()) {
         value = static_cast<std::uint16_t>(value & ~kExtKeyInPenDownMask);
+    }
+    if (hingeClosed_) {
+        value = static_cast<std::uint16_t>(value | kExtKeyInHingeMask);
     }
     return value;
 }

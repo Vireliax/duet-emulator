@@ -8,6 +8,7 @@
 #include <limits>
 #include <vector>
 
+#include "duet/cart/backup_chip.h"
 #include "duet/cart/cartridge.h"
 #include "key1_fixture.h"
 #include "test_support.h"
@@ -15,7 +16,11 @@
 namespace {
 
 using duet::cart::BackupMemory;
+using duet::cart::BackupStorage;
 using duet::cart::Cartridge;
+using duet::cart::EepromBackupMemory;
+using duet::cart::FlashBackupMemory;
+using duet::cart::FramBackupMemory;
 using duet::cart::GameCardController;
 using duet::cart::RomImage;
 using namespace duet::test::key1;
@@ -1835,6 +1840,542 @@ void testMountUnmountResetSemantics() {
     DUET_CHECK(h.gc.cartridge() == nullptr);
 }
 
+class MemoryBackupStorage final : public BackupStorage {
+public:
+    std::vector<std::uint8_t> bytes;
+    int reads = 0;
+    int writes = 0;
+    bool failRead = false;
+    bool failWrite = false;
+
+    bool read(std::uint8_t* destination, std::size_t size) noexcept override {
+        ++reads;
+        if (failRead || destination == nullptr || bytes.size() != size) {
+            return false;
+        }
+        std::memcpy(destination, bytes.data(), size);
+        return true;
+    }
+
+    bool write(const std::uint8_t* source, std::size_t size) noexcept override {
+        ++writes;
+        if (failWrite || source == nullptr) {
+            return false;
+        }
+        bytes.assign(source, source + size);
+        return true;
+    }
+};
+
+class BackupCartridge final : public Cartridge {
+public:
+    std::vector<std::uint8_t> rom;
+    BackupMemory* chip = nullptr;
+
+    std::uint32_t size() const noexcept override {
+        return static_cast<std::uint32_t>(rom.size());
+    }
+    std::uint8_t readByte(std::uint32_t offset) const noexcept override {
+        return offset < rom.size() ? rom[offset] : 0xFFu;
+    }
+    std::uint32_t chipId() const noexcept override {
+        if (rom.size() < 0x64u) {
+            return 0xFFFFFFFFu;
+        }
+        return romWord(rom, 0x60u);
+    }
+    BackupMemory* backupMemory() noexcept override { return chip; }
+};
+
+template <typename Chip>
+void chipSend(Chip& chip, std::initializer_list<std::uint8_t> bytes) {
+    chip.setChipSelect(true);
+    for (std::uint8_t byte : bytes) {
+        (void)chip.transfer(byte);
+    }
+    chip.setChipSelect(false);
+}
+
+template <typename Chip>
+std::vector<std::uint8_t> chipExchange(Chip& chip,
+                                       std::initializer_list<std::uint8_t> bytes) {
+    chip.setChipSelect(true);
+    std::vector<std::uint8_t> response;
+    for (std::uint8_t byte : bytes) {
+        response.push_back(chip.transfer(byte));
+    }
+    chip.setChipSelect(false);
+    return response;
+}
+
+void testSaveChipsEeprom() {
+    // Default page sizes and addressing by documented EEPROM capacity.
+    EepromBackupMemory default512(512u);
+    EepromBackupMemory default8k(8192u);
+    EepromBackupMemory default32k(32768u);
+    EepromBackupMemory default64k(65536u);
+    EepromBackupMemory default128k(131072u);
+    DUET_CHECK(default512.pageSize() == 16u && default512.addressBytes() == 0u);
+    DUET_CHECK(default8k.pageSize() == 32u && default8k.addressBytes() == 2u);
+    DUET_CHECK(default32k.pageSize() == 64u && default32k.addressBytes() == 2u);
+    DUET_CHECK(default64k.pageSize() == 128u && default64k.addressBytes() == 2u);
+    DUET_CHECK(default128k.pageSize() == 128u && default128k.addressBytes() == 3u);
+
+    EepromBackupMemory chip(512u, 16u);
+    chip.tick(0u);
+    DUET_CHECK(chip.sizeBytes() == 512u);
+    DUET_CHECK(chip.pageSize() == 16u);
+    DUET_CHECK(chip.addressBytes() == 0u);
+    DUET_CHECK(chip.usesNineBitAddress());
+    DUET_CHECK(chip.transfer(0x05u) == 0xFFu);  // deselected HIGH-Z
+
+    auto response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response.size() == 2u && response[1] == 0xF0u);
+    response = chipExchange(chip, {0x9Fu, 0xFFu, 0xFFu});
+    DUET_CHECK(response[1] == 0xFFu && response[2] == 0xFFu);
+
+    chipSend(chip, {0x06u});
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0xF2u);  // WEL set
+    chipSend(chip, {0x04u});
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0xF0u);
+
+    // 8+1-bit WRHI/address 0x100, two-byte page write and busy polling.
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x0Au, 0x00u, 0x12u, 0x34u});
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0xF1u);  // WIP set, WEL cleared
+    chip.tick(1000u);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0xF1u);
+    chip.tick(EepromBackupMemory::kWriteCycleMasterCycles);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0xF0u);
+    response = chipExchange(chip, {0x0Bu, 0x00u, 0xFFu, 0xFFu});
+    DUET_CHECK(response[2] == 0x12u && response[3] == 0x34u);
+    response = chipExchange(chip, {0x03u, 0x00u, 0xFFu});
+    DUET_CHECK(response[2] == 0xFFu);
+
+    // Low-half write wraps within the 16-byte page.
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x0Fu, 0xAAu, 0xBBu});
+    chip.tick(2u * EepromBackupMemory::kWriteCycleMasterCycles);
+    response = chipExchange(chip, {0x03u, 0x0Fu, 0xFFu, 0xFFu});
+    DUET_CHECK(response[2] == 0xAAu && response[3] == 0xFFu);
+    response = chipExchange(chip, {0x03u, 0x00u, 0xFFu});
+    DUET_CHECK(response[2] == 0xBBu);
+
+    // WRSR sets WP bits and upper-quarter protection; bit 7 is fixed in 0.5K.
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x01u, 0x84u});
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0xF5u);  // WIP + WP=1, upper bits stay ones
+    chip.tick(3u * EepromBackupMemory::kWriteCycleMasterCycles);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x0Au, 0x80u, 0x55u});  // upper quarter (0x180)
+    chip.tick(4u * EepromBackupMemory::kWriteCycleMasterCycles);
+    response = chipExchange(chip, {0x0Bu, 0x80u, 0xFFu});
+    DUET_CHECK(response[2] == 0xFFu);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x01u, 0x00u});
+    chip.tick(5u * EepromBackupMemory::kWriteCycleMasterCycles);
+
+    // CS abort mid-address leaves data, WEL and busy state untouched.
+    chipSend(chip, {0x06u});
+    chip.setChipSelect(true);
+    (void)chip.transfer(0x02u);
+    (void)chip.transfer(0x20u);
+    chip.setChipSelect(false);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0xF2u);  // WEL still set, no busy cycle
+    chip.reset();
+    chip.tick(6u * EepromBackupMemory::kWriteCycleMasterCycles);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0xF0u);
+    response = chipExchange(chip, {0x0Bu, 0x00u, 0xFFu});
+    DUET_CHECK(response[2] == 0x12u);  // reset preserves data
+
+    // WRSR WP bits survive reset and keep protecting the array.
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x01u, 0x0Cu});  // WP=3 (all)
+    chip.reset();
+    chip.tick(6u * EepromBackupMemory::kWriteCycleMasterCycles);  // re-base tick clock
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0xFCu);  // WP=3 + fixed upper nibble, WIP/WEL clear
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x66u});
+    chip.tick(7u * EepromBackupMemory::kWriteCycleMasterCycles);
+    response = chipExchange(chip, {0x03u, 0x00u, 0xFFu});
+    DUET_CHECK(response[2] == 0xBBu);  // write still blocked after reset
+
+    EepromBackupMemory storageChip(8192u, 32u);
+    storageChip.tick(0u);
+    MemoryBackupStorage storage;
+    storage.bytes.assign(8192u, 0xFFu);
+    DUET_CHECK(storageChip.attachStorage(&storage));
+    DUET_CHECK(storageChip.hasStorage());
+    chipSend(storageChip, {0x06u});
+    chipSend(storageChip, {0x02u, 0x01u, 0x23u, 0x5Au});
+    DUET_CHECK(storage.writes == 1);
+    DUET_CHECK(storage.bytes.size() == 8192u && storage.bytes[0x123u] == 0x5Au);
+    DUET_CHECK(storageChip.lastStorageWriteOk());
+    std::vector<std::uint8_t> saved(8192u, 0u);
+    DUET_CHECK(storageChip.snapshot(saved.data(), saved.size()));
+    DUET_CHECK(saved[0x123u] == 0x5Au);
+    storageChip.tick(EepromBackupMemory::kWriteCycleMasterCycles);
+
+    EepromBackupMemory restored(8192u, 32u);
+    restored.tick(0u);
+    DUET_CHECK(restored.attachStorage(&storage));
+    response = chipExchange(restored, {0x03u, 0x01u, 0x23u, 0xFFu});
+    DUET_CHECK(response[3] == 0x5Au);
+
+    MemoryBackupStorage wrongSize;
+    wrongSize.bytes.assign(16u, 0x00u);
+    EepromBackupMemory untouched(8192u, 32u);
+    untouched.tick(0u);
+    DUET_CHECK(!untouched.attachStorage(&wrongSize));
+    DUET_CHECK(untouched.data()[0] == 0xFFu);
+
+    storage.failWrite = true;
+    chipSend(storageChip, {0x06u});
+    chipSend(storageChip, {0x02u, 0x01u, 0x24u, 0x77u});
+    DUET_CHECK(!storageChip.lastStorageWriteOk());
+    chipSend(storageChip, {0x04u});
+
+    // SRWD is stored, read back, and survives reset; it is not hardening.
+    storage.failWrite = false;
+    storageChip.tick(2u * EepromBackupMemory::kWriteCycleMasterCycles);
+    chipSend(storageChip, {0x06u});
+    chipSend(storageChip, {0x01u, 0x8Cu});  // SRWD + WP=3
+    storageChip.reset();
+    storageChip.tick(2u * EepromBackupMemory::kWriteCycleMasterCycles);  // re-base
+    response = chipExchange(storageChip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x8Cu);  // SRWD/WP survive reset
+    chipSend(storageChip, {0x06u});
+    chipSend(storageChip, {0x01u, 0x80u});  // SRWD only, WP=0
+    storageChip.tick(3u * EepromBackupMemory::kWriteCycleMasterCycles);
+    response = chipExchange(storageChip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x80u);
+    chipSend(storageChip, {0x06u});
+    chipSend(storageChip, {0x02u, 0x01u, 0x25u, 0xABu});
+    DUET_CHECK(storageChip.data()[0x125u] == 0xABu);  // SRWD does not block writes
+}
+
+void testSaveChipsFram() {
+    FramBackupMemory chip(32768u);
+    chip.tick(0u);
+    DUET_CHECK(chip.sizeBytes() == 32768u);
+    auto response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+
+    chipSend(chip, {0x02u, 0x00u, 0x10u, 0x99u});
+    response = chipExchange(chip, {0x03u, 0x00u, 0x10u, 0xFFu});
+    DUET_CHECK(response[3] == 0xFFu);  // write ignored without WEL
+
+    chipSend(chip, {0x06u});
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x02u);
+    chipSend(chip, {0x02u, 0x00u, 0x1Fu, 0x11u, 0x22u, 0x33u});
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);  // FRAM never sets WIP; WEL cleared
+    response = chipExchange(chip, {0x03u, 0x00u, 0x1Fu, 0xFFu, 0xFFu, 0xFFu});
+    DUET_CHECK(response[3] == 0x11u && response[4] == 0x22u &&
+               response[5] == 0x33u);  // no page limit across 0x1F/0x20/0x21
+
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x01u, 0x0Cu});  // WP=3 (all)
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x0Cu);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x40u, 0x44u});
+    response = chipExchange(chip, {0x03u, 0x00u, 0x40u, 0xFFu});
+    DUET_CHECK(response[3] == 0xFFu);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x01u, 0x00u});
+
+    // WP/SRWD status bits survive reset and keep protecting the array.
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x01u, 0x8Cu});  // SRWD + WP=3
+    chip.reset();
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x8Cu);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x41u, 0x55u});
+    response = chipExchange(chip, {0x03u, 0x00u, 0x41u, 0xFFu});
+    DUET_CHECK(response[3] == 0xFFu);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x01u, 0x80u});  // SRWD only, WP=0
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x42u, 0x66u});
+    response = chipExchange(chip, {0x03u, 0x00u, 0x42u, 0xFFu});
+    DUET_CHECK(response[3] == 0x66u);  // SRWD does not block writes
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x80u);
+
+    MemoryBackupStorage storage;
+    storage.bytes.assign(32768u, 0xFFu);
+    FramBackupMemory stored(32768u);
+    stored.tick(0u);
+    DUET_CHECK(stored.attachStorage(&storage));
+    chipSend(stored, {0x06u});
+    chipSend(stored, {0x02u, 0x7Fu, 0xFEu, 0xABu, 0xCDu});
+    DUET_CHECK(storage.bytes[0x7FFEu] == 0xABu &&
+               storage.bytes[0x7FFFu] == 0xCDu);
+    DUET_CHECK(stored.snapshot(nullptr, 0u) == false);
+}
+
+void testSaveChipsFlash() {
+    FlashBackupMemory chip(256u * 1024u);
+    chip.tick(0u);
+    DUET_CHECK(chip.sizeBytes() == 0x40000u);
+    DUET_CHECK(chip.pageSize() == 0x100u);
+    DUET_CHECK(chip.sectorSize() == 0x10000u);
+
+    auto response = chipExchange(chip, {0x9Fu, 0xFFu, 0xFFu, 0xFFu, 0xFFu});
+    DUET_CHECK(response[1] == 0x20u && response[2] == 0x40u &&
+               response[3] == 0x12u && response[4] == 0xFFu);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+
+    // Without WREN, page program and erase are ignored.
+    chipSend(chip, {0x02u, 0x00u, 0x00u, 0x10u, 0x12u});
+    response = chipExchange(chip, {0x03u, 0x00u, 0x00u, 0x10u, 0xFFu});
+    DUET_CHECK(response[4] == 0xFFu);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+
+    // Page write, WIP/WEL status and timeout, then read back.
+    chipSend(chip, {0x06u});
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x02u);
+    chipSend(chip, {0x0Au, 0x00u, 0x00u, 0x10u, 0xAAu, 0x55u});
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x01u);
+    chip.tick(1000u);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x01u);
+    chip.tick(FlashBackupMemory::kPageWriteCycles + 1000u);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+    response = chipExchange(chip, {0x03u, 0x00u, 0x00u, 0x10u, 0xFFu, 0xFFu});
+    DUET_CHECK(response[4] == 0xAAu && response[5] == 0x55u);
+
+    // Page write wraps at the 256-byte page boundary.
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x0Au, 0x00u, 0x00u, 0xFFu, 0x77u, 0x88u});
+    chip.tick(3u * FlashBackupMemory::kPageWriteCycles);
+    response = chipExchange(chip, {0x03u, 0x00u, 0x00u, 0xFFu, 0xFFu, 0xFFu});
+    DUET_CHECK(response[4] == 0x77u);
+    response = chipExchange(chip, {0x03u, 0x00u, 0x00u, 0x00u, 0xFFu});
+    DUET_CHECK(response[4] == 0x88u);
+
+    // Page program only clears bits (1 -> 0).
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x00u, 0x30u, 0xF0u, 0x0Fu});
+    chip.tick(4u * FlashBackupMemory::kPageWriteCycles);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x00u, 0x30u, 0x0Fu, 0xF0u});
+    chip.tick(5u * FlashBackupMemory::kPageWriteCycles);
+    response = chipExchange(chip, {0x03u, 0x00u, 0x00u, 0x30u, 0xFFu, 0xFFu});
+    DUET_CHECK(response[4] == 0x00u && response[5] == 0x00u);
+
+    // Fast read consumes one dummy byte before data. The wrapping page
+    // write erased the page first, so read the byte it wrote at 0x00.
+    response = chipExchange(chip, {0x0Bu, 0x00u, 0x00u, 0x00u, 0x00u, 0xFFu});
+    DUET_CHECK(response[5] == 0x88u);
+
+    // Page erase clears one 256-byte page and clears WEL.
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0xDBu, 0x00u, 0x00u, 0x10u});
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x01u);
+    chip.tick(5u * FlashBackupMemory::kPageWriteCycles +
+              6u * FlashBackupMemory::kPageEraseCycles);
+    response = chipExchange(chip, {0x03u, 0x00u, 0x00u, 0x10u, 0xFFu});
+    DUET_CHECK(response[4] == 0xFFu);
+
+    // 0A erases the whole addressed page before writing: untouched bytes in
+    // the page become 0xFF while adjacent pages are preserved.
+    const std::uint64_t step = FlashBackupMemory::kSectorEraseCycles / 2u;
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x03u, 0xFFu, 0x77u});
+    chip.tick(FlashBackupMemory::kSectorEraseCycles);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x05u, 0x00u, 0x88u});
+    chip.tick(FlashBackupMemory::kSectorEraseCycles + step);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x04u, 0x10u, 0x11u});
+    chip.tick(2u * FlashBackupMemory::kSectorEraseCycles);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x04u, 0x20u, 0x22u});
+    chip.tick(2u * FlashBackupMemory::kSectorEraseCycles + step);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x02u, 0x00u, 0x04u, 0xFFu, 0x33u});
+    chip.tick(3u * FlashBackupMemory::kSectorEraseCycles);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x0Au, 0x00u, 0x04u, 0x00u, 0x5Au});
+    chip.tick(3u * FlashBackupMemory::kSectorEraseCycles + step);
+    DUET_CHECK(chip.data()[0x3FFu] == 0x77u);
+    DUET_CHECK(chip.data()[0x400u] == 0x5Au);
+    DUET_CHECK(chip.data()[0x410u] == 0xFFu);
+    DUET_CHECK(chip.data()[0x420u] == 0xFFu);
+    DUET_CHECK(chip.data()[0x4FFu] == 0xFFu);
+    DUET_CHECK(chip.data()[0x500u] == 0x88u);
+
+    // 0A with no data bytes leaves the page unchanged and asserts no WIP.
+    chipSend(chip, {0x06u});
+    chip.setChipSelect(true);
+    (void)chip.transfer(0x0Au);
+    (void)chip.transfer(0x00u);
+    (void)chip.transfer(0x04u);
+    (void)chip.transfer(0x00u);
+    chip.setChipSelect(false);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK((response[1] & 0x01u) == 0u);
+    DUET_CHECK(chip.data()[0x400u] == 0x5Au);
+    DUET_CHECK(chip.data()[0x410u] == 0xFFu);
+    chipSend(chip, {0x04u});
+    chip.tick(4u * FlashBackupMemory::kSectorEraseCycles);
+
+    // Sector erase clears 64 KiB but preserves the next sector.
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x0Au, 0x01u, 0x23u, 0x44u, 0x11u, 0x22u});
+    chip.tick(7u * FlashBackupMemory::kSectorEraseCycles);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0x0Au, 0x02u, 0x00u, 0x00u, 0xA5u});
+    chip.tick(8u * FlashBackupMemory::kSectorEraseCycles);
+    DUET_CHECK(chip.data()[0x12345u] == 0x22u);
+    DUET_CHECK(chip.data()[0x20000u] == 0xA5u);
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0xD8u, 0x01u, 0x23u, 0x00u});
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x01u);
+    chip.tick(9u * FlashBackupMemory::kSectorEraseCycles);
+    DUET_CHECK(chip.data()[0x12345u] == 0xFFu);
+    DUET_CHECK(chip.data()[0x20000u] == 0xA5u);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+
+    // CS abort before data leaves memory and busy state untouched.
+    chipSend(chip, {0x06u});
+    chip.setChipSelect(true);
+    (void)chip.transfer(0x02u);
+    (void)chip.transfer(0x00u);
+    (void)chip.transfer(0x00u);
+    (void)chip.transfer(0x40u);
+    chip.setChipSelect(false);
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x02u);
+    DUET_CHECK(chip.data()[0x40u] == 0xFFu);
+    chipSend(chip, {0x04u});
+
+    // Optional 00h prefix for shared SPI/IR carts.
+    response = chipExchange(chip, {0x00u, 0x9Fu, 0xFFu});
+    DUET_CHECK(response[2] == 0x20u);
+
+    // Deep power-down ignores commands except release (ABh).
+    chipSend(chip, {0xB9u});
+    DUET_CHECK(chip.deepPowerDown());
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0xFFu);
+    chipSend(chip, {0xABu});
+    DUET_CHECK(!chip.deepPowerDown());
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+
+    // Reset preserves data, clears transient WEL/deep-power state.
+    chipSend(chip, {0x06u});
+    chipSend(chip, {0xB9u});
+    chip.reset();
+    chip.tick(10u * FlashBackupMemory::kSectorEraseCycles);
+    DUET_CHECK(!chip.deepPowerDown());
+    response = chipExchange(chip, {0x05u, 0xFFu});
+    DUET_CHECK(response[1] == 0x00u);
+    DUET_CHECK(chip.data()[0x20000u] == 0xA5u);
+
+    MemoryBackupStorage storage;
+    storage.bytes.assign(256u * 1024u, 0xFFu);
+    FlashBackupMemory stored(256u * 1024u);
+    stored.tick(0u);
+    DUET_CHECK(stored.attachStorage(&storage));
+    chipSend(stored, {0x06u});
+    chipSend(stored, {0x02u, 0x00u, 0x00u, 0x50u, 0x5Au});
+    DUET_CHECK(storage.bytes[0x50u] == 0x5Au);
+    FlashBackupMemory loaded(256u * 1024u);
+    loaded.tick(0u);
+    DUET_CHECK(loaded.attachStorage(&storage));
+    DUET_CHECK(loaded.data()[0x50u] == 0x5Au);
+}
+
+void testSaveChipsThroughAuxSpi() {
+    EepromBackupMemory chip(8192u, 32u);
+    chip.tick(0u);
+    MemoryBackupStorage storage;
+    storage.bytes.assign(8192u, 0xFFu);
+    DUET_CHECK(chip.attachStorage(&storage));
+
+    BackupCartridge cartridge;
+    fillSyntheticRom(cartridge.rom);
+    cartridge.chip = &chip;
+    GameCardController gc;
+    gc.tick(0u);
+    gc.mount(&cartridge);
+    std::uint64_t now = 0u;
+
+    auto beginTransaction = [&]() {
+        gc.writeAuxSpiCnt(0u, 0xA040u);  // enable, SPI mode, CS hold, baud 0
+    };
+    auto transferByte = [&](std::uint8_t out) -> std::uint8_t {
+        gc.writeAuxSpiData(0u, out);
+        for (unsigned cycle = 0u; cycle < 64u; ++cycle) {
+            gc.tick(++now);
+        }
+        return gc.readAuxSpiData(0u);
+    };
+    auto endTransaction = [&]() {
+        gc.writeAuxSpiCnt(0u, 0xA000u);  // clear hold -> deselect
+    };
+
+    beginTransaction();
+    (void)transferByte(0x06u);  // WREN
+    endTransaction();
+    beginTransaction();
+    (void)transferByte(0x02u);
+    (void)transferByte(0x05u);
+    (void)transferByte(0x00u);
+    (void)transferByte(0xC3u);
+    (void)transferByte(0x3Cu);
+    endTransaction();
+    DUET_CHECK(storage.bytes[0x500u] == 0xC3u);
+    DUET_CHECK(storage.bytes[0x501u] == 0x3Cu);
+    DUET_CHECK(storage.writes == 1);
+
+    gc.tick(now += EepromBackupMemory::kWriteCycleMasterCycles + 64u);
+    beginTransaction();
+    (void)transferByte(0x03u);
+    (void)transferByte(0x05u);
+    (void)transferByte(0x00u);
+    const std::uint8_t value = transferByte(0xFFu);
+    const std::uint8_t next = transferByte(0xFFu);
+    endTransaction();
+    DUET_CHECK(value == 0xC3u && next == 0x3Cu);
+
+    // Reset through the controller keeps save data and deselects the chip.
+    gc.reset();
+    DUET_CHECK(gc.readAuxSpiCnt(0u) == 0u);
+    DUET_CHECK(chip.data()[0x500u] == 0xC3u);
+    gc.mount(&cartridge);
+    gc.tick(now += 1u);
+    beginTransaction();
+    (void)transferByte(0x03u);
+    (void)transferByte(0x05u);
+    (void)transferByte(0x00u);
+    DUET_CHECK(transferByte(0xFFu) == 0xC3u);
+    endTransaction();
+}
+
 }  // namespace
 
 int main() {
@@ -1853,6 +2394,10 @@ int main() {
     testInterruptsAndOwnership();
     testSpiTransport();
     testMountUnmountResetSemantics();
+    testSaveChipsEeprom();
+    testSaveChipsFram();
+    testSaveChipsFlash();
+    testSaveChipsThroughAuxSpi();
 
     std::printf("duet_cart_tests: %d checks, %d failures\n",
                 duet::test::checks, duet::test::failures);

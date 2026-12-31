@@ -167,6 +167,15 @@ public:
     // it does not affect the X/Y coordinates or pen-down state.
     void setTouch(bool active, std::uint16_t x, std::uint16_t y,
                   std::uint8_t pressure = 128u) noexcept;
+    // Extra ARM7 EXTKEYIN inputs carried as a bit mask (see kExtraInput*).
+    // Bits are host flags: bit 0 X pressed, bit 1 Y pressed, bit 2 DEBUG
+    // pressed, bit 3 hinge closed. Applied by the worker at a slice boundary.
+    static constexpr std::uint8_t kExtraInputX = 1u << 0u;
+    static constexpr std::uint8_t kExtraInputY = 1u << 1u;
+    static constexpr std::uint8_t kExtraInputDebug = 1u << 2u;
+    static constexpr std::uint8_t kExtraInputHingeClosed = 1u << 3u;
+    static constexpr std::uint8_t kExtraInputMask = 0x0Fu;
+    void setExtraInputs(std::uint8_t mask) noexcept;
     void releaseInputs() noexcept;
 
     // Applied input state observed by the worker (test/diagnostic helpers).
@@ -175,6 +184,7 @@ public:
     std::uint16_t touchX() const noexcept;
     std::uint16_t touchY() const noexcept;
     std::uint8_t touchPressure() const noexcept;
+    std::uint8_t extraInputs() const noexcept;
 
 private:
     struct Impl;

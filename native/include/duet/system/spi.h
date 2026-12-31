@@ -3,12 +3,14 @@
 #include <cstdint>
 
 #include "duet/firmware/firmware.h"
+#include "duet/system/powerman.h"
 #include "duet/system/touchscreen.h"
 
 namespace duet::system {
 
-// Original DS SPI host (ARM7 only) exposing the user-supplied firmware flash
-// (device 1) and the TSC2046-compatible touchscreen controller (device 2).
+// Original DS SPI host (ARM7 only) exposing the power-management device
+// (device 0), the user-supplied firmware flash (device 1) and the
+// TSC2046-compatible touchscreen controller (device 2).
 //
 // Registers:
 //   0x040001C0 SPICNT   16-bit, write mask 0xCF03 (bit 7 is live busy)
@@ -30,6 +32,7 @@ public:
     static constexpr std::uint16_t kSpiCntWriteMask = 0xCF03u;
     static constexpr std::uint16_t kSpiCntBusy = 0x0080u;
     static constexpr std::uint16_t kSpiCntEnable = 0x8000u;
+    static constexpr unsigned kPowermanDevice = Powerman::kSpiDevice;
     static constexpr unsigned kFirmwareDevice = 1u;
     static constexpr unsigned kTouchscreenDevice = Touchscreen::kSpiDevice;
     static constexpr unsigned kIrqBit = 23u;
@@ -41,6 +44,11 @@ public:
     SpiController& operator=(const SpiController&) = delete;
     SpiController(SpiController&&) = delete;
     SpiController& operator=(SpiController&&) = delete;
+
+    // Non-owning pointer. Attaching releases any chip select held on the
+    // previously attached powerman device but does not alter its registers.
+    void attachPowerman(Powerman* powerman) noexcept;
+    Powerman* powerman() const noexcept { return powerman_; }
 
     // Non-owning pointer. Attaching releases any chip select held on the
     // previously attached firmware but does not alter either flash image.
@@ -71,13 +79,16 @@ public:
 
     bool busy() const noexcept { return busy_; }
     unsigned device() const noexcept { return (cnt_ >> 8) & 0x3u; }
+    bool powermanSelected() const noexcept { return powermanSelected_; }
     bool firmwareSelected() const noexcept { return firmwareSelected_; }
     bool touchscreenSelected() const noexcept { return touchscreenSelected_; }
 
 private:
+    void releasePowerman() noexcept;
     void releaseFirmware() noexcept;
     void releaseTouchscreen() noexcept;
 
+    Powerman* powerman_ = nullptr;
     firmware::Firmware* firmware_ = nullptr;
     Touchscreen* touchscreen_ = nullptr;
     IrqCallback irqCallback_ = nullptr;
@@ -85,6 +96,7 @@ private:
 
     std::uint16_t cnt_ = 0u;
     bool busy_ = false;
+    bool powermanSelected_ = false;
     bool firmwareSelected_ = false;
     bool touchscreenSelected_ = false;
     std::uint8_t transferDevice_ = 0u;

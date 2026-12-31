@@ -1,6 +1,6 @@
 # Game Card hardware (Milestone 9)
 
-This document is the reference for Duet's platform-neutral Game Card controller, cartridge/ROM abstraction, KEY1/KEY2 encryption, timing, interrupts, DMA integration, and save-memory plan. The implementation lives in `native/include/duet/cart/` and `native/src/cart/`; `SystemBus` maps its registers and `Machine` ticks it on the shared master clock.
+This document is the reference for Duet's platform-neutral Game Card controller, cartridge/ROM abstraction, KEY1/KEY2 encryption, timing, interrupts, DMA integration, and save-memory chips. The implementation lives in `native/include/duet/cart/` and `native/src/cart/`; `SystemBus` maps its registers and `Machine` ticks it on the shared master clock.
 
 Duet bundles no ROMs, BIOS images, key tables, or firmware. Every cartridge and key table is supplied at runtime by the host.
 
@@ -20,7 +20,7 @@ The behavior is implemented from public Nintendo DS hardware documentation (prin
 
 `duet::cart::RomImage` is a non-owning view over caller-provided bytes. Setting an image copies no ROM data. A null pointer, zero size, or size larger than the 32-bit ROM address space clears the view rather than storing a partial image. The caller must keep the bytes alive while the view is mounted.
 
-Storage stays in the cartridge and hardware state (registers, timing, transfer FIFO, ownership, encryption) stays in `GameCardController`. Future save-memory chips attach through `BackupMemory` without changing the controller or register model.
+Storage stays in the cartridge and hardware state (registers, timing, transfer FIFO, ownership, encryption) stays in `GameCardController`. Concrete save-memory chips attach through `BackupMemory` without changing the controller or register model.
 
 Typical host mounting through a `Machine`:
 
@@ -166,22 +166,42 @@ Because DRQ is treated as level-like while card data is ready, a repeat cartridg
 
 ## Save memory
 
-Save-memory transport is implemented; concrete save chips are deferred.
+Save-memory transport and concrete save chips are implemented in `native/include/duet/cart/backup_chip.h` / `native/src/cart/backup_chip.cpp`; host persistence wiring is still deferred.
 
 `BackupMemory` exposes the SPI device boundary used by `GameCardController`:
 
 - `reset()`: power-on/reset state (deselect, clear command state).
 - `setChipSelect(bool selected)`: `/CS` assertion/deassertion, which aborts a command when deselected.
 - `transfer(std::uint8_t out)`: exchange one byte on MOSI/MISO while selected.
+- `tick(std::uint64_t masterCycle)`: optional master-cycle service for modelled busy timing.
 
-The controller handles chip-select hold (AUXSPICNT bit 6), byte timing (`64 << baud` cycles), cancellation, and open-bus `0xFF` when no chip is mounted. It does not decode save addresses or fabricate save data. No save chip is bundled with a ROM view.
+The controller handles chip-select hold (AUXSPICNT bit 6), byte timing (`64 << baud` cycles), cancellation, and open-bus `0xFF` when no chip is mounted. It does not decode save addresses or fabricate save data; `Machine` ticks the mounted backup chip alongside the card controller so write/erase busy time advances on the shared master clock.
 
-Follow-up save-memory work (separate from this milestone):
+`SaveChipBase` provides the shared plumbing for the three concrete chips:
 
-1. Add concrete SPI save devices implementing `BackupMemory`: EEPROM (byte/block addressing with device-size configuration), FRAM, and FLASH (read, write-enable, program, sector/block erase, status polling). Each must model its documented command sets, address width, busy behavior, write protection, and power-on/reset state.
-2. Add an explicit host backing-store/persistence interface so save bytes survive runs; keep persistence outside the Game Card controller and never fabricate save contents when no backing store is supplied.
-3. Add save-size/chip selection configuration and deterministic tests for command framing, chip-select aborts, busy status, boundary addresses, erase/program sequencing, reset preservation, and integration through `AUXSPICNT`/`AUXSPIDATA` with the existing byte timing.
-4. Document unsupported storage types (for example NAND and infrared/rumble) separately rather than silently treating them as generic SPI memory.
+- Constructors clamp the requested size to 1 byte..16 MiB (zero becomes 1) and clamp the page size to the chip size; page size zero selects the chip default. Contents are power-on-filled with `0xFF` unless the chip documents otherwise.
+- `attachStorage(BackupStorage* storage, bool loadExisting = true)` attaches host backing storage; when `loadExisting` is true a full-size successful read replaces the chip contents (a failed or wrong-size read leaves them untouched and returns false). `storage()`, `hasStorage()`, and `lastStorageWriteOk()` expose attachment state and the last commit result. With no storage attached a chip still works in memory and forgets changes when destroyed.
+- `BackupStorage` is a byte-oriented, platform-neutral interface with `read(destination, size)` and `write(source, size)`. Persistence lives entirely behind it; the core performs no file I/O and never fabricates save contents.
+- `loadData(data, size)` requires an exact size match and does not touch attached storage until the next save commit; `snapshot(destination, size)` copies the full image out; `data()` and `sizeBytes()` expose the image.
+- A save commit (on `/CS` release or `reset()`) calls `storage()->write()` when storage is attached, records the result in `lastStorageWriteOk()`, and never rolls back the in-memory change on failure.
+
+`EepromBackupMemory` implements the documented DS EEPROM layouts:
+
+- 0.5 KiB (512 bytes, 16-byte pages): 8+1-bit addressing via `03`/`0B` read and `02`/`0A` write. Status `WP` protects the top quarter (`WP=1`), top half (`WP=2`), or whole array (`WP=3`); bits 4–7 of status always read as `1` on this format.
+- 8/32/64 KiB: 16-bit addressing, `03` read and `02` write, 32/64/128-byte pages by size.
+- 128 KiB: 24-bit addressing, `03` read and `02` write.
+- Supports `WREN`, `WRDI`, `RDSR`, and `WRSR`; `RDID` (`9F`) is recognised but returns `0xFF` (no JEDEC ID is modelled). Page writes wrap inside the addressed page on `/CS` release, commit only with WEL set, and assert WIP for a modelled ~5 ms (`kWriteCycleMasterCycles`) write cycle after a write/WRSR commit. `SRWD` is stored and read back in status bit 7 (not stored on the 0.5 KiB format) but is not hardened: there is no `/WP` pin and `SRWD` does not block status or memory writes.
+- `reset()` keeps the nonvolatile array and the `WP`/`SRWD` status bits while clearing protocol state, WEL, busy status, and any pending commit.
+
+`FramBackupMemory` uses the EEPROM command set (`WREN`, `WRDI`, `RDSR`, `WRSR`, `03`, `02`), has no page-write limit, never reports WIP, and applies writes to memory immediately; the attached `BackupStorage` commit happens on `/CS` release or `reset()`. 8/32 KiB are the documented DS sizes; a 24-bit form is available for larger images. Status `WP` protection (top quarter/half/all as for EEPROM), read-only `SRWD` bit, and `RDID` (recognised, returns `0xFF`) behave like the EEPROM device; `reset()` keeps the data and `WP`/`SRWD` bits.
+
+`FlashBackupMemory` implements a DS SPI FLASH with 24-bit addresses, a configurable JEDEC ID (default `20 40 12`), 256-byte pages, 64 KiB sectors, and an optional leading `00` prefix byte for carts that share SPI with infrared. Commands: `WREN`/`WRDI`, `RDSR`/`RDID`, `03` READ, `0B` FAST READ with one dummy byte, `02` page program (bits only 1→0), `0A` page write (erases the addressed 256-byte page to `0xFF` on the first supplied data byte, then writes the supplied bytes; zero data bytes leaves the page unchanged), `DB` page erase, `D8` sector erase, `B9` deep power-down, and `AB` release. Program/write/erase commit on `/CS` release when WEL is set and assert WIP for deterministic modelled delays (~5 ms page program, ~25 ms page write, ~20 ms page erase, ~5 s sector erase). Unknown opcodes return `0xFF`; in deep power-down only `AB` is accepted; `reset()` returns to the idle state and clears deep power-down.
+
+Remaining save-memory gaps:
+
+- Selecting and attaching a chip plus host `BackupStorage` from `EmulatorSession`/the Android loader is not wired yet; save files are not loaded or written by the front ends.
+- Save-size/chip selection from the cartridge header is not automated; the host currently chooses the chip type/size.
+- NAND, infrared, and rumble storage are unsupported and are documented separately rather than treated as generic SPI memory.
 
 ## Accuracy limitations and deliberate choices
 
@@ -195,11 +215,11 @@ Follow-up save-memory work (separate from this milestone):
 - KEY2 bit 13 output semantics follow Duet's recorded decision (set exposes plaintext, clear exposes the encrypted stream). GBATEK labels the bit as enabling KEY2 encryption for data; this naming difference is retained and tested.
 - DSi command `3D`, 3DS commands `3E`/`A0`, debug/unknown unencrypted opcodes, and WR=1 write transfers are unsupported and return deterministic no-data/zero/HIGH-Z behavior without state changes.
 - Timing is a deterministic master-cycle model for command delay, byte clock, FIFO readiness, and SPI duration. It is not a claim of cycle-accurate card-bus electrical timing.
-- No firmware boot path, frontend game loader, JIT change, 3D engine, or save-chip implementation is included in this milestone.
+- No firmware boot path, frontend game loader, JIT change, 3D engine, or session/Android save-chip wiring is included in this layer; concrete EEPROM/FRAM/FLASH chips exist in `duet::cart` and are tested through direct and AUXSPI paths.
 
 ## Tests and vectors
 
-`native/tests/cart_tests.cpp` drives `GameCardController` and `Cartridge` directly with synthetic ROM images, a test backup chip, an independent KEY1/KEY2 vector generator, and an independent KEY2 stream model. It covers register masks and access rules, start gating, bytes/words/timing/FIFO stalls, unencrypted commands and boundaries, KEY1 ciphertext vectors, secure-block layouts, KEY2 seed changes and B7/B8/stuck behavior, mount/unmount/reset/ownership cancellation, SPI timing/CS/cancellation, and backup reset interaction. Milestone 13 adds `testSecureAreaDecryption()` using shared synthetic KEY1 helpers (`native/tests/key1_fixture.h`): plain, BIOS-destroyed, and all-zero blocks are accepted unchanged without a key table; encrypted blocks round-trip when the key table and gamecode are correct; the ID marker is written; wrong gamecode, missing key table, and wrong-size inputs are rejected; and the live KEY1 command schedule is preserved across the helper call (schedule vectors `813AC5FF`, `B72EE3D5`, `FDB31E7B`).
+`native/tests/cart_tests.cpp` drives `GameCardController` and `Cartridge` directly with synthetic ROM images, a test backup chip, an independent KEY1/KEY2 vector generator, and an independent KEY2 stream model. It covers register masks and access rules, start gating, bytes/words/timing/FIFO stalls, unencrypted commands and boundaries, KEY1 ciphertext vectors, secure-block layouts, KEY2 seed changes and B7/B8/stuck behavior, mount/unmount/reset/ownership cancellation, SPI timing/CS/cancellation, and backup reset interaction. Unreleased hardware-completion tests cover EEPROM (0.5/8/32/64/128 KiB), FRAM, and FLASH commands, write protection and post-reset WP/SRWD retention, busy timing, boundary/page behavior, FLASH `0A` page erase of untouched bytes, `BackupStorage` load/commit, snapshot/loadData, and AUXSPI integration through the controller. Milestone 13 adds `testSecureAreaDecryption()` using shared synthetic KEY1 helpers (`native/tests/key1_fixture.h`): plain, BIOS-destroyed, and all-zero blocks are accepted unchanged without a key table; encrypted blocks round-trip when the key table and gamecode are correct; the ID marker is written; wrong gamecode, missing key table, and wrong-size inputs are rejected; and the live KEY1 command schedule is preserved across the helper call (schedule vectors `813AC5FF`, `B72EE3D5`, `FDB31E7B`).
 
 Recorded independent KEY1 ciphertext vectors for the synthetic key table include:
 

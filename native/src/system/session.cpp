@@ -286,11 +286,13 @@ struct EmulatorSession::Impl {
     std::uint16_t pendingTouchX = 0u;
     std::uint16_t pendingTouchY = 0u;
     std::uint8_t pendingTouchPressure = 128u;
+    std::uint8_t pendingExtraInputs = 0u;
     std::uint16_t appliedButtons = 0u;
     std::uint8_t appliedTouchActive = 0u;
     std::uint16_t appliedTouchX = 0u;
     std::uint16_t appliedTouchY = 0u;
     std::uint8_t appliedTouchPressure = 128u;
+    std::uint8_t appliedExtraInputs = 0u;
 
     // Frame staging (two engines, one snapshot buffer each).
     OsMutex frameMutex;
@@ -349,13 +351,25 @@ struct EmulatorSession::Impl {
             machine.touchscreen().setTouch(false, 0u, 0u);
             atomicStore(appliedTouchActive, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
         }
+
+        const std::uint8_t extra = static_cast<std::uint8_t>(
+            atomicLoad(pendingExtraInputs, __ATOMIC_ACQUIRE) &
+            EmulatorSession::kExtraInputMask);
+        machine.touchscreen().setExtraButtons(
+            (extra & EmulatorSession::kExtraInputX) != 0u,
+            (extra & EmulatorSession::kExtraInputY) != 0u,
+            (extra & EmulatorSession::kExtraInputDebug) != 0u,
+            (extra & EmulatorSession::kExtraInputHingeClosed) != 0u);
+        atomicStore(appliedExtraInputs, extra, __ATOMIC_RELEASE);
     }
 
     void clearMachineInput() noexcept {
         machine.keypad().setPressedMask(0u);
         machine.touchscreen().setTouch(false, 0u, 0u);
+        machine.touchscreen().setExtraButtons(false, false, false, false);
         atomicStore(appliedButtons, static_cast<std::uint16_t>(0u), __ATOMIC_RELEASE);
         atomicStore(appliedTouchActive, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
+        atomicStore(appliedExtraInputs, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
     }
 
     void waitUntil(std::int64_t deadlineNanoseconds) noexcept {
@@ -656,6 +670,7 @@ SessionError EmulatorSession::start(BootMode mode) noexcept {
     atomicStore(impl_->appliedButtons, static_cast<std::uint16_t>(0u), __ATOMIC_RELEASE);
     atomicStore(impl_->appliedTouchActive, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
     atomicStore(impl_->appliedTouchPressure, static_cast<std::uint8_t>(128u), __ATOMIC_RELEASE);
+    atomicStore(impl_->appliedExtraInputs, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
     clearAudio();
 
     {
@@ -877,10 +892,18 @@ void EmulatorSession::setTouch(bool active, std::uint16_t x,
     }
 }
 
+void EmulatorSession::setExtraInputs(std::uint8_t mask) noexcept {
+    if (impl_ == nullptr) return;
+    atomicStore(impl_->pendingExtraInputs,
+                static_cast<std::uint8_t>(mask & kExtraInputMask),
+                __ATOMIC_RELEASE);
+}
+
 void EmulatorSession::releaseInputs() noexcept {
     if (impl_ == nullptr) return;
     atomicStore(impl_->pendingButtons, static_cast<std::uint16_t>(0u), __ATOMIC_RELEASE);
     atomicStore(impl_->pendingTouchActive, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
+    atomicStore(impl_->pendingExtraInputs, static_cast<std::uint8_t>(0u), __ATOMIC_RELEASE);
 }
 
 std::uint16_t EmulatorSession::keyInput() const noexcept {
@@ -905,6 +928,11 @@ std::uint16_t EmulatorSession::touchY() const noexcept {
 std::uint8_t EmulatorSession::touchPressure() const noexcept {
     return impl_ == nullptr ? 128u
                             : atomicLoad(impl_->appliedTouchPressure, __ATOMIC_ACQUIRE);
+}
+
+std::uint8_t EmulatorSession::extraInputs() const noexcept {
+    return impl_ == nullptr ? 0u
+                            : atomicLoad(impl_->appliedExtraInputs, __ATOMIC_ACQUIRE);
 }
 
 }  // namespace duet::system

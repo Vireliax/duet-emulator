@@ -25,12 +25,16 @@ namespace duet::system {
 // mode, Sunday=0 so Monday=1) and advances one second per 33,513,982 master
 // cycles. This is intentionally deterministic rather than host-clock based.
 //
-// Limitations: interrupt outputs/flags, oscillator adjustment timing, the
-// DSi extended command set, and battery-backed persistence are not modeled.
-// Status register 1 therefore reports power OK and no interrupt flags, and
-// the clock-adjustment byte is stored but does not change the tick rate.
-// The port accepts ARM7 byte and halfword accesses (SystemBus rejects
-// word accesses, which are not used by DS software for this register).
+// Alarm 1 fires when status register 2 selects alarm-1 mode (bits 0-3 = 4)
+// and the alarm-1 day/hour/minute registers match; alarm 2 fires when status
+// register 2 bit 6 is set and the alarm-2 registers match. Each alarm field
+// has a compare-enable bit 7. Matches set the interrupt flags in status
+// register 1 bits 4 and 5 (read-to-clear) and assert the active-low /INT pin,
+// exposed through interruptAsserted(). The other INT1 frequency/per-minute
+// modes, oscillator adjustment timing, DSi extended commands and battery
+// persistence are not modeled. The clock-adjustment byte is stored but does
+// not change the tick rate. The port accepts ARM7 byte and halfword accesses
+// (SystemBus rejects word accesses, which are not used by DS software).
 class Rtc {
 public:
     static constexpr std::uint32_t kRtcAddress = 0x04000138u;
@@ -45,6 +49,10 @@ public:
 
     // Advances the deterministic clock by one 33.513982 MHz master cycle.
     void tickMasterCycle() noexcept;
+
+    // True while the shared /INT pin is asserted low by a pending enabled
+    // alarm flag. Reading status register 1 clears the flags and releases it.
+    bool interruptAsserted() const noexcept;
 
     // Current 16-bit GPIO latch/pin view. Bit 0 reflects the RTC-driven data
     // bit after a read-mode falling clock edge.
@@ -90,6 +98,8 @@ private:
     void countSecond() noexcept;
     void writeDateTime(unsigned index, std::uint8_t value) noexcept;
     void applyStatus1Write(std::uint8_t value) noexcept;
+    bool alarmMatches(const std::uint8_t alarm[3]) const noexcept;
+    void evaluateAlarms() noexcept;
 
     std::uint16_t io_ = 0u;
     std::uint8_t input_ = 0u;

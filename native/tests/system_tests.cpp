@@ -7015,7 +7015,28 @@ void testTouchscreenController() {
     DUET_CHECK(read(0x80u | (5u << 4) | kSE | 0x08u) == 0x000u);
     DUET_CHECK(read(0x80u | (1u << 4) | kSE | 0x08u) == 0xFF0u);
 
-    // Reset clears touch, selection and protocol state.
+    // X/Y/DEBUG are active-low EXTKEYIN bits; hinge closed sets bit 7.
+    DUET_CHECK(ts.extKeyIn() == 0x007Fu);
+    ts.setXButton(true);
+    DUET_CHECK(ts.xButtonPressed());
+    DUET_CHECK(ts.extKeyIn() == 0x007Eu);
+    ts.setYButton(true);
+    DUET_CHECK(ts.yButtonPressed());
+    DUET_CHECK(ts.extKeyIn() == 0x007Cu);
+    ts.setDebugButton(true);
+    DUET_CHECK(ts.debugButtonPressed());
+    DUET_CHECK(ts.extKeyIn() == 0x0074u);
+    ts.setHingeClosed(true);
+    DUET_CHECK(ts.hingeClosed());
+    DUET_CHECK(ts.extKeyIn() == 0x00F4u);
+    ts.setExtraButtons(false, true, false, false);
+    DUET_CHECK(!ts.xButtonPressed() && ts.yButtonPressed());
+    DUET_CHECK(!ts.debugButtonPressed() && !ts.hingeClosed());
+    DUET_CHECK(ts.extKeyIn() == 0x007Du);
+    ts.setExtraButtons(true, true, true, true);
+    DUET_CHECK(ts.extKeyIn() == 0x00F4u);
+
+    // Reset clears touch, extra host inputs, selection and protocol state.
     ts.setTouch(true, 100u, 50u, 77u);
     ts.reset();
     DUET_CHECK(!ts.touchActive());
@@ -7025,7 +7046,218 @@ void testTouchscreenController() {
     DUET_CHECK(!ts.conversionPending());
     DUET_CHECK(ts.controlByte() == 0u);
     DUET_CHECK(!ts.penDown());
+    DUET_CHECK(!ts.xButtonPressed());
+    DUET_CHECK(!ts.yButtonPressed());
+    DUET_CHECK(!ts.debugButtonPressed());
+    DUET_CHECK(!ts.hingeClosed());
     DUET_CHECK(ts.extKeyIn() == 0x007Fu);
+}
+
+void testPowermanDevice() {
+    Powerman pm;
+    DUET_CHECK(pm.consoleModel() == Powerman::ConsoleModel::OldDs);
+    DUET_CHECK(!pm.chipSelected());
+    DUET_CHECK(pm.transfer(0x80u) == 0xFFu);  // deselected
+    DUET_CHECK(pm.readRegister(0u) == 0u);
+    DUET_CHECK(pm.readRegister(1u) == 0u);
+    DUET_CHECK(pm.readRegister(2u) == 0u);
+    DUET_CHECK(pm.readRegister(3u) == 0u);
+    DUET_CHECK(!pm.soundAmplifierEnabled());
+    DUET_CHECK(!pm.soundMuted());
+    DUET_CHECK(!pm.lowerBacklightEnabled());
+    DUET_CHECK(!pm.upperBacklightEnabled());
+    DUET_CHECK(!pm.powerLedBlinking());
+    DUET_CHECK(!pm.powerLedFastBlink());
+    DUET_CHECK(!pm.shutdownRequested());
+    DUET_CHECK(!pm.microphoneAmplifierEnabled());
+    DUET_CHECK(pm.microphoneGain() == 0u);
+    DUET_CHECK(Powerman::microphoneGainMultiplier(0u) == 20u);
+    DUET_CHECK(Powerman::microphoneGainMultiplier(1u) == 40u);
+    DUET_CHECK(Powerman::microphoneGainMultiplier(2u) == 80u);
+    DUET_CHECK(Powerman::microphoneGainMultiplier(3u) == 160u);
+
+    // Old-DS register 0 write: bit 7 is dropped, mute (bit 1) is kept.
+    pm.setChipSelect(true);
+    DUET_CHECK(pm.transfer(0x00u) == 0xFFu);  // index: write register 0
+    DUET_CHECK(pm.transfer(0xFFu) == 0xFFu);
+    pm.setChipSelect(false);
+    DUET_CHECK(pm.readRegister(0u) == 0x7Fu);
+    DUET_CHECK(pm.soundAmplifierEnabled());
+    DUET_CHECK(pm.soundMuted());
+    DUET_CHECK(pm.lowerBacklightEnabled());
+    DUET_CHECK(pm.upperBacklightEnabled());
+    DUET_CHECK(pm.powerLedBlinking());
+    DUET_CHECK(pm.powerLedFastBlink());
+    DUET_CHECK(pm.shutdownRequested());
+
+    // Sequential write of registers 2 and 3; the index auto-increments.
+    pm.setChipSelect(true);
+    (void)pm.transfer(0x02u);
+    (void)pm.transfer(0x01u);  // mic amplifier enable
+    (void)pm.transfer(0xFFu);  // gain masked to bits 0-1
+    pm.setChipSelect(false);
+    DUET_CHECK(pm.readRegister(2u) == 0x01u);
+    DUET_CHECK(pm.readRegister(3u) == 0x03u);
+    DUET_CHECK(pm.microphoneAmplifierEnabled());
+    DUET_CHECK(pm.microphoneGain() == 3u);
+
+    // Sequential read across registers 0..3 with a host-supplied battery state.
+    pm.setBatteryLow(true);
+    pm.setExternalPower(true);
+    pm.setChipSelect(true);
+    DUET_CHECK(pm.transfer(0x80u) == 0xFFu);  // index: read register 0
+    DUET_CHECK(pm.transfer(0xFFu) == 0x7Fu);
+    DUET_CHECK(pm.transfer(0xFFu) == 0x01u);  // battery low
+    DUET_CHECK(pm.transfer(0xFFu) == 0x01u);
+    DUET_CHECK(pm.transfer(0xFFu) == 0x03u);
+    // Old-DS registers 4..7F mirror registers 0..3.
+    DUET_CHECK(pm.transfer(0xFFu) == 0x7Fu);
+    DUET_CHECK(pm.transfer(0xFFu) == 0x01u);
+    pm.setChipSelect(false);
+    DUET_CHECK(pm.batteryLow());
+    DUET_CHECK(pm.externalPower());
+
+    // Battery-status register is read-only; writing register 1 is ignored.
+    pm.setChipSelect(true);
+    (void)pm.transfer(0x01u);
+    (void)pm.transfer(0x00u);
+    pm.setChipSelect(false);
+    DUET_CHECK(pm.readRegister(1u) == 0x01u);
+
+    // Deselecting resets the protocol; the next byte is a new index.
+    pm.setBatteryLow(false);
+    pm.setChipSelect(true);
+    DUET_CHECK(pm.transfer(0x83u) == 0xFFu);  // read register 3
+    DUET_CHECK(pm.transfer(0xFFu) == 0x03u);
+    DUET_CHECK(pm.transfer(0xFFu) == 0x7Fu);  // reg 4 mirrors old-DS reg 0
+    pm.setChipSelect(false);
+
+    // Reset clears the register file and protocol but keeps host inputs.
+    pm.reset();
+    DUET_CHECK(!pm.chipSelected());
+    DUET_CHECK(pm.readRegister(0u) == 0u);
+    DUET_CHECK(pm.readRegister(2u) == 0u);
+    DUET_CHECK(pm.readRegister(3u) == 0u);
+    DUET_CHECK(!pm.batteryLow());
+    DUET_CHECK(pm.externalPower());
+
+    // DS-Lite mapping and register 4 (brightness/power source).
+    Powerman lite(Powerman::ConsoleModel::DsLite);
+    DUET_CHECK(lite.consoleModel() == Powerman::ConsoleModel::DsLite);
+    lite.writeRegister(0u, 0xFFu);
+    DUET_CHECK(lite.readRegister(0u) == 0x7Du);  // bit 1 mute forced zero
+    DUET_CHECK(!lite.soundMuted());
+    DUET_CHECK(lite.shutdownRequested());
+    lite.writeRegister(4u, 0xFFu);  // only bits 0-2 writable
+    lite.setExternalPower(false);
+    DUET_CHECK(lite.readRegister(4u) == 0x47u);
+    DUET_CHECK(lite.brightness() == 3u);
+    DUET_CHECK(lite.forceMaxBrightness());
+    lite.writeRegister(4u, 0x02u);
+    DUET_CHECK(lite.readRegister(4u) == 0x42u);
+    DUET_CHECK(lite.brightness() == 2u);
+    lite.writeRegister(4u, 0x05u);  // force max + brightness low
+    DUET_CHECK(lite.brightness() == 1u);  // no external power yet
+    lite.setExternalPower(true);
+    DUET_CHECK(lite.brightness() == 3u);
+    DUET_CHECK(lite.readRegister(4u) == 0x4Fu);
+    // Registers 5..7 mirror register 4; registers 8..7F mirror 0..7.
+    DUET_CHECK(lite.readRegister(5u) == 0x4Fu);
+    DUET_CHECK(lite.readRegister(7u) == 0x4Fu);
+    DUET_CHECK(lite.readRegister(8u) == lite.readRegister(0u));
+    DUET_CHECK(lite.readRegister(9u) == lite.readRegister(1u));
+    DUET_CHECK(lite.readRegister(0x0Au) == lite.readRegister(2u));
+    DUET_CHECK(lite.readRegister(0x0Bu) == lite.readRegister(3u));
+    DUET_CHECK(lite.readRegister(0x0Cu) == lite.readRegister(4u));
+    DUET_CHECK(lite.readRegister(0x0Fu) == lite.readRegister(4u));
+}
+
+void testPowermanSpiThroughMachine() {
+    constexpr std::uint32_t kSpiCnt = SpiController::kSpiCntAddress;
+    constexpr std::uint32_t kSpiData = SpiController::kSpiDataAddress;
+    Machine m;
+    DUET_CHECK(m.spi().powerman() == &m.powerman());
+    DUET_CHECK(m.spi().powerman()->consoleModel() ==
+               Powerman::ConsoleModel::OldDs);
+    DUET_CHECK(!m.powerman().chipSelected());
+    DUET_CHECK(!m.spi().powermanSelected());
+
+    std::uint8_t value8 = 0u;
+    constexpr std::uint16_t kPowermanSpiCnt =
+        SpiController::kSpiCntEnable | (0u << 8) | 0x0800u;
+    const auto exchange = [&](std::uint8_t out) {
+        DUET_CHECK(m.bus().write8(kArm7, kSpiData, out));
+        DUET_CHECK(m.spi().busy());
+        std::uint64_t guard = 0u;
+        while (m.spi().busy() && guard < 100u) {
+            m.stepMasterCycle();
+            ++guard;
+        }
+        DUET_CHECK(!m.spi().busy());
+        DUET_CHECK(guard <= 66u);
+        DUET_CHECK(m.spi().powermanSelected());
+        DUET_CHECK(m.powerman().chipSelected());
+        DUET_CHECK(m.bus().read8(kArm7, kSpiData, value8));
+        return value8;
+    };
+    const auto endTransaction = [&]() {
+        DUET_CHECK(m.bus().write16(kArm7, kSpiCnt, 0u));
+        DUET_CHECK(!m.spi().powermanSelected());
+        DUET_CHECK(!m.powerman().chipSelected());
+    };
+
+    // Write control register 0: sound amp, both backlights, LED blink.
+    DUET_CHECK(m.bus().write16(kArm7, kSpiCnt, kPowermanSpiCnt));
+    DUET_CHECK(!m.spi().powermanSelected());
+    DUET_CHECK(exchange(0x00u) == 0xFFu);
+    DUET_CHECK(exchange(0x1Du) == 0xFFu);  // 0x01|0x04|0x08|0x10
+    endTransaction();
+    DUET_CHECK(m.powerman().readRegister(0u) == 0x1Du);
+    DUET_CHECK(m.powerman().soundAmplifierEnabled());
+    DUET_CHECK(!m.powerman().soundMuted());
+    DUET_CHECK(m.powerman().lowerBacklightEnabled());
+    DUET_CHECK(m.powerman().upperBacklightEnabled());
+    DUET_CHECK(m.powerman().powerLedBlinking());
+    DUET_CHECK(!m.powerman().shutdownRequested());
+
+    // Write microphone amplifier and gain (registers 2 and 3) sequentially.
+    DUET_CHECK(m.bus().write16(kArm7, kSpiCnt, kPowermanSpiCnt));
+    (void)exchange(0x02u);
+    (void)exchange(0x01u);
+    (void)exchange(0x02u);  // gain 80x
+    endTransaction();
+    DUET_CHECK(m.powerman().microphoneAmplifierEnabled());
+    DUET_CHECK(m.powerman().microphoneGain() == 2u);
+    DUET_CHECK(Powerman::microphoneGainMultiplier(
+                   m.powerman().microphoneGain()) == 80u);
+
+    // Read status register 1 with battery low, then control register 0.
+    m.powerman().setBatteryLow(true);
+    DUET_CHECK(m.bus().write16(kArm7, kSpiCnt, kPowermanSpiCnt));
+    DUET_CHECK(exchange(0x81u) == 0xFFu);
+    DUET_CHECK(exchange(0xFFu) == 0x01u);
+    DUET_CHECK(exchange(0xFFu) == 0x01u);
+    endTransaction();
+    DUET_CHECK(m.powerman().batteryLow());
+
+    // Selecting the firmware device deselects the powerman device.
+    DUET_CHECK(m.bus().write16(kArm7, kSpiCnt, kPowermanSpiCnt));
+    DUET_CHECK(exchange(0x80u) == 0xFFu);
+    DUET_CHECK(m.spi().powermanSelected());
+    DUET_CHECK(m.bus().write16(kArm7, kSpiCnt,
+                               SpiController::kSpiCntEnable | (1u << 8)));
+    DUET_CHECK(!m.spi().powermanSelected());
+    DUET_CHECK(!m.powerman().chipSelected());
+
+    // Reset clears registered state and selection but keeps host battery input.
+    m.reset();
+    DUET_CHECK(m.spi().powerman() == &m.powerman());
+    DUET_CHECK(!m.spi().powermanSelected());
+    DUET_CHECK(!m.powerman().chipSelected());
+    DUET_CHECK(m.powerman().readRegister(0u) == 0u);
+    DUET_CHECK(m.powerman().microphoneGain() == 0u);
+    DUET_CHECK(m.powerman().batteryLow());
+    m.powerman().setBatteryLow(false);
 }
 
 // Regression for Pokemon HeartGold's ARM7 SPI flash driver, which writes
@@ -7106,6 +7338,23 @@ void testTouchscreenSpiAndExtKeyInThroughMachine() {
     DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
     DUET_CHECK(value16 == 0x003Fu);
     DUET_CHECK((value16 & Touchscreen::kExtKeyInPenDownMask) == 0u);
+
+    // X/Y/DEBUG host inputs clear bits 0/1/3; hinge closed sets bit 7.
+    m.touchscreen().setExtraButtons(true, false, false, false);
+    DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
+    DUET_CHECK(value16 == 0x003Eu);
+    m.touchscreen().setExtraButtons(false, true, false, false);
+    DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
+    DUET_CHECK(value16 == 0x003Du);
+    m.touchscreen().setExtraButtons(false, false, true, false);
+    DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
+    DUET_CHECK(value16 == 0x0037u);
+    m.touchscreen().setExtraButtons(false, false, false, true);
+    DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
+    DUET_CHECK(value16 == 0x00BFu);
+    m.touchscreen().setExtraButtons(false, false, false, false);
+    DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
+    DUET_CHECK(value16 == 0x003Fu);
 
     // Select device 2 with CS hold and clock a complete command/reply on the
     // shared SPI timeline.
@@ -7219,13 +7468,18 @@ void testTouchscreenSpiAndExtKeyInThroughMachine() {
     DUET_CHECK(!m.spi().touchscreenSelected());
     DUET_CHECK(!m.touchscreen().chipSelected());
 
-    // Machine reset clears touch state, selection and EXTKEYIN together.
+    // Machine reset clears touch and extra inputs, selection and EXTKEYIN.
     m.touchscreen().setTouch(true, 12u, 34u, 200u);
+    m.touchscreen().setExtraButtons(true, true, true, true);
     DUET_CHECK(m.bus().read16(kArm7, kExtKeyIn, value16));
-    DUET_CHECK(value16 == 0x003Fu);
+    DUET_CHECK(value16 == 0x00B4u);
     m.reset();
     DUET_CHECK(m.spi().touchscreen() == &m.touchscreen());
     DUET_CHECK(!m.touchscreen().touchActive());
+    DUET_CHECK(!m.touchscreen().xButtonPressed());
+    DUET_CHECK(!m.touchscreen().yButtonPressed());
+    DUET_CHECK(!m.touchscreen().debugButtonPressed());
+    DUET_CHECK(!m.touchscreen().hingeClosed());
     DUET_CHECK(!m.touchscreen().chipSelected());
     DUET_CHECK(!m.spi().touchscreenSelected());
     DUET_CHECK(m.touchscreen().touchPressure() == 128u);
@@ -7765,6 +8019,163 @@ void testRtcLeapYearAndStatusReset() {
 }
 
 
+void testRtcAlarmsFlagsAndIrq() {
+    Machine m;
+    std::uint8_t data[7] = {};
+
+    // Alarm 1: Monday 00:01 (all fields compared). Alarm 2: every day at
+    // 00:02 (day compare disabled, hour and minute compared). Status 2
+    // selects alarm-1 mode (bits 0-3 = 4) and enables INT2 (bit 6).
+    const std::uint8_t status2[1] = {0x44u};
+    rtcWriteCommand(m, 0x46u, status2, 1u);
+    const std::uint8_t alarm1[3] = {0x81u, 0x80u, 0x81u};
+    rtcWriteCommand(m, 0x16u, alarm1, 3u);
+    const std::uint8_t alarm2[3] = {0x00u, 0x80u, 0x82u};
+    rtcWriteCommand(m, 0x56u, alarm2, 3u);
+    const std::uint8_t start[7] = {0x24u, 0x01u, 0x01u, 0x01u,
+                                   0x00u, 0x00u, 0x59u};
+    rtcWriteCommand(m, 0x26u, start, 7u);
+
+    // RCNT resets to 0x8000: general-purpose mode with the SI interrupt
+    // disabled, so the alarm sets its flag and asserts /INT without IRQ 7.
+    DUET_CHECK(m.keypad().rcnt() == 0x8000u);
+    m.runMasterCycles(Rtc::kMasterClockHz);  // 00:01:00
+    DUET_CHECK(m.rtc().interruptAsserted());
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 7)) == 0u);
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x12u);  // 24-hour mode + interrupt 1 flag
+    DUET_CHECK(!m.rtc().interruptAsserted());
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x02u);  // flag auto-cleared by the read
+
+    // Arm the SI interrupt in general-purpose mode (RCNT = 0x8144) and
+    // move to the minute before alarm 2.
+    DUET_CHECK(m.bus().write16(kArm7, Keypad::kRcntAddress, 0x8144u));
+    const std::uint8_t beforeAlarm2[7] = {0x24u, 0x01u, 0x01u, 0x01u,
+                                          0x00u, 0x01u, 0x59u};
+    rtcWriteCommand(m, 0x26u, beforeAlarm2, 7u);
+    m.runMasterCycles(Rtc::kMasterClockHz);  // 00:02:00
+    // Alarm 1 did not match (minute compared, 01 != 02); alarm 2 did.
+    DUET_CHECK(m.rtc().interruptAsserted());
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 7)) != 0u);
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x22u);  // 24-hour mode + interrupt 2 flag
+    DUET_CHECK(!m.rtc().interruptAsserted());
+    DUET_CHECK(m.bus().write32(kArm7, kIf, 1u << 7));
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 7)) == 0u);
+
+    // Alarm 1 with every compare bit disabled fires every minute.
+    m.reset();
+    const std::uint8_t status2Alarm1[1] = {0x04u};
+    rtcWriteCommand(m, 0x46u, status2Alarm1, 1u);
+    const std::uint8_t alarmEveryMinute[3] = {0x00u, 0x00u, 0x00u};
+    rtcWriteCommand(m, 0x16u, alarmEveryMinute, 3u);
+    // JOY BUS mode (RCNT bits 15:14 = 11) must not deliver IRQ 7.
+    DUET_CHECK(m.bus().write16(kArm7, Keypad::kRcntAddress, 0xC144u));
+    std::uint8_t everyMinute[7] = {0x24u, 0x01u, 0x01u, 0x01u,
+                                   0x00u, 0x10u, 0x59u};
+    rtcWriteCommand(m, 0x26u, everyMinute, 7u);
+    m.runMasterCycles(Rtc::kMasterClockHz);  // 00:11:00
+    DUET_CHECK(m.rtc().interruptAsserted());
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 7)) == 0u);
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x12u);
+    DUET_CHECK(!m.rtc().interruptAsserted());
+
+    // General-purpose mode but SI interrupt disabled: still no IRQ 7.
+    DUET_CHECK(m.bus().write16(kArm7, Keypad::kRcntAddress, 0x8000u));
+    everyMinute[5] = 0x11u;
+    everyMinute[6] = 0x59u;
+    rtcWriteCommand(m, 0x26u, everyMinute, 7u);
+    m.runMasterCycles(Rtc::kMasterClockHz);  // 00:12:00
+    DUET_CHECK(m.rtc().interruptAsserted());
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 7)) == 0u);
+
+    // Enabling the SI interrupt while /INT is already low creates no edge.
+    DUET_CHECK(m.bus().write16(kArm7, Keypad::kRcntAddress, 0x8144u));
+    m.runMasterCycles(100u);
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 7)) == 0u);
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x12u);
+    DUET_CHECK(!m.rtc().interruptAsserted());
+
+    // A new alarm edge with the interrupt armed raises IRQ 7.
+    everyMinute[5] = 0x12u;
+    everyMinute[6] = 0x59u;
+    rtcWriteCommand(m, 0x26u, everyMinute, 7u);
+    m.runMasterCycles(Rtc::kMasterClockHz);  // 00:13:00
+    DUET_CHECK(m.rtc().interruptAsserted());
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 7)) != 0u);
+
+    // Clear the pending flag, then check status-1 general-purpose bits 2-3
+    // survive reads while interrupt flags auto-clear on read.
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x12u);
+    const std::uint8_t status1Gp[1] = {0x0Eu};  // 24-hour mode + GP2/GP3
+    rtcWriteCommand(m, 0x06u, status1Gp, 1u);
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x0Eu);
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x0Eu);
+    DUET_CHECK(!m.rtc().interruptAsserted());
+
+    // Reset clears flags, alarms and the RTC interrupt edge memory.
+    m.reset();
+    DUET_CHECK(!m.rtc().interruptAsserted());
+    DUET_CHECK((m.arm7Interrupts().pending() & (1u << 7)) == 0u);
+    rtcReadCommand(m, 0x46u, data, 1u);
+    DUET_CHECK(data[0] == 0x00u);
+    rtcReadCommand(m, 0xC6u, data, 3u);
+    DUET_CHECK(data[0] == 0x00u && data[1] == 0x00u && data[2] == 0x00u);
+
+    // 24-hour mode: 13:00 stores PM=1 in the hour register bit 6, so an alarm
+    // hour with PM=0 must not match while the same hour with PM=1 does.
+    const std::uint8_t status2Alarm1Only[1] = {0x04u};
+    rtcWriteCommand(m, 0x46u, status2Alarm1Only, 1u);
+    const std::uint8_t alarm1PmOff[3] = {0x00u, 0x93u, 0x80u};  // 13:00, PM=0
+    rtcWriteCommand(m, 0x16u, alarm1PmOff, 3u);
+    const std::uint8_t beforeOnePm[7] = {0x24u, 0x01u, 0x01u, 0x01u,
+                                         0x12u, 0x59u, 0x59u};
+    rtcWriteCommand(m, 0x26u, beforeOnePm, 7u);
+    m.runMasterCycles(Rtc::kMasterClockHz);  // 13:00:00
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x02u);  // no INT1 flag: PM bit differs
+    DUET_CHECK(!m.rtc().interruptAsserted());
+
+    const std::uint8_t alarm1PmOn[3] = {0x00u, 0xD3u, 0x80u};  // 13:00, PM=1
+    rtcWriteCommand(m, 0x16u, alarm1PmOn, 3u);
+    rtcWriteCommand(m, 0x26u, beforeOnePm, 7u);
+    m.runMasterCycles(Rtc::kMasterClockHz);  // 13:00:00
+    DUET_CHECK(m.rtc().interruptAsserted());
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x12u);  // 24-hour mode + INT1 flag
+    DUET_CHECK(!m.rtc().interruptAsserted());
+
+    // 12-hour mode compares PM too: 2 PM matches 0xC2 but not 0x82.
+    m.reset();
+    const std::uint8_t status1TwelveHour[1] = {0x00u};
+    rtcWriteCommand(m, 0x06u, status1TwelveHour, 1u);
+    rtcWriteCommand(m, 0x46u, status2Alarm1Only, 1u);
+    const std::uint8_t alarm1TwoPm[3] = {0x00u, 0xC2u, 0x80u};  // 2 PM
+    rtcWriteCommand(m, 0x16u, alarm1TwoPm, 3u);
+    const std::uint8_t beforeTwoPm[7] = {0x24u, 0x01u, 0x01u, 0x01u,
+                                         0x41u, 0x59u, 0x59u};  // 1:59:59 PM
+    rtcWriteCommand(m, 0x26u, beforeTwoPm, 7u);
+    m.runMasterCycles(Rtc::kMasterClockHz);  // 2:00:00 PM
+    DUET_CHECK(m.rtc().interruptAsserted());
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x10u);  // 12-hour mode (bit 1 clear) + INT1 flag
+    DUET_CHECK(!m.rtc().interruptAsserted());
+
+    const std::uint8_t alarm1TwoAm[3] = {0x00u, 0x82u, 0x80u};  // 2 AM
+    rtcWriteCommand(m, 0x16u, alarm1TwoAm, 3u);
+    rtcWriteCommand(m, 0x26u, beforeTwoPm, 7u);
+    m.runMasterCycles(Rtc::kMasterClockHz);  // 2:00:00 PM
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x00u);  // PM bit differs: no flag
+    DUET_CHECK(!m.rtc().interruptAsserted());
+}
+
 // ---------------------------------------------------------------------------
 
 constexpr std::uint32_t kArm7HaltReg = Arm7Halt::kAddress;
@@ -7937,12 +8348,15 @@ int main() {
     testGameCardDmaIntegrationThroughMachine();
     testGameCardResetOwnershipAndSchedulerDeterminism();
     testTouchscreenController();
+    testPowermanDevice();
     testSpiDataHalfwordAccessThroughSystemBus();
+    testPowermanSpiThroughMachine();
     testTouchscreenSpiAndExtKeyInThroughMachine();
     testArm9MathThroughSystemBus();
     testRtcPortOwnershipAndLanes();
     testRtcBitBangReadsWritesAndRollover();
     testRtcLeapYearAndStatusReset();
+    testRtcAlarmsFlagsAndIrq();
     testArm7HaltRegisterThroughSystemBus();
     testArm7HaltStopsAndWakesOnEnabledInterrupt();
 

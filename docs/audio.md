@@ -98,7 +98,7 @@ This output policy is deterministic and platform-neutral. It emulates the DAC's 
 
 Supported: ARM7-only channel and global registers with documented masks and width rules; PCM8, PCM16, and IMA-ADPCM playback with timers, looping, one-shot, volume, panning, and FIFO refill; PSG square on channels 8-13 and noise on channels 14-15; one-shot busy timing; mixer mute and direct channel 1/3 output routing; master volume, SOUNDBIAS, 10-bit clipping, and centred PCM16 output; deterministic split-run behavior; synchronous non-blocking sink delivery; reset; Android non-blocking ring + `AudioTrack` adapter.
 
-Deferred: sound capture units (`0x04000508-0x0400051F`); GBA-mode Direct Sound A/B compatibility; microphone; analogue output modelling and host resampling; per-channel sound DMA start timing relative to the mixer tick beyond the documented start/preload rule; and any game compatibility claim.
+Deferred: sound capture units (`0x04000508-0x0400051F`); GBA-mode Direct Sound A/B compatibility; microphone capture (the TSC2046 AUX/microphone channel reads a fixed centre value); analogue output modelling and host resampling; per-channel sound DMA start timing relative to the mixer tick beyond the documented start/preload rule; and any game compatibility claim. Powerman's microphone amplifier/gain and audio power bits exist only as stored register state and do not gate or scale `SoundUnit` output yet.
 
 Known implementation-defined behavior and uncertainties:
 

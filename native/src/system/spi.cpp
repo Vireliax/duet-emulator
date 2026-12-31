@@ -2,6 +2,13 @@
 
 namespace duet::system {
 
+void SpiController::attachPowerman(Powerman* powerman) noexcept {
+    if (powerman_ != nullptr && powermanSelected_) {
+        releasePowerman();
+    }
+    powerman_ = powerman;
+}
+
 void SpiController::attachFirmware(firmware::Firmware* firmware) noexcept {
     if (firmware_ != nullptr && firmwareSelected_) {
         releaseFirmware();
@@ -21,6 +28,13 @@ void SpiController::attachIrq(IrqCallback callback, void* context) noexcept {
     irqContext_ = context;
 }
 
+void SpiController::releasePowerman() noexcept {
+    if (powerman_ != nullptr && powermanSelected_) {
+        powerman_->setChipSelect(false);
+    }
+    powermanSelected_ = false;
+}
+
 void SpiController::releaseFirmware() noexcept {
     if (firmware_ != nullptr && firmwareSelected_) {
         firmware_->setChipSelect(false);
@@ -36,12 +50,16 @@ void SpiController::releaseTouchscreen() noexcept {
 }
 
 void SpiController::reset() noexcept {
+    if (powerman_ != nullptr) {
+        powerman_->reset();
+    }
     if (firmware_ != nullptr) {
         firmware_->resetFlashDevice();
     }
     if (touchscreen_ != nullptr) {
         touchscreen_->reset();
     }
+    powermanSelected_ = false;
     firmwareSelected_ = false;
     touchscreenSelected_ = false;
     cnt_ = 0u;
@@ -61,6 +79,9 @@ void SpiController::writeSpiCnt(std::uint16_t value) noexcept {
     // while idle does not immediately deselect it.
     if (!busy_) {
         const bool enabled = (cnt_ & kSpiCntEnable) != 0u;
+        if (powermanSelected_ && (!enabled || device() != kPowermanDevice)) {
+            releasePowerman();
+        }
         if (firmwareSelected_ && (!enabled || device() != kFirmwareDevice)) {
             releaseFirmware();
         }
@@ -90,7 +111,13 @@ void SpiController::writeSpiData(std::uint8_t value) noexcept {
     const std::uint32_t delay = 64u << (cnt_ & 0x3u);
     busyUntil_ = currentCycle_ + delay;
 
-    if (transferDevice_ == kFirmwareDevice && firmware_ != nullptr &&
+    if (transferDevice_ == kPowermanDevice && powerman_ != nullptr) {
+        if (!powermanSelected_ || !powerman_->chipSelected()) {
+            powerman_->setChipSelect(true);
+            powermanSelected_ = true;
+        }
+        lastReceived_ = powerman_->transfer(value);
+    } else if (transferDevice_ == kFirmwareDevice && firmware_ != nullptr &&
         firmware_->loaded()) {
         if (!firmwareSelected_ || !firmware_->chipSelected()) {
             firmware_->setChipSelect(true);
@@ -117,6 +144,13 @@ void SpiController::tick(std::uint64_t cycle) noexcept {
     const bool enabled = (cnt_ & kSpiCntEnable) != 0u;
     const bool hold = (cnt_ & 0x0800u) != 0u;
 
+    if (powermanSelected_) {
+        const bool sameDevice =
+            device() == kPowermanDevice && transferDevice_ == kPowermanDevice;
+        if (!enabled || !hold || !sameDevice) {
+            releasePowerman();
+        }
+    }
     if (firmwareSelected_) {
         const bool sameDevice =
             device() == kFirmwareDevice && transferDevice_ == kFirmwareDevice;

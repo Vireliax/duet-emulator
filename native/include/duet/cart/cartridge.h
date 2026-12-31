@@ -26,6 +26,11 @@ public:
 
     // Exchanges one byte on MOSI/MISO while the chip is selected.
     virtual std::uint8_t transfer(std::uint8_t out) noexcept = 0;
+
+    // Optional monotonic master-cycle tick for chips with write/erase busy
+    // times. Chips without timing state keep the default no-op. cycle is the
+    // same master-cycle value passed to GameCardController::tick().
+    virtual void tick(std::uint64_t /*masterCycle*/) noexcept {}
 };
 
 // Platform-neutral cartridge abstraction. Storage lives in the cartridge;
@@ -33,7 +38,7 @@ public:
 // readByte() must return 0xFF (open bus / HIGH-Z) for offsets at or beyond
 // size(); callers still validate addresses before calling it.
 //
-// Future save-memory devices are attached through backupMemory() without
+// Save-memory devices are attached through backupMemory() without
 // changing the Game Card register model.
 class Cartridge {
 public:

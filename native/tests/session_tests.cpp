@@ -412,22 +412,44 @@ void testDirectBootEnginesInputAndRepeatedCycles() {
         session.setTouch(false, 0u, 0u);
         DUET_CHECK(waitFor([&] { return !session.touchActive(); }, 1000u));
 
+        // Extra EXTKEYIN inputs are masked, applied by the worker, and
+        // reported back as the applied mask.
+        DUET_CHECK(session.extraInputs() == 0u);
+        session.setExtraInputs(0xFFu);
+        DUET_CHECK(waitFor([&] {
+            return session.extraInputs() == EmulatorSession::kExtraInputMask;
+        }, 1000u));
+        session.setExtraInputs(EmulatorSession::kExtraInputX |
+                               EmulatorSession::kExtraInputHingeClosed);
+        DUET_CHECK(waitFor([&] {
+            return session.extraInputs() ==
+                   (EmulatorSession::kExtraInputX |
+                    EmulatorSession::kExtraInputHingeClosed);
+        }, 1000u));
+        session.setExtraInputs(0u);
+        DUET_CHECK(waitFor([&] { return session.extraInputs() == 0u; },
+                           1000u));
+
         // Hold input and confirm pause and stop release it.
         session.setButtons(mask);
         session.setTouch(true, 10u, 20u);
+        session.setExtraInputs(EmulatorSession::kExtraInputMask);
         DUET_CHECK(waitFor([&] {
             return session.keyInput() ==
                        static_cast<std::uint16_t>(~mask & 0x03FFu) &&
-                   session.touchActive();
+                   session.touchActive() &&
+                   session.extraInputs() == EmulatorSession::kExtraInputMask;
         }, 1000u));
         DUET_CHECK(session.pause() == SessionError::None);
         DUET_CHECK(session.keyInput() == 0x03FFu);
         DUET_CHECK(!session.touchActive());
+        DUET_CHECK(session.extraInputs() == 0u);
         DUET_CHECK(session.resume() == SessionError::None);
         // Released inputs stay released after resume.
         sleepMs(10u);
         DUET_CHECK(session.keyInput() == 0x03FFu);
         DUET_CHECK(!session.touchActive());
+        DUET_CHECK(session.extraInputs() == 0u);
 
         session.setButtons(mask);
         DUET_CHECK(waitFor([&] {

@@ -19,7 +19,7 @@ A clean-room boot path would:
 - avoid depending on undocumented BIOS internals for common services;
 - leave the real-BIOS/firmware path untouched for software that relies on exact BIOS behavior or encrypted data the open path cannot legally unlock.
 
-It would **not** by itself make commercial games playable. Missing 3D geometry/rendering, concrete save-memory chips and persistence, sound capture, display capture, DSP/media instructions, and other hardware still limit compatibility independently.
+It would **not** by itself make commercial games playable. Missing 3D geometry/rendering, host save-persistence wiring (EEPROM/FRAM/FLASH chips now exist in the core), sound capture, display capture, DSP/media instructions, and other hardware still limit compatibility independently.
 
 ## Scope and hard boundaries
 
@@ -37,7 +37,7 @@ It would **not** by itself make commercial games playable. Missing 3D geometry/r
 - Reproducing the firmware menu, cartridge menu, Wi-Fi setup, or PictoChat.
 - Guaranteeing behavior for software that depends on undocumented BIOS timing, bugs, or internal RAM contents. The real-BIOS path remains the fallback for that software.
 - Solving encrypted retail ROMs without a user-supplied key table. Existing direct boot leaves encrypted secure areas unchanged without a key table, and BIOS-driven encrypted KEY1 card traffic in Duet's emulated controller likewise cannot be decoded without the user-supplied key table. A BIOS-free path has the same legal/technical limit unless the user supplies a key table.
-- Making 3D, save chips, sound capture, or other missing hardware appear implemented.
+- Making 3D, host save persistence, sound capture, or other missing hardware appear implemented.
 
 ## Proposed architecture
 
@@ -129,7 +129,7 @@ Each phase ends with tests and documentation before the next begins. Phases 1-3 
 | 4. BIOS-free boot mode | Add boot orchestration and `EmulatorSession`/JNI/Android mode selection; keep firmware/direct boot intact. | A synthetic cartridge boots from both CPUs with zero BIOS/firmware assets; optional real BIOS/firmware paths still pass their full suites; mode-switch/reset and error diagnostics tested. |
 | 5. Compatibility hardening | Add local-only real-game probes (not CI fixtures) with milestone logging: SWIs used, abort vectors, display/audio/input state, unhandled services. Fix only demonstrated hardware/HLE bugs with regressions. | A compatibility matrix records boot method, exact ROM title/code, observed frames/audio/input, and remaining failures without claiming gameplay beyond evidence. Optional real-BIOS fallback remains green. |
 
-Estimate the effort as several focused milestones rather than a single change: Phase 3's service table is the largest correctness surface, and Phase 5 will expose missing hardware beyond BIOS (notably 3D, save chips, and sound capture). Do not schedule or advertise a release, tag, or APK until the chosen phase's tests and independent review are complete.
+Estimate the effort as several focused milestones rather than a single change: Phase 3's service table is the largest correctness surface, and Phase 5 will expose missing hardware beyond BIOS (notably 3D, host save persistence/backing wiring, and sound capture). Do not schedule or advertise a release, tag, or APK until the chosen phase's tests and independent review are complete.
 
 ## Validation and non-copyright strategy
 

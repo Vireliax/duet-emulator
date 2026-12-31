@@ -324,6 +324,12 @@ void GameCardController::cancelSpi(unsigned slot) noexcept {
 void GameCardController::tick(std::uint64_t cycle) noexcept {
     currentCycle_ = cycle;
 
+    if (cartridge_ != nullptr) {
+        if (BackupMemory* backup = cartridge_->backupMemory()) {
+            backup->tick(cycle);
+        }
+    }
+
     for (unsigned slot = 0u; slot < kSlotCount; ++slot) {
         Slot& s = slots_[slot];
         if (s.spiBusy && cycle >= s.spiBusyUntil) {

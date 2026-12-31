@@ -45,6 +45,7 @@ Machine::Machine()
       gameCard_(),
       firmware_(),
       touchscreen_(),
+      powerman_(),
       spi_(),
       boot_(),
       bus_(memory_, videoMemory_, display_, arm9Interrupts_, arm7Interrupts_,
@@ -66,6 +67,7 @@ Machine::Machine()
     keypad_.attach(cpu::CpuModel::Arm7Tdmi, &arm7Interrupts_);
     audio_.attachMemory(&readArm7SoundMemory, &bus_);
     gameCard_.attachIrq(&raiseGameCardIrq, this);
+    spi_.attachPowerman(&powerman_);
     spi_.attachFirmware(&firmware_);
     spi_.attachTouchscreen(&touchscreen_);
     spi_.attachIrq(&raiseSpiIrq, &arm7Interrupts_);
@@ -92,9 +94,11 @@ void Machine::reset() {
     audio_.reset();
     gameCard_.reset();
     touchscreen_.reset();
+    powerman_.reset();
     spi_.reset();
     boot_.reset();
     masterCycles_ = 0u;
+    rtcInterruptPrevious_ = false;
 }
 
 void Machine::serviceDisplayTriggers(std::uint64_t cycle) noexcept {
@@ -149,6 +153,17 @@ void Machine::stepMasterCycle() {
     audio_.tickMasterCycle();
     arm9Math_.tick();
     rtc_.tickMasterCycle();
+    // RTC /INT is wired to the SIO SI input. With RCNT in general-purpose
+    // mode (bit 15 set, bit 14 clear) and the SI interrupt enabled (bit 8),
+    // a high-to-low transition of /INT raises ARM7 IRQ 7. Enabling the
+    // interrupt while /INT is already low does not create an edge.
+    if (rtc_.interruptAsserted() && !rtcInterruptPrevious_) {
+        const std::uint16_t rcnt = keypad_.rcnt();
+        if ((rcnt & 0xC000u) == 0x8000u && (rcnt & 0x0100u) != 0u) {
+            arm7Interrupts_.raise(1u << InterruptController::kRtcBit);
+        }
+    }
+    rtcInterruptPrevious_ = rtc_.interruptAsserted();
 
     // Timers advance first so an overflow on this tick is visible in IF when
     // the CPUs are sampled for interrupts on the same tick.

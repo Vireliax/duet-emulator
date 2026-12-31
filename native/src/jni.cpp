@@ -493,6 +493,17 @@ Java_dev_duet_emulator_MainActivity_nativeSetButtons(
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_dev_duet_emulator_MainActivity_nativeSetExtraInputs(
+    JNIEnv* /* env */, jobject /* activity */, jlong handle, jint mask) {
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    NativeSession* native = lookup(handle);
+    if (native != nullptr) {
+        native->session->setExtraInputs(static_cast<std::uint8_t>(
+            mask & EmulatorSession::kExtraInputMask));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_dev_duet_emulator_MainActivity_nativeSetTouch(
     JNIEnv* /* env */, jobject /* activity */, jlong handle, jboolean active,
     jint x, jint y, jint pressure) {

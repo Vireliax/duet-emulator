@@ -39,6 +39,7 @@ public:
     // IRQ bit assignments used by system devices.
     static constexpr unsigned kTimer0Bit = 3u;
     static constexpr unsigned kTimer3Bit = 6u;
+    static constexpr unsigned kRtcBit = 7u;  // ARM7 SIO/RTC */INT falling edge
     static constexpr unsigned kDma0Bit = 8u;
     static constexpr unsigned kDma3Bit = 11u;
     static constexpr unsigned kKeypadBit = 12u;

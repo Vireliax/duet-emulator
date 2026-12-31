@@ -165,7 +165,7 @@ void Rtc::cmdRead() noexcept {
         output_[2] = dateTime_[6];
         break;
     case 0x10u:  // alarm 1 / frequency duty
-        if ((status2_ & 0x04u) != 0u) {
+        if ((status2_ & 0x0Fu) == 0x04u) {
             output_[0] = alarm1_[0];
             output_[1] = alarm1_[1];
             output_[2] = alarm1_[2];
@@ -215,7 +215,7 @@ void Rtc::cmdWrite(std::uint8_t value) noexcept {
         }
         break;
     case 0x10u:
-        if ((status2_ & 0x04u) != 0u) {
+        if ((status2_ & 0x0Fu) == 0x04u) {
             if (inputPos_ >= 1u && inputPos_ <= 3u) {
                 alarm1_[inputPos_ - 1u] = value;
             }
@@ -435,11 +435,53 @@ void Rtc::countSecond() noexcept {
     }
 }
 
+bool Rtc::interruptAsserted() const noexcept {
+    const bool int1 = (status2_ & 0x0Fu) == 0x04u &&
+                      (status1_ & 0x10u) != 0u;
+    const bool int2 = (status2_ & 0x40u) != 0u &&
+                      (status1_ & 0x20u) != 0u;
+    return int1 || int2;
+}
+
+bool Rtc::alarmMatches(const std::uint8_t alarm[3]) const noexcept {
+    // Each field's bit 7 is its compare enable; disabled fields match any
+    // value. The hour comparison includes the AM/PM bit in 24-hour mode.
+    if ((alarm[0] & 0x80u) != 0u &&
+        (alarm[0] & 0x07u) != (dateTime_[3] & 0x07u)) {
+        return false;
+    }
+    if ((alarm[1] & 0x80u) != 0u) {
+        if ((alarm[1] & 0x3Fu) != (dateTime_[4] & 0x3Fu) ||
+            (alarm[1] & 0x40u) != (dateTime_[4] & 0x40u)) {
+            return false;
+        }
+    }
+    if ((alarm[2] & 0x80u) != 0u &&
+        (alarm[2] & 0x7Fu) != (dateTime_[5] & 0x7Fu)) {
+        return false;
+    }
+    return true;
+}
+
+void Rtc::evaluateAlarms() noexcept {
+    // Alarms are evaluated at the minute boundary (second == 00).
+    if (dateTime_[6] != 0x00u) {
+        return;
+    }
+    if ((status2_ & 0x0Fu) == 0x04u && alarmMatches(alarm1_)) {
+        status1_ = static_cast<std::uint8_t>(status1_ | 0x10u);
+    }
+    if ((status2_ & 0x40u) != 0u && alarmMatches(alarm2_)) {
+        status1_ = static_cast<std::uint8_t>(status1_ | 0x20u);
+    }
+}
+
 void Rtc::tickMasterCycle() noexcept {
     ++subsecond_;
     if (subsecond_ >= kMasterClockHz) {
         subsecond_ = 0u;
         countSecond();
+        evaluateAlarms();
     }
 }
 

@@ -170,6 +170,9 @@ public:
     firmware::Firmware& firmware() noexcept { return firmware_; }
     const firmware::Firmware& firmware() const noexcept { return firmware_; }
 
+    Powerman& powerman() noexcept { return powerman_; }
+    const Powerman& powerman() const noexcept { return powerman_; }
+
     SpiController& spi() noexcept { return spi_; }
     const SpiController& spi() const noexcept { return spi_; }
 
@@ -228,10 +231,12 @@ private:
     cart::GameCardController gameCard_;
     firmware::Firmware firmware_;
     Touchscreen touchscreen_;
+    Powerman powerman_;
     SpiController spi_;
     BootController boot_;
     SystemBus bus_;
     std::uint64_t masterCycles_ = 0u;
+    bool rtcInterruptPrevious_ = false;
 };
 
 }  // namespace duet::system

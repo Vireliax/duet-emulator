@@ -4,6 +4,29 @@ All notable changes to Duet are documented here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Highlights
+
+- **More DS hardware in the core (unreleased work on `feat/hardware-completion`).** This branch adds concrete EEPROM/FRAM/FLASH save chips with a host backing-store interface, the Powerman power-management SPI device, host-controllable `EXTKEYIN` X/Y/DEBUG/hinge inputs, and RTC alarm flags with the `/INT` falling-edge ARM7 IRQ 7. These pieces are implemented and covered by synthetic host tests in the core, but save persistence is not wired into the session/Android loader yet, Powerman does not gate engines, and no new release, tag, APK, or merge to `main` has been made.
+- **Full hardware gap audit.** `docs/hardware-audit.md` records all 24 audited areas (4 implemented, 15 partial, 5 missing), boot/function impact, dependencies, P0-P3 priorities, and remaining gaps. Duet still has no 3D, sound/display capture, microphone, complete wireless/multiplayer, BIOS-free HLE, or firmware menu, and no commercial game has been shown to reach its title screen or be playable.
+
+### Added
+
+- Added `docs/hardware-audit.md`: a full Nintendo DS hardware/emulator gap audit covering CPU, memory/CP15/TCM/caches, interrupts/timers/DMA/IPC/scheduler, 2D/3D graphics, VRAM/display capture/timing, audio/capture/microphone, Game Card/encryption/save hardware, firmware/BIOS/boot/settings, SPI/RTC/touchscreen/power, input, wireless/multiplayer foundations, and additional DS hardware, with exact test counts and next priorities.
+- Added concrete save chips in `native/include/duet/cart/backup_chip.h` / `native/src/cart/backup_chip.cpp`: `SaveChipBase`, host `BackupStorage`, `EepromBackupMemory` (0.5 KiB 8+1-bit and 8/32/64 KiB 16-bit and 128 KiB 24-bit layouts with documented page sizes, quarter/half/all `WP` protection, status-only `SRWD`, busy timing, WREN/WRDI/RDSR/WRSR with RDID returning `0xFF`, and `reset()` retaining data and `WP`/`SRWD`), `FramBackupMemory` (8/32 KiB documented sizes plus 24-bit form, immediate in-memory writes with storage commit on `/CS` release or `reset()`, no WIP), and `FlashBackupMemory` (24-bit addresses, 256-byte pages, 64 KiB sectors, WREN/WRDI/RDSR/RDID, READ/FAST READ, page program, `0A` page write that erases the addressed page before writing, page/sector erase, deep power-down/release, optional `00` prefix, modelled busy delays). `Machine` ticks the mounted backup chip; session/Android save-chip selection and host persistence remain unwired.
+- Added `Powerman` (`native/include/duet/system/powerman.h`, `native/src/system/powerman.cpp`) as SPI device 0: index-register protocol, old-DS/DS-Lite register mirroring, control/battery/microphone/DS-Lite brightness registers, and host battery/external-power flags; register model only, with no audio/video/backlight/shutdown gating yet. `SpiController` and `Machine` attach and reset it; reserved device 3 remains absent.
+- Added host-only `EXTKEYIN` X/Y/DEBUG/hinge inputs (`Touchscreen::setExtraButtons()`, `EmulatorSession::setExtraInputs()`/`extraInputs()`, `kExtraInputX/Y/Debug/HingeClosed`/`kExtraInputMask`): idle `EXTKEYIN` stays `0x7F`, pressed flags clear bits 0/1/3, hinge-closed sets bit 7, and pause/stop/start/release/reset clear them. JNI adds `nativeSetExtraInputs`; Android maps gamepad `KEYCODE_BUTTON_X`/`Y` to the X/Y extra flags and clears the mask on input release. DEBUG/hinge have no Android UI.
+- Added RTC alarm support in `native/include/duet/system/rtc.h` / `native/src/system/rtc.cpp`: alarm 1/2 compare fields with per-field enable bits, minute-boundary evaluation (hour compare includes AM/PM), read-to-clear status-1 flags, persistent general-purpose bits, and active-low `/INT` assertion while an enabled alarm flag is set. `Machine` wires `/INT` to SIO SI, raising ARM7 IRQ 7 only on a high-to-low edge when `RCNT` is in general-purpose mode (`(rcnt & 0xC000) == 0x8000`) and SI interrupt enable bit 8 is set; enabling bit 8 while `/INT` is already low does not create an edge.
+- Added regression coverage for save chips (EEPROM/FRAM/FLASH commands, busy, protection and post-reset protection retention, `0A` page erase of untouched bytes, boundaries, `BackupStorage`, AUXSPI integration), Powerman, `EXTKEYIN` host inputs, RTC alarms/flags/IRQ 7 (including AM/PM comparison in 24- and 12-hour modes), and session extra-input masking/clearing.
+
+### Changed
+
+- Reconciled `README.md`, `docs/architecture.md`, `docs/game-card.md`, `docs/boot.md`, `docs/audio.md`, `docs/execution.md`, `docs/android.md`, `docs/bios-independence.md`, and `docs/performance.md` with the implemented save chips, Powerman, host extra inputs, RTC alarms/IRQ 7, and remaining gaps.
+
+### Verification
+
+- All eight host suites pass on 2026-12-31: **90,393 checks, 0 failures** (CPU 28,630; memory 723; CPU-memory 25,000; audio 3,166; cart 4,610; system 20,878; boot 6,879; session 507).
+- The Android JNI/Kotlin changes are not locally compiled: this host has no Android SDK, no JDK 17, and no `local.properties` (only Java 8 and `gradlew.bat`); Android CI's `./gradlew :app:assembleDebug` (JDK 17/NDK 27) is the first compile check. No Android device/emulator run is available locally.
+
 ## [0.2.0] - 2026-12-31
 
 ### Highlights
