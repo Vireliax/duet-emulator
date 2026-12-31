@@ -89,6 +89,10 @@ constexpr std::uint32_t armStrReg(std::uint32_t rd, std::uint32_t rn) {
     return 0xE5800000u | ((rn & 0xFu) << 16) | ((rd & 0xFu) << 12);
 }
 
+constexpr std::uint32_t armStrbReg(std::uint32_t rd, std::uint32_t rn) {
+    return 0xE5C00000u | ((rn & 0xFu) << 16) | ((rd & 0xFu) << 12);
+}
+
 constexpr std::uint32_t armAddImm(std::uint32_t rd, std::uint32_t rn, std::uint32_t imm) {
     return 0xE2800000u | ((rn & 0xFu) << 16) | ((rd & 0xFu) << 12) | (imm & 0xFFu);
 }
@@ -568,14 +572,10 @@ void testMmioAccessRulesThroughSystemBus() {
     // Unmapped gaps and registers that belong to other milestones or to DSi
     // mode are rejected on both CPUs, leaving sentinels untouched.
     const std::uint32_t gaps[] = {
-        0x04000134u,  // after KEYCNT
         0x04000140u,
         0x0400020Cu,  // before IME
         0x04000218u,  // IE2 would be DSi7-only; not on original DS
         0x0400021Cu,  // IF2 would be DSi7-only
-        0x04000240u,
-        0x04000244u,
-        0x04000248u,
     };
     for (std::uint32_t address : gaps) {
         for (CpuModel cpu : {kArm9, kArm7}) {
@@ -634,9 +634,17 @@ void testSystemBusMemoryFallbackAndWramCnt() {
     DUET_CHECK(m.bus().read8(kArm9, kWramCnt, byte));
     DUET_CHECK(byte == 2u);
 
-    // 0x04000000 and 0x04000004 are the display controller registers added
-    // in M7, not the interrupt controller; an unimplemented display-adjacent
-    // address such as 0x04000060 (3D display control) stays unmapped.
+    // 0x04000000 and 0x04000004 are display controller registers, not
+    // interrupt-controller registers. DISP3DCNT at 0x04000060 is a 16-bit
+    // ARM9-only 3D display-control stub: control bits are stored, status bits
+    // 12-13 always read zero, and wide/ARM7 accesses remain unmapped.
+    std::uint16_t disp3d = 0xFFFFu;
+    DUET_CHECK(m.bus().read16(kArm9, 0x04000060u, disp3d));
+    DUET_CHECK(disp3d == 0u);
+    DUET_CHECK(m.bus().write16(kArm9, 0x04000060u, 0xFFFFu));
+    DUET_CHECK(m.bus().read16(kArm9, 0x04000060u, disp3d));
+    DUET_CHECK(disp3d == 0x4FFFu);
+    DUET_CHECK(!m.bus().read16(kArm7, 0x04000060u, disp3d));
     DUET_CHECK(!m.bus().read32(kArm9, 0x04000060u, value));
     DUET_CHECK(!m.bus().read32(kArm7, 0x04000062u, value));
     DUET_CHECK(!m.bus().write32(kArm9, 0x04000060u, 0xFFFFFFFFu));
@@ -1477,6 +1485,30 @@ void testKeypadThroughSystemBus() {
     DUET_CHECK(m.arm9().irqLine());
     DUET_CHECK(!m.arm7Interrupts().line());
 
+    // RCNT (0x04000134) is an ARM7-only 16-bit debug serial latch with byte
+    // views; it resets to 0x8000. Pokemon HeartGold's ARM7 reads it with LDRH
+    // during early boot, so the access must not abort.
+    std::uint8_t byteValue = 0u;
+    DUET_CHECK(m.bus().read16(kArm7, Keypad::kRcntAddress, value));
+    DUET_CHECK(value == Keypad::kRcntResetValue);
+    DUET_CHECK(m.bus().read8(kArm7, Keypad::kRcntAddress, byteValue));
+    DUET_CHECK(byteValue == 0x00u);
+    DUET_CHECK(m.bus().read8(kArm7, Keypad::kRcntAddress + 1u, byteValue));
+    DUET_CHECK(byteValue == 0x80u);
+    DUET_CHECK(!m.bus().read16(kArm9, Keypad::kRcntAddress, value));
+    DUET_CHECK(!m.bus().read8(kArm9, Keypad::kRcntAddress, byteValue));
+    DUET_CHECK(m.bus().write16(kArm7, Keypad::kRcntAddress, 0x1234u));
+    DUET_CHECK(m.bus().read16(kArm7, Keypad::kRcntAddress, value));
+    DUET_CHECK(value == 0x1234u);
+    DUET_CHECK(m.bus().write8(kArm7, Keypad::kRcntAddress, 0xABu));
+    DUET_CHECK(m.bus().write8(kArm7, Keypad::kRcntAddress + 1u, 0xCDu));
+    DUET_CHECK(m.bus().read16(kArm7, Keypad::kRcntAddress, value));
+    DUET_CHECK(value == 0xCDABu);
+    DUET_CHECK(!m.bus().write16(kArm9, Keypad::kRcntAddress, 0x0000u));
+    DUET_CHECK(!m.bus().write32(kArm7, Keypad::kRcntAddress, 0x00000000u));
+    DUET_CHECK(m.bus().read16(kArm7, Keypad::kRcntAddress, value));
+    DUET_CHECK(value == 0xCDABu);
+
     // Acknowledge through the bus; holding the key does not re-raise.
     DUET_CHECK(m.bus().write32(kArm9, kIf, 1u << 12));
     DUET_CHECK(m.arm9Interrupts().pending() == 0u);
@@ -1522,8 +1554,15 @@ void testMachineResetClearsNewComponents() {
     DUET_CHECK(m.bus().write32(kArm7, kIme, 1u));
     DUET_CHECK(m.bus().write16(kArm9, kKeyCnt, 0x4001u));
     DUET_CHECK(m.bus().write16(kArm7, kKeyCnt, 0x4001u));
+    DUET_CHECK(m.bus().write16(kArm7, Keypad::kRcntAddress, 0x1234u));
     m.keypad().setButton(Keypad::Button::A, true);
     DUET_CHECK(m.bus().write32(kArm9, 0x02000010u, 0xCAFEBABEu));
+    DUET_CHECK(m.bus().write16(kArm9, Arm9Math::kBaseAddress, 1u));
+    DUET_CHECK(m.bus().write32(kArm9, Arm9Math::kBaseAddress + 0x10u,
+                               0x11111111u));
+    DUET_CHECK(m.bus().write16(kArm9, Arm9Math::kBaseAddress + 0x30u, 1u));
+    DUET_CHECK(m.bus().write32(kArm9, Arm9Math::kBaseAddress + 0x38u,
+                               0x22222222u));
 
     // Let the CPU counters and timers run for a while (CPUs will execute the
     // loop code; IF bits accumulate and keypad IRQ is pending).
@@ -1531,6 +1570,10 @@ void testMachineResetClearsNewComponents() {
     DUET_CHECK(m.masterCycles() != 0u);
     DUET_CHECK(m.arm9Interrupts().pending() != 0u);
     DUET_CHECK(m.arm7Interrupts().pending() != 0u);
+
+    // Dirty the ARM7 HALT latch too; reset must release it.
+    DUET_CHECK(m.bus().write8(kArm7, Arm7Halt::kAddress, 0x80u));
+    DUET_CHECK(m.arm7Halt().halted());
 
     m.reset();
 
@@ -1541,6 +1584,7 @@ void testMachineResetClearsNewComponents() {
     DUET_CHECK(m.arm7().mode() == ProcessorMode::Supervisor);
     DUET_CHECK(m.arm9().cpsr() == 0xD3u);
     DUET_CHECK(m.arm7().cpsr() == 0xD3u);
+    DUET_CHECK(!m.arm7Halt().halted());
 
     DUET_CHECK(m.arm9Interrupts().pending() == 0u);
     DUET_CHECK(m.arm7Interrupts().pending() == 0u);
@@ -1569,6 +1613,12 @@ void testMachineResetClearsNewComponents() {
     DUET_CHECK(m.bus().read16(kArm9, kKeyCnt, half));
     DUET_CHECK(half == 0u);
     DUET_CHECK(m.bus().read16(kArm7, kKeyCnt, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.bus().read16(kArm7, Keypad::kRcntAddress, half));
+    DUET_CHECK(half == Keypad::kRcntResetValue);
+    DUET_CHECK(m.bus().read16(kArm9, Arm9Math::kBaseAddress, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(m.bus().read16(kArm9, Arm9Math::kBaseAddress + 0x30u, half));
     DUET_CHECK(half == 0u);
     DUET_CHECK(!m.keypad().pressedMask());
 
@@ -2999,11 +3049,49 @@ void testM7VramBankControlsPalettesAndOam() {
         DUET_CHECK(vm.readBankControl(bank) == 0u);
     }
 
-    // Width and CPU ownership checks. (0x04000247 is the separate WRAMCNT
-    // register covered by the M6 tests.)
-    DUET_CHECK(!bus.write16(kArm9, VideoMemory::kBankControlAddresses[0], 0x0081u));
-    DUET_CHECK(!bus.read16(kArm9, VideoMemory::kBankControlAddresses[0], half));
-    DUET_CHECK(vm.readBankControl(0u) == 0u);
+    // Aligned 16/32-bit ARM9 accesses decompose across the addressed
+    // VRAMCNT bytes (HeartGold writes VRAMCNT_A-D with one word). A word at
+    // 0x04000244 also reaches WRAMCNT at 0x04000247; a word at 0x04000248
+    // ignores its unused high half. ARM7 byte ownership is unchanged.
+    DUET_CHECK(bus.write16(kArm9, 0x04000240u, 0x8281u));
+    DUET_CHECK(vm.readBankControl(0u) == 0x81u);
+    DUET_CHECK(vm.readBankControl(1u) == 0x82u);
+    DUET_CHECK(bus.read16(kArm9, 0x04000240u, half) && half == 0x8281u);
+    DUET_CHECK(bus.write32(kArm9, 0x04000240u, 0x84838281u));
+    DUET_CHECK(vm.readBankControl(0u) == 0x81u);
+    DUET_CHECK(vm.readBankControl(1u) == 0x82u);
+    DUET_CHECK(vm.readBankControl(2u) == 0x83u);
+    DUET_CHECK(vm.readBankControl(3u) == 0x84u);
+    DUET_CHECK(bus.read32(kArm9, 0x04000240u, word) && word == 0x84838281u);
+    DUET_CHECK(bus.write16(kArm9, 0x04000244u, 0x8587u));
+    DUET_CHECK(vm.readBankControl(4u) == 0x87u);
+    DUET_CHECK(vm.readBankControl(5u) == 0x85u);
+    DUET_CHECK(bus.read16(kArm9, 0x04000244u, half) && half == 0x8587u);
+    DUET_CHECK(bus.write32(kArm9, 0x04000244u, 0x03020101u));
+    DUET_CHECK(vm.readBankControl(4u) == 0x01u);
+    DUET_CHECK(vm.readBankControl(5u) == 0x01u);
+    DUET_CHECK(vm.readBankControl(6u) == 0x02u);
+    DUET_CHECK(m.memory().wramControl() == 0x03u);
+    DUET_CHECK(bus.read32(kArm9, 0x04000244u, word) && word == 0x03020101u);
+    DUET_CHECK(bus.write16(kArm9, 0x04000248u, 0x8381u));
+    DUET_CHECK(vm.readBankControl(7u) == 0x81u);
+    DUET_CHECK(vm.readBankControl(8u) == 0x83u);
+    DUET_CHECK(bus.read16(kArm9, 0x04000248u, half) && half == 0x8381u);
+    DUET_CHECK(bus.write32(kArm9, 0x04000248u, 0xFFFFFFFFu));
+    DUET_CHECK(vm.readBankControl(7u) == 0x83u);
+    DUET_CHECK(vm.readBankControl(8u) == 0x83u);
+    DUET_CHECK(bus.read32(kArm9, 0x04000248u, word) && word == 0x00008383u);
+    DUET_CHECK(!bus.read16(kArm7, 0x04000240u, half));
+    DUET_CHECK(!bus.write16(kArm7, 0x04000240u, 0xFFFFu));
+    DUET_CHECK(!bus.read32(kArm7, 0x04000240u, word));
+    DUET_CHECK(!bus.write32(kArm7, 0x04000240u, 0xFFFFFFFFu));
+    DUET_CHECK(bus.write32(kArm9, 0x04000240u, 0u));
+    DUET_CHECK(bus.write32(kArm9, 0x04000244u, 0u));
+    DUET_CHECK(bus.write32(kArm9, 0x04000248u, 0u));
+    DUET_CHECK(m.memory().wramControl() == 0u);
+    for (unsigned bank = 0u; bank < VideoMemory::kBankCount; ++bank) {
+        DUET_CHECK(vm.readBankControl(bank) == 0u);
+    }
     DUET_CHECK(!bus.write8(kArm7, VideoMemory::kBankControlAddresses[1], 0x81u));
     DUET_CHECK(!bus.read8(kArm7, VideoMemory::kBankControlAddresses[1], byte));
     DUET_CHECK(!bus.write8(kArm7, 0x04000248u, 0x81u));
@@ -3262,6 +3350,103 @@ void testM7VramMappingOverlapAndWindowRules() {
     DUET_CHECK(bus.write8(kArm9, VideoMemory::kBankControlAddresses[8], 0x83u));
     DUET_CHECK(bus.read32(kArm9, 0x06200000u, word) && word == 0u);
     DUET_CHECK(bus.read16(kArm9, 0x06600000u, half) && half == 0u);
+}
+
+void testPowerControlRegistersThroughSystemBus() {
+    constexpr std::uint32_t kPowerCnt = DisplayController::kPowerCntAddress;
+    Machine m;
+    SystemBus& bus = m.bus();
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+    std::uint8_t byte = 0u;
+
+    // Reset clears both CPU-specific views of 0x04000304.
+    DUET_CHECK(bus.read16(kArm9, kPowerCnt, half) && half == 0u);
+    DUET_CHECK(bus.read32(kArm9, kPowerCnt, word) && word == 0u);
+    DUET_CHECK(bus.read16(kArm7, kPowerCnt, half) && half == 0u);
+    DUET_CHECK(bus.read32(kArm7, kPowerCnt, word) && word == 0u);
+
+    // POWCNT1 (ARM9) implements bits 0, 1, 2, 3, 9 and 15 only. This is the
+    // halfword read/OR/write sequence HeartGold uses during startup.
+    DUET_CHECK(bus.write16(kArm9, kPowerCnt, 0xFFFFu));
+    DUET_CHECK(bus.read16(kArm9, kPowerCnt, half) && half == 0x820Fu);
+    DUET_CHECK(bus.read32(kArm9, kPowerCnt, word) && word == 0x0000820Fu);
+    DUET_CHECK(m.display().readPowerCnt1() == 0x820Fu);
+
+    // POWCNT2 (ARM7) is a separate view at the same address and implements
+    // only bits 0-1; writes to one CPU do not affect the other.
+    DUET_CHECK(bus.read16(kArm7, kPowerCnt, half) && half == 0u);
+    DUET_CHECK(bus.write16(kArm7, kPowerCnt, 0xFFFFu));
+    DUET_CHECK(bus.read16(kArm7, kPowerCnt, half) && half == 0x0003u);
+    DUET_CHECK(bus.read32(kArm7, kPowerCnt, word) && word == 0x00000003u);
+    DUET_CHECK(m.display().readPowerCnt2() == 0x0003u);
+    DUET_CHECK(bus.read16(kArm9, kPowerCnt, half) && half == 0x820Fu);
+
+    // Word writes mask the low half and ignore the unused upper half.
+    DUET_CHECK(bus.write32(kArm9, kPowerCnt, 0xFFFFFFFFu));
+    DUET_CHECK(bus.read32(kArm9, kPowerCnt, word) && word == 0x0000820Fu);
+    DUET_CHECK(bus.write32(kArm7, kPowerCnt, 0xFFFFFFFFu));
+    DUET_CHECK(bus.read32(kArm7, kPowerCnt, word) && word == 0x00000003u);
+
+    // Clear individual documented bits; unused bits never become set.
+    DUET_CHECK(bus.write16(kArm9, kPowerCnt, 0x8001u));
+    DUET_CHECK(bus.read16(kArm9, kPowerCnt, half) && half == 0x8001u);
+    DUET_CHECK(bus.write16(kArm7, kPowerCnt, 0x0001u));
+    DUET_CHECK(bus.read16(kArm7, kPowerCnt, half) && half == 0x0001u);
+
+    // Both are 16-bit registers; byte accesses are rejected without change.
+    DUET_CHECK(!bus.read8(kArm9, kPowerCnt, byte));
+    DUET_CHECK(!bus.write8(kArm9, kPowerCnt, 0xFFu));
+    DUET_CHECK(!bus.read8(kArm7, kPowerCnt, byte));
+    DUET_CHECK(!bus.write8(kArm7, kPowerCnt, 0xFFu));
+    DUET_CHECK(bus.read16(kArm9, kPowerCnt, half) && half == 0x8001u);
+    DUET_CHECK(bus.read16(kArm7, kPowerCnt, half) && half == 0x0001u);
+
+    // Reset aborts stored state back to zero for both registers.
+    m.reset();
+    DUET_CHECK(bus.read16(kArm9, kPowerCnt, half) && half == 0u);
+    DUET_CHECK(bus.read16(kArm7, kPowerCnt, half) && half == 0u);
+}
+
+void testGeometryStatusRegisterStub() {
+    constexpr std::uint32_t kGxStat = DisplayController::kGxStatAddress;
+    constexpr std::uint32_t kEmpty = DisplayController::kGxStatFifoLessThanHalf |
+                                     DisplayController::kGxStatFifoEmpty;
+    Machine m;
+    SystemBus& bus = m.bus();
+    std::uint32_t word = 0u;
+    std::uint16_t half = 0u;
+    std::uint8_t byte = 0u;
+
+    // GXSTAT is an ARM9-only 32-bit register. With no geometry engine or
+    // command FIFO modeled, it reports the FIFO as empty and less than half
+    // full, with no busy flags and a clear stack error at reset.
+    DUET_CHECK(bus.read32(kArm9, kGxStat, word) && word == kEmpty);
+    DUET_CHECK(!bus.read32(kArm7, kGxStat, word));
+    DUET_CHECK(!bus.write32(kArm7, kGxStat, 0xC0000000u));
+    DUET_CHECK(!bus.read16(kArm9, kGxStat, half));
+    DUET_CHECK(!bus.write16(kArm9, kGxStat, 0xFFFFu));
+    DUET_CHECK(!bus.read16(kArm9, kGxStat + 2u, half));
+    DUET_CHECK(!bus.read8(kArm9, kGxStat, byte));
+    DUET_CHECK(!bus.write8(kArm9, kGxStat, 0xFFu));
+
+    // Bits 30-31 are the stored FIFO IRQ mode; all other writable bits are
+    // ignored, and bits 25-26 always describe the empty stub FIFO.
+    DUET_CHECK(bus.write32(kArm9, kGxStat, 0xFFFFFFFFu));
+    DUET_CHECK(bus.read32(kArm9, kGxStat, word));
+    DUET_CHECK(word == (0xC0000000u | kEmpty));
+    DUET_CHECK(m.display().readGxStat() == (0xC0000000u | kEmpty));
+    DUET_CHECK(bus.write32(kArm9, kGxStat, 0x40000000u));
+    DUET_CHECK(bus.read32(kArm9, kGxStat, word));
+    DUET_CHECK(word == (0x40000000u | kEmpty));
+    // Writing bit 15 (stack-error acknowledge) does not make it readable.
+    DUET_CHECK(bus.write32(kArm9, kGxStat, 0x00008000u));
+    DUET_CHECK(bus.read32(kArm9, kGxStat, word) && word == kEmpty);
+
+    // Reset clears the stored IRQ mode and restores the stub's idle status.
+    DUET_CHECK(bus.write32(kArm9, kGxStat, 0x80000000u));
+    m.reset();
+    DUET_CHECK(bus.read32(kArm9, kGxStat, word) && word == kEmpty);
 }
 
 void testM7DisplayRegistersAndTiming() {
@@ -4465,9 +4650,73 @@ void testM11DisplayRegistersAndExtendedPalettes() {
         DUET_CHECK(display.readMasterBright(DisplayController::kEngineA) ==
                    DisplayController::kMasterBrightMask);
 
-        // 3D display control stays unmapped.
+        // Wide accesses span adjacent 16-bit display registers: BG0/1CNT and
+        // BG2/3CNT, each BG's HOFS/VOFS pair, affine PA/PB and PC/PD pairs,
+        // window pairs, WININ/WINOUT, and BLDCNT/BLDALPHA.
+        DUET_CHECK(bus.write32(kArm9, 0x04000008u, 0xAABBCCDDu));
+        DUET_CHECK(bus.read32(kArm9, 0x04000008u, word));
+        DUET_CHECK(word == 0xAABBCCDDu);
+        DUET_CHECK(display.readBgCnt(DisplayController::kEngineA, 0u) == 0xCCDDu);
+        DUET_CHECK(display.readBgCnt(DisplayController::kEngineA, 1u) == 0xAABBu);
+        DUET_CHECK(bus.write32(kArm9, 0x0400000Cu, 0x13572468u));
+        DUET_CHECK(bus.read32(kArm9, 0x0400000Cu, word));
+        DUET_CHECK(word == 0x13572468u);
+        DUET_CHECK(display.readBgCnt(DisplayController::kEngineA, 2u) == 0x2468u);
+        DUET_CHECK(display.readBgCnt(DisplayController::kEngineA, 3u) == 0x1357u);
+
+        DUET_CHECK(bus.write32(kArm9, 0x0400001Cu, 0x01234567u));
+        DUET_CHECK(bus.read32(kArm9, 0x0400001Cu, word));
+        DUET_CHECK(word == 0x01234567u);
+        DUET_CHECK(display.readBgHOffset(DisplayController::kEngineA, 3u) == 0x4567u);
+        DUET_CHECK(display.readBgVOffset(DisplayController::kEngineA, 3u) == 0x0123u);
+        DUET_CHECK(bus.write32(kArm9, 0x04001010u, 0x11223344u));
+        DUET_CHECK(bus.read32(kArm9, 0x04001010u, word));
+        DUET_CHECK(word == 0x11223344u);
+        DUET_CHECK(display.readBgHOffset(DisplayController::kEngineB, 0u) == 0x3344u);
+        DUET_CHECK(display.readBgVOffset(DisplayController::kEngineB, 0u) == 0x1122u);
+
+        DUET_CHECK(bus.write32(kArm9, 0x04000020u, 0x12345678u));
+        DUET_CHECK(bus.read32(kArm9, 0x04000020u, word));
+        DUET_CHECK(word == 0x12345678u);
+        DUET_CHECK(display.readBgParam(DisplayController::kEngineA, 0u, 0u) == 0x5678u);
+        DUET_CHECK(display.readBgParam(DisplayController::kEngineA, 0u, 1u) == 0x1234u);
+        DUET_CHECK(bus.write32(kArm9, 0x04001034u, 0x89ABCDEFu));
+        DUET_CHECK(bus.read32(kArm9, 0x04001034u, word));
+        DUET_CHECK(word == 0x89ABCDEFu);
+        DUET_CHECK(display.readBgParam(DisplayController::kEngineB, 1u, 2u) == 0xCDEFu);
+        DUET_CHECK(display.readBgParam(DisplayController::kEngineB, 1u, 3u) == 0x89ABu);
+
+        DUET_CHECK(bus.write32(kArm9, 0x04000040u, 0x89ABCDEFu));
+        DUET_CHECK(bus.read32(kArm9, 0x04000040u, word));
+        DUET_CHECK(word == 0x89ABCDEFu);
+        DUET_CHECK(display.readWinH(DisplayController::kEngineA, 0u) == 0xCDEFu);
+        DUET_CHECK(display.readWinH(DisplayController::kEngineA, 1u) == 0x89ABu);
+        DUET_CHECK(bus.write32(kArm9, 0x04001044u, 0x11223344u));
+        DUET_CHECK(bus.read32(kArm9, 0x04001044u, word));
+        DUET_CHECK(word == 0x11223344u);
+        DUET_CHECK(display.readWinV(DisplayController::kEngineB, 0u) == 0x3344u);
+        DUET_CHECK(display.readWinV(DisplayController::kEngineB, 1u) == 0x1122u);
+
+        DUET_CHECK(bus.write32(kArm9, 0x04000048u, 0xFFFF1234u));
+        DUET_CHECK(bus.read32(kArm9, 0x04000048u, word));
+        DUET_CHECK(word == 0x3F3F1234u);
+        DUET_CHECK(display.readWinIn(DisplayController::kEngineA) == 0x1234u);
+        DUET_CHECK(display.readWinOut(DisplayController::kEngineA) == 0x3F3Fu);
+        DUET_CHECK(bus.write32(kArm9, 0x04000050u, 0xFFFFABCDu));
+        DUET_CHECK(bus.read32(kArm9, 0x04000050u, word));
+        DUET_CHECK(word == 0x1F1F2BCDu);
+        DUET_CHECK(display.readBldCnt(DisplayController::kEngineA) == 0x2BCDu);
+        DUET_CHECK(display.readBldAlpha(DisplayController::kEngineA) == 0x1F1Fu);
+
+        // DISP3DCNT is a 16-bit ARM9-only stub: control bits are stored,
+        // underflow/overflow status bits 12-13 are write-1-to-clear no-ops
+        // that always read zero, and wide/ARM7 accesses stay unmapped.
+        DUET_CHECK(bus.write16(kArm9, 0x04000060u, 0x7FFFu));
+        DUET_CHECK(bus.read16(kArm9, 0x04000060u, half));
+        DUET_CHECK(half == DisplayController::kDisp3dCntMask);
+        DUET_CHECK(display.readDisp3dCnt() == DisplayController::kDisp3dCntMask);
         DUET_CHECK(!bus.read32(kArm9, 0x04000060u, word));
-        DUET_CHECK(!bus.write16(kArm9, 0x04000060u, 0x0001u));
+        DUET_CHECK(!bus.write16(kArm7, 0x04000060u, 0x0001u));
 
         // reset() clears all new registers on both engines.
         display.reset();
@@ -4491,6 +4740,7 @@ void testM11DisplayRegistersAndExtendedPalettes() {
             DUET_CHECK(display.readBldY(engine) == 0u);
             DUET_CHECK(display.readMasterBright(engine) == 0u);
         }
+        DUET_CHECK(display.readDisp3dCnt() == 0u);
     }
 
     // --- Extended palette backing stores and CPU unmapping ---
@@ -5615,8 +5865,11 @@ void testM8SoundRegistersThroughSystemBus() {
         DUET_CHECK(!bus.read16(kArm7, m8ChannelReg(channel, 8u), half));
         DUET_CHECK(!bus.read16(kArm7, m8ChannelReg(channel, 10u), half));
         DUET_CHECK(!bus.read32(kArm7, m8ChannelReg(channel, 12u), word));
-        DUET_CHECK(!bus.read32(kArm9, m8ChannelReg(channel, 0u), word));
-        DUET_CHECK(!bus.write32(kArm9, m8ChannelReg(channel, 0u), 0xFFFFFFFFu));
+        DUET_CHECK(bus.read32(kArm9, m8ChannelReg(channel, 0u), word));
+        DUET_CHECK(word == 0u);
+        DUET_CHECK(bus.write32(kArm9, m8ChannelReg(channel, 0u), 0xFFFFFFFFu));
+        DUET_CHECK(bus.read32(kArm7, m8ChannelReg(channel, 0u), word));
+        DUET_CHECK(word == 0u);
     }
 
     // CNT: writable mask 0xFF7F837F with bit 31 reading live busy state.
@@ -5653,16 +5906,24 @@ void testM8SoundRegistersThroughSystemBus() {
     DUET_CHECK(word == 0u);
     DUET_CHECK(!m.audio().channelBusy(15u));
 
-    // Write-only channel registers reject writes from the wrong CPU and
-    // unsupported widths.
+    // Write-only channel registers reject unsupported widths on ARM7. The
+    // wrong-CPU (ARM9) path is ignored by hardware and must not abort.
     DUET_CHECK(bus.write32(kArm7, m8ChannelReg(0u, 4u), 0xFFFFFFFFu));
     DUET_CHECK(bus.write16(kArm7, m8ChannelReg(0u, 8u), 0x1234u));
     DUET_CHECK(bus.write16(kArm7, m8ChannelReg(0u, 10u), 0xFFFFu));
     DUET_CHECK(bus.write32(kArm7, m8ChannelReg(0u, 12u), 0xFFFFFFFFu));
-    DUET_CHECK(!bus.write32(kArm9, m8ChannelReg(0u, 4u), 0u));
-    DUET_CHECK(!bus.write16(kArm9, m8ChannelReg(0u, 8u), 0u));
-    DUET_CHECK(!bus.write16(kArm9, m8ChannelReg(0u, 10u), 0u));
-    DUET_CHECK(!bus.write32(kArm9, m8ChannelReg(0u, 12u), 0u));
+    DUET_CHECK(bus.write32(kArm9, m8ChannelReg(0u, 4u), 0u));
+    DUET_CHECK(bus.write16(kArm9, m8ChannelReg(0u, 8u), 0u));
+    DUET_CHECK(bus.write16(kArm9, m8ChannelReg(0u, 10u), 0u));
+    DUET_CHECK(bus.write32(kArm9, m8ChannelReg(0u, 12u), 0u));
+    // Pokemon HeartGold ARM9 code clears SOUND4SAD/SOUND5SAD with word stores
+    // at 0x04000444/0x04000454; on DS these wrong-CPU stores are ignored.
+    DUET_CHECK(bus.write32(kArm9, 0x04000444u, 0u));
+    DUET_CHECK(bus.write32(kArm9, 0x04000454u, 0u));
+    DUET_CHECK(bus.read32(kArm9, 0x04000444u, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, 0x04000454u, word) && word == 0u);
+    DUET_CHECK(!bus.write32(kArm9, 0x04000508u, 0u));
+    DUET_CHECK(!bus.write32(kArm9, 0x04000445u, 0u));
     DUET_CHECK(!bus.write16(kArm7, m8ChannelReg(0u, 4u), 0u));
     DUET_CHECK(!bus.write8(kArm7, m8ChannelReg(0u, 4u), 0u));
     DUET_CHECK(!bus.write32(kArm7, m8ChannelReg(0u, 8u), 0u));
@@ -5697,9 +5958,12 @@ void testM8SoundRegistersThroughSystemBus() {
     DUET_CHECK(word == 0x0000BF7Fu);
     DUET_CHECK(!bus.write16(kArm7, kM8SoundCnt + 2u, 0u));
     DUET_CHECK(!bus.write8(kArm7, kM8SoundCnt + 2u, 0u));
-    DUET_CHECK(!bus.read16(kArm9, kM8SoundCnt, half));
-    DUET_CHECK(!bus.write16(kArm9, kM8SoundCnt, 0xFFFFu));
-    DUET_CHECK(!bus.write32(kArm9, kM8SoundCnt, 0xFFFFFFFFu));
+    DUET_CHECK(bus.read16(kArm9, kM8SoundCnt, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(bus.write16(kArm9, kM8SoundCnt, 0xFFFFu));
+    DUET_CHECK(bus.read32(kArm9, kM8SoundCnt, word));
+    DUET_CHECK(word == 0u);
+    DUET_CHECK(bus.write32(kArm9, kM8SoundCnt, 0xFFFFFFFFu));
     DUET_CHECK(m.audio().readSoundCnt() == 0xBF7Fu);
 
     // SOUNDBIAS: resets to 0x200, mask 0x03FF, 16/32-bit accepted.
@@ -5713,8 +5977,11 @@ void testM8SoundRegistersThroughSystemBus() {
     DUET_CHECK(word == 0x000003FFu);
     DUET_CHECK(!bus.write8(kArm7, kM8SoundBias, 0u));
     DUET_CHECK(!bus.write16(kArm7, kM8SoundBias + 2u, 0u));
-    DUET_CHECK(!bus.read16(kArm9, kM8SoundBias, half));
-    DUET_CHECK(!bus.write16(kArm9, kM8SoundBias, 0u));
+    DUET_CHECK(bus.read16(kArm9, kM8SoundBias, half));
+    DUET_CHECK(half == 0u);
+    DUET_CHECK(bus.write16(kArm9, kM8SoundBias, 0u));
+    DUET_CHECK(bus.read32(kArm9, kM8SoundBias, word));
+    DUET_CHECK(word == 0u);
     DUET_CHECK(m.audio().readSoundBias() == 0x03FFu);
 
     // Capture units 0x04000508-0x0400051F are deliberately not implemented.
@@ -6024,9 +6291,8 @@ void testGameCardRegistersThroughSystemBus() {
     std::uint16_t half = 0u;
     std::uint32_t word = 0u;
 
-    // Native widths only for the Game Card window.
-    DUET_CHECK(!m.bus().read8(kArm9, kCardAuxSpiCnt, byte));
-    DUET_CHECK(!m.bus().write8(kArm9, kCardAuxSpiCnt, 0u));
+    // AUXSPICNT has 16-bit and byte-lane access at +0/+1; its 32-bit view
+    // and the other Game Card register widths remain rejected.
     DUET_CHECK(!m.bus().read32(kArm9, kCardAuxSpiCnt, word));
     DUET_CHECK(!m.bus().write32(kArm9, kCardAuxSpiCnt, 0u));
     DUET_CHECK(!m.bus().read16(kArm9, kCardAuxSpiData, half));
@@ -6049,6 +6315,26 @@ void testGameCardRegistersThroughSystemBus() {
         DUET_CHECK(m.bus().read8(kArm9, kCardCommand + i, byte));
         DUET_CHECK(byte == 0u);
     }
+
+    // AUXSPICNT byte lanes merge into the 16-bit register and preserve the
+    // other byte; each CPU keeps its own copy. HeartGold writes 0xC0 to
+    // the high byte at +1 during card setup.
+    DUET_CHECK(m.bus().read8(kArm9, kCardAuxSpiCnt, byte) && byte == 0u);
+    DUET_CHECK(m.bus().read8(kArm9, kCardAuxSpiCnt + 1u, byte) && byte == 0u);
+    DUET_CHECK(m.bus().write8(kArm9, kCardAuxSpiCnt + 1u, 0xC0u));
+    DUET_CHECK(m.bus().read16(kArm9, kCardAuxSpiCnt, half) && half == 0xC000u);
+    DUET_CHECK(m.bus().read8(kArm9, kCardAuxSpiCnt, byte) && byte == 0u);
+    DUET_CHECK(m.bus().read8(kArm9, kCardAuxSpiCnt + 1u, byte) && byte == 0xC0u);
+    DUET_CHECK(m.bus().write8(kArm9, kCardAuxSpiCnt, 0xFFu));
+    DUET_CHECK(m.bus().read16(kArm9, kCardAuxSpiCnt, half) && half == 0xC043u);
+    DUET_CHECK(m.bus().write8(kArm9, kCardAuxSpiCnt + 1u, 0xFFu));
+    DUET_CHECK(m.bus().read16(kArm9, kCardAuxSpiCnt, half) && half == 0xE043u);
+    DUET_CHECK(m.bus().read8(kArm9, kCardAuxSpiCnt + 1u, byte) && byte == 0xE0u);
+    DUET_CHECK(m.bus().read16(kArm7, kCardAuxSpiCnt, half) && half == 0u);
+    DUET_CHECK(m.bus().write8(kArm7, kCardAuxSpiCnt + 1u, 0x80u));
+    DUET_CHECK(m.bus().read16(kArm7, kCardAuxSpiCnt, half) && half == 0x8000u);
+    DUET_CHECK(m.bus().read8(kArm7, kCardAuxSpiCnt, byte) && byte == 0u);
+    DUET_CHECK(m.bus().read16(kArm9, kCardAuxSpiCnt, half) && half == 0xE043u);
 
     // Both CPUs have private copies of AUXSPICNT/AUXSPIDATA/ROMCTRL/seeds.
     DUET_CHECK(m.bus().write16(kArm9, kCardAuxSpiCnt, 0xFFFFu));
@@ -6115,6 +6401,78 @@ void testGameCardRegistersThroughSystemBus() {
     DUET_CHECK(m.bus().write32(kArm9, kCardData, 0xDEADBEEFu));
     DUET_CHECK(m.bus().read32(kArm9, kCardData, word));
     DUET_CHECK(word == 0xFFFFFFFFu);
+}
+
+// Regression for Pokemon HeartGold's ARM9 GBA-slot presence check: after
+// configuring EXMEMCNT for 18-cycle GBA ROM timing it reads header byte 0xB2
+// (the fixed GBA value 0x96) at 0x080000B2. With no GBA cartridge inserted the
+// slot must return the documented open-bus values instead of a data abort.
+void testGbaSlotOpenBusThroughSystemBus() {
+    Machine m;
+    std::uint8_t byte = 0u;
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+
+    // Reset EXMEMCNT is 0x6000 (ARM9 owns the GBA slot, 10-cycle ROM timing).
+    // Program 6-cycle timing (bits 2-3 = 2, bit 4 = 0): open bus is address/2.
+    DUET_CHECK(m.bus().write16(kArm9, kExmemCnt, 0x6008u));
+    DUET_CHECK(m.bus().read16(kArm9, 0x08000004u, half));
+    DUET_CHECK(half == 0x0002u);
+    DUET_CHECK(m.bus().read8(kArm9, 0x08000004u, byte));
+    DUET_CHECK(byte == 0x02u);
+    DUET_CHECK(m.bus().read8(kArm9, 0x08000005u, byte));
+    DUET_CHECK(byte == 0x00u);
+    DUET_CHECK(m.bus().read32(kArm9, 0x08000000u, word));
+    DUET_CHECK(word == 0x00010000u);
+    // Deselected ARM7 reads zero from the same address.
+    DUET_CHECK(m.bus().read8(kArm7, 0x08000000u, byte));
+    DUET_CHECK(byte == 0u);
+    DUET_CHECK(m.bus().read32(kArm7, 0x08000000u, word));
+    DUET_CHECK(word == 0u);
+
+    // 18-cycle timing (bits 2-3 = 3): selected CPU sees High-Z 0xFF/0xFFFF.
+    DUET_CHECK(m.bus().write16(kArm9, kExmemCnt, 0x600Cu));
+    DUET_CHECK(m.bus().read8(kArm9, 0x080000B2u, byte));
+    DUET_CHECK(byte == 0xFFu);
+    DUET_CHECK(m.bus().read16(kArm9, 0x080000B2u, half));
+    DUET_CHECK(half == 0xFFFFu);
+    DUET_CHECK(m.bus().read32(kArm9, 0x08000000u, word));
+    DUET_CHECK(word == 0xFFFFFFFFu);
+
+    // Bit 7 switches GBA-slot ownership to ARM7; local timing is per CPU.
+    DUET_CHECK(m.bus().write16(kArm9, kExmemCnt, 0x608Cu));
+    DUET_CHECK(m.bus().write16(kArm7, kExmemCnt, 0x000Cu));
+    DUET_CHECK(m.bus().read16(kArm7, kExmemCnt, half));
+    DUET_CHECK(half == 0x608Cu);
+    DUET_CHECK(m.bus().read16(kArm7, 0x08000000u, half));
+    DUET_CHECK(half == 0xFFFFu);
+    DUET_CHECK(m.bus().read16(kArm9, 0x08000000u, half));
+    DUET_CHECK(half == 0u);
+
+    // GBA-slot SRAM window: 0xFF when selected, 0x00 when deselected.
+    DUET_CHECK(m.bus().read8(kArm7, 0x0A000000u, byte));
+    DUET_CHECK(byte == 0xFFu);
+    DUET_CHECK(m.bus().read32(kArm7, 0x0A000000u, word));
+    DUET_CHECK(word == 0xFFFFFFFFu);
+    DUET_CHECK(m.bus().read8(kArm9, 0x0A000000u, byte));
+    DUET_CHECK(byte == 0u);
+    DUET_CHECK(m.bus().read32(kArm9, 0x0A000000u, word));
+    DUET_CHECK(word == 0u);
+
+    // Writes to the ROM and SRAM windows are accepted and ignored.
+    DUET_CHECK(m.bus().write32(kArm7, 0x08000000u, 0x00000000u));
+    DUET_CHECK(m.bus().write16(kArm7, 0x080000B2u, 0x0000u));
+    DUET_CHECK(m.bus().write8(kArm7, 0x0A000000u, 0x00u));
+    DUET_CHECK(m.bus().read16(kArm7, 0x080000B2u, half));
+    DUET_CHECK(half == 0xFFFFu);
+    DUET_CHECK(m.bus().read8(kArm7, 0x0A000000u, byte));
+    DUET_CHECK(byte == 0xFFu);
+
+    // Misaligned halfword/word reads and addresses past the windows fail.
+    DUET_CHECK(!m.bus().read16(kArm7, 0x08000001u, half));
+    DUET_CHECK(!m.bus().read32(kArm7, 0x08000002u, word));
+    DUET_CHECK(!m.bus().read32(kArm9, 0x0B000000u, word));
+    DUET_CHECK(!m.bus().read8(kArm9, 0x0B000000u, byte));
 }
 
 void testGameCardInterruptsMountAndOwnershipThroughMachine() {
@@ -6670,6 +7028,59 @@ void testTouchscreenController() {
     DUET_CHECK(ts.extKeyIn() == 0x007Fu);
 }
 
+// Regression for Pokemon HeartGold's ARM7 SPI flash driver, which writes
+// SPIDATA at 0x040001C2 with a 16-bit STRH. The low byte starts the exchange
+// and the unused upper byte is ignored; rejecting the halfword store raised a
+// data abort during early boot.
+void testSpiDataHalfwordAccessThroughSystemBus() {
+    constexpr std::uint32_t kSpiCnt = SpiController::kSpiCntAddress;
+    constexpr std::uint32_t kSpiData = SpiController::kSpiDataAddress;
+    Machine m;
+    std::uint16_t value16 = 0u;
+    std::uint8_t value8 = 0u;
+    DUET_CHECK(m.bus().read16(kArm7, kSpiData, value16));
+    DUET_CHECK(value16 == 0u);
+    DUET_CHECK(!m.bus().read16(kArm9, kSpiData, value16));
+    DUET_CHECK(!m.bus().write16(kArm9, kSpiData, 0x0001u));
+    DUET_CHECK(!m.bus().write32(kArm7, kSpiData, 0x00000001u));
+
+    // Enable device 2 (touchscreen) with CS hold and select x=40.
+    m.touchscreen().setTouch(true, 40u, 30u, 100u);
+    constexpr std::uint16_t kTouchSpiCnt =
+        SpiController::kSpiCntEnable | (2u << 8) | 0x0800u;
+    DUET_CHECK(m.bus().write16(kArm7, kSpiCnt, kTouchSpiCnt));
+
+    // Read-X command (0xD4). High byte 0xAB must be ignored.
+    DUET_CHECK(m.bus().write16(kArm7, kSpiData, 0xABD4u));
+    DUET_CHECK(m.spi().busy());
+    std::uint64_t guard = 0u;
+    while (m.spi().busy() && guard < 100u) {
+        m.stepMasterCycle();
+        ++guard;
+    }
+    DUET_CHECK(!m.spi().busy());
+    DUET_CHECK(m.spi().touchscreenSelected());
+    DUET_CHECK(m.bus().read16(kArm7, kSpiData, value16));
+    DUET_CHECK(value16 == 0u);
+    DUET_CHECK(m.bus().read8(kArm7, kSpiData, value8));
+    DUET_CHECK(value8 == 0u);
+
+    // Dummy byte 0x00 with a non-zero upper byte clocks the reply. x=40
+    // maps to 640; the first reply byte is (640 >> 5) & 0x7F = 0x14.
+    DUET_CHECK(m.bus().write16(kArm7, kSpiData, 0xCD00u));
+    DUET_CHECK(m.spi().busy());
+    guard = 0u;
+    while (m.spi().busy() && guard < 100u) {
+        m.stepMasterCycle();
+        ++guard;
+    }
+    DUET_CHECK(!m.spi().busy());
+    DUET_CHECK(m.bus().read16(kArm7, kSpiData, value16));
+    DUET_CHECK(value16 == 0x0014u);
+    DUET_CHECK(m.bus().read8(kArm7, kSpiData, value8));
+    DUET_CHECK(value8 == 0x14u);
+}
+
 void testTouchscreenSpiAndExtKeyInThroughMachine() {
     constexpr std::uint32_t kExtKeyIn = Touchscreen::kExtKeyInAddress;
     constexpr std::uint32_t kSpiCnt = SpiController::kSpiCntAddress;
@@ -6822,6 +7233,663 @@ void testTouchscreenSpiAndExtKeyInThroughMachine() {
     DUET_CHECK(value16 == 0x007Fu);
 }
 
+void testArm9MathThroughSystemBus() {
+    Machine m;
+    SystemBus& bus = m.bus();
+    constexpr std::uint32_t kBase = Arm9Math::kBaseAddress;
+    constexpr std::uint32_t kDivCnt = kBase + 0x00u;
+    constexpr std::uint32_t kDivNumer = kBase + 0x10u;
+    constexpr std::uint32_t kDivDenom = kBase + 0x18u;
+    constexpr std::uint32_t kDivResult = kBase + 0x20u;
+    constexpr std::uint32_t kDivRem = kBase + 0x28u;
+    constexpr std::uint32_t kSqrtCnt = kBase + 0x30u;
+    constexpr std::uint32_t kSqrtResult = kBase + 0x34u;
+    constexpr std::uint32_t kSqrtParam = kBase + 0x38u;
+
+    std::uint32_t word = 0u;
+    std::uint32_t high = 0u;
+    std::uint16_t half = 0u;
+
+    // Reset state: everything zero, neither unit busy.
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half) && half == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivNumer, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivDenom, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivRem, word) && word == 0u);
+    DUET_CHECK(bus.read16(kArm9, kSqrtCnt, half) && half == 0u);
+    DUET_CHECK(bus.read32(kArm9, kSqrtResult, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kSqrtParam, word) && word == 0u);
+
+    // ARM9-only: ARM7 accesses are rejected without changing state.
+    DUET_CHECK(!bus.read32(kArm7, kDivNumer, word));
+    DUET_CHECK(!bus.read16(kArm7, kDivCnt, half));
+    DUET_CHECK(!bus.write32(kArm7, kDivNumer, 0x12345678u));
+    DUET_CHECK(!bus.write16(kArm7, kDivCnt, 1u));
+    DUET_CHECK(bus.read32(kArm9, kDivNumer, word) && word == 0u);
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half) && half == 0u);
+
+    // Result registers are read-only.
+    DUET_CHECK(!bus.write32(kArm9, kDivResult, 0xDEADBEEFu));
+    DUET_CHECK(!bus.write32(kArm9, kDivResult + 4u, 0xDEADBEEFu));
+    DUET_CHECK(!bus.write32(kArm9, kDivRem, 0xDEADBEEFu));
+    DUET_CHECK(!bus.write32(kArm9, kSqrtResult, 0xDEADBEEFu));
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 0u);
+
+    // 32/32 signed division: -7 / 2 = -3 remainder -1, sign-extended to 64.
+    DUET_CHECK(bus.write16(kArm9, kDivCnt, 0u));
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half));
+    DUET_CHECK(half == Arm9Math::kDivBusy);
+    DUET_CHECK(bus.write32(kArm9, kDivNumer, 0xFFFFFFF9u));  // -7
+    DUET_CHECK(bus.write32(kArm9, kDivDenom, 2u));
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half) && half == Arm9Math::kDivBusy);
+    m.runMasterCycles(17u);
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half) && half == Arm9Math::kDivBusy);
+    // Results stay at the previous value while busy.
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 0u);
+    m.runMasterCycles(1u);
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half) && half == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 0xFFFFFFFDu);
+    DUET_CHECK(bus.read32(kArm9, kDivResult + 4u, high) && high == 0xFFFFFFFFu);
+    DUET_CHECK(bus.read32(kArm9, kDivRem, word) && word == 0xFFFFFFFFu);
+    DUET_CHECK(bus.read32(kArm9, kDivRem + 4u, high) && high == 0xFFFFFFFFu);
+
+    // Narrower reads of the 64-bit operand/result words work too (the
+    // HeartGold fault used a word LDMIA beginning at DIV_NUMER; libnds-style
+    // code also uses halfword and byte loads).
+    DUET_CHECK(bus.read16(kArm9, kDivNumer, half) && half == 0xFFF9u);
+    DUET_CHECK(bus.read16(kArm9, kDivNumer + 2u, half) && half == 0xFFFFu);
+    DUET_CHECK(bus.read16(kArm9, kDivNumer + 4u, half) && half == 0u);
+    DUET_CHECK(bus.read16(kArm9, kDivNumer + 6u, half) && half == 0u);
+    std::uint8_t byte = 0u;
+    DUET_CHECK(bus.read8(kArm9, kDivResult, byte) && byte == 0xFDu);
+    DUET_CHECK(bus.read8(kArm9, kDivResult + 7u, byte) && byte == 0xFFu);
+    // Byte-lane write: low byte of numerator becomes 0x05, high bytes keep
+    // 0xFFFFFF so the value is still -7.
+    DUET_CHECK(bus.write8(kArm9, kDivNumer, 0x05u));
+    m.runMasterCycles(18u);
+    DUET_CHECK(bus.read32(kArm9, kDivNumer, word) && word == 0xFFFFFF05u);
+
+    // INT32_MIN / -1 clamps to INT32_MIN with the 32-bit overflow upper-word
+    // complement (GBATEK/melonDS): 0x0000000080000000, remainder 0.
+    DUET_CHECK(bus.write16(kArm9, kDivCnt, 0u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer, 0x80000000u));
+    DUET_CHECK(bus.write32(kArm9, kDivDenom, 0xFFFFFFFFu));
+    m.runMasterCycles(18u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 0x80000000u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult + 4u, high) && high == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivRem, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivRem + 4u, high) && high == 0u);
+
+    // Divide by zero, positive numerator: quotient -1, remainder = numerator,
+    // DIVCNT bit 14 set.
+    DUET_CHECK(bus.write16(kArm9, kDivCnt, 0u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer, 5u));
+    DUET_CHECK(bus.write32(kArm9, kDivDenom, 0u));
+    m.runMasterCycles(18u);
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half) &&
+               half == Arm9Math::kDivByZero);
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 0xFFFFFFFFu);
+    DUET_CHECK(bus.read32(kArm9, kDivResult + 4u, high) && high == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivRem, word) && word == 5u);
+    DUET_CHECK(bus.read32(kArm9, kDivRem + 4u, high) && high == 0u);
+
+    // Divide by zero, negative numerator: quotient has upper word inverted.
+    DUET_CHECK(bus.write16(kArm9, kDivCnt, 0u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer, 0xFFFFFFFBu));  // -5
+    DUET_CHECK(bus.write32(kArm9, kDivDenom, 0u));
+    m.runMasterCycles(18u);
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half) &&
+               half == Arm9Math::kDivByZero);
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 1u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult + 4u, high) && high == 0xFFFFFFFFu);
+    DUET_CHECK(bus.read32(kArm9, kDivRem, word) && word == 0xFFFFFFFBu);
+    DUET_CHECK(bus.read32(kArm9, kDivRem + 4u, high) && high == 0xFFFFFFFFu);
+
+    // 64/32 mode (1, and its reserved alias 3): (1 << 32) / 2 = 1 << 31.
+    for (std::uint16_t mode : {std::uint16_t{1u}, std::uint16_t{3u}}) {
+        DUET_CHECK(bus.write16(kArm9, kDivCnt, mode));
+        DUET_CHECK(bus.write32(kArm9, kDivNumer, 0u));
+        DUET_CHECK(bus.write32(kArm9, kDivNumer + 4u, 1u));
+        DUET_CHECK(bus.write32(kArm9, kDivDenom, 2u));
+        DUET_CHECK(bus.read16(kArm9, kDivCnt, half) &&
+                   (half & 0x3FFFu) == mode &&
+                   (half & Arm9Math::kDivBusy) != 0u);
+        m.runMasterCycles(33u);
+        DUET_CHECK(bus.read16(kArm9, kDivCnt, half) &&
+                   (half & 0x3FFFu) == mode &&
+                   (half & Arm9Math::kDivBusy) != 0u);
+        m.runMasterCycles(1u);
+        DUET_CHECK(bus.read16(kArm9, kDivCnt, half) && half == mode);
+        DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 0x80000000u);
+        DUET_CHECK(bus.read32(kArm9, kDivResult + 4u, high) && high == 0u);
+        DUET_CHECK(bus.read32(kArm9, kDivRem, word) && word == 0u);
+        DUET_CHECK(bus.read32(kArm9, kDivRem + 4u, high) && high == 0u);
+    }
+
+    // 64/64 mode: -9 / 4 = -2 remainder -1.
+    DUET_CHECK(bus.write16(kArm9, kDivCnt, 2u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer, 0xFFFFFFF7u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer + 4u, 0xFFFFFFFFu));
+    DUET_CHECK(bus.write32(kArm9, kDivDenom, 4u));
+    DUET_CHECK(bus.write32(kArm9, kDivDenom + 4u, 0u));
+    m.runMasterCycles(34u);
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half) && half == 2u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 0xFFFFFFFEu);
+    DUET_CHECK(bus.read32(kArm9, kDivResult + 4u, high) && high == 0xFFFFFFFFu);
+    DUET_CHECK(bus.read32(kArm9, kDivRem, word) && word == 0xFFFFFFFFu);
+    DUET_CHECK(bus.read32(kArm9, kDivRem + 4u, high) && high == 0xFFFFFFFFu);
+
+    // 64/64 INT64_MIN / -1 clamps to INT64_MIN, remainder 0.
+    DUET_CHECK(bus.write16(kArm9, kDivCnt, 2u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer, 0u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer + 4u, 0x80000000u));
+    DUET_CHECK(bus.write32(kArm9, kDivDenom, 0xFFFFFFFFu));
+    DUET_CHECK(bus.write32(kArm9, kDivDenom + 4u, 0xFFFFFFFFu));
+    m.runMasterCycles(34u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult + 4u, high) && high == 0x80000000u);
+    DUET_CHECK(bus.read32(kArm9, kDivRem, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivRem + 4u, high) && high == 0u);
+
+    // 64/64 uses the full 64-bit denominator: (1 << 32) / (1 << 32) = 1.
+    DUET_CHECK(bus.write16(kArm9, kDivCnt, 2u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer, 0u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer + 4u, 1u));
+    DUET_CHECK(bus.write32(kArm9, kDivDenom, 0u));
+    DUET_CHECK(bus.write32(kArm9, kDivDenom + 4u, 1u));
+    m.runMasterCycles(34u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 1u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult + 4u, high) && high == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivRem, word) && word == 0u);
+
+    // In 64/32 mode only the low denominator word is used, but the DIV0 flag
+    // tests the full 64-bit denominator (so a zero low word with non-zero high
+    // produces the divide-by-zero result without setting bit 14).
+    DUET_CHECK(bus.write16(kArm9, kDivCnt, 1u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer, 5u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer + 4u, 0u));
+    DUET_CHECK(bus.write32(kArm9, kDivDenom, 0u));
+    DUET_CHECK(bus.write32(kArm9, kDivDenom + 4u, 1u));
+    m.runMasterCycles(34u);
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half) && half == 1u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 0xFFFFFFFFu);
+    DUET_CHECK(bus.read32(kArm9, kDivResult + 4u, high) && high == 0xFFFFFFFFu);
+    DUET_CHECK(bus.read32(kArm9, kDivRem, word) && word == 5u);
+
+    // A 32-bit write to DIVCNT sets the mode from the low bits; the busy bit
+    // reads back in the upper 16 bits of a word load.
+    DUET_CHECK(bus.write32(kArm9, kDivCnt, 0x00000002u));
+    DUET_CHECK(bus.read32(kArm9, kDivCnt, word));
+    DUET_CHECK(word == 0x00008002u);
+    m.runMasterCycles(34u);
+    DUET_CHECK(bus.read32(kArm9, kDivCnt, word) && word == 2u);
+
+    // Square root, 32-bit mode: sqrt(144) = 12, busy for 13 clocks.
+    DUET_CHECK(bus.write16(kArm9, kSqrtCnt, 0u));
+    DUET_CHECK(bus.write32(kArm9, kSqrtParam, 144u));
+    DUET_CHECK(bus.write32(kArm9, kSqrtParam + 4u, 0u));
+    DUET_CHECK(bus.read16(kArm9, kSqrtCnt, half) &&
+               half == Arm9Math::kSqrtBusy);
+    m.runMasterCycles(12u);
+    DUET_CHECK(bus.read16(kArm9, kSqrtCnt, half) &&
+               half == Arm9Math::kSqrtBusy);
+    m.runMasterCycles(1u);
+    DUET_CHECK(bus.read16(kArm9, kSqrtCnt, half) && half == 0u);
+    DUET_CHECK(bus.read32(kArm9, kSqrtResult, word) && word == 12u);
+    DUET_CHECK(bus.read16(kArm9, kSqrtResult, half) && half == 12u);
+    DUET_CHECK(bus.read16(kArm9, kSqrtResult + 2u, half) && half == 0u);
+
+    // 32-bit mode ignores the high parameter word.
+    DUET_CHECK(bus.write16(kArm9, kSqrtCnt, 0u));
+    DUET_CHECK(bus.write32(kArm9, kSqrtParam, 100u));
+    DUET_CHECK(bus.write32(kArm9, kSqrtParam + 4u, 0xFFFFFFFFu));
+    m.runMasterCycles(13u);
+    DUET_CHECK(bus.read32(kArm9, kSqrtResult, word) && word == 10u);
+
+    // 64-bit mode: sqrt(1 << 62) = 1 << 31, sqrt(UINT64_MAX) = UINT32_MAX.
+    DUET_CHECK(bus.write16(kArm9, kSqrtCnt, 1u));
+    DUET_CHECK(bus.write32(kArm9, kSqrtParam, 0u));
+    DUET_CHECK(bus.write32(kArm9, kSqrtParam + 4u, 0x40000000u));
+    m.runMasterCycles(13u);
+    DUET_CHECK(bus.read16(kArm9, kSqrtCnt, half) && half == 1u);
+    DUET_CHECK(bus.read32(kArm9, kSqrtResult, word) && word == 0x80000000u);
+    DUET_CHECK(bus.write32(kArm9, kSqrtParam, 0xFFFFFFFFu));
+    DUET_CHECK(bus.write32(kArm9, kSqrtParam + 4u, 0xFFFFFFFFu));
+    m.runMasterCycles(13u);
+    DUET_CHECK(bus.read32(kArm9, kSqrtResult, word) && word == 0xFFFFFFFFu);
+
+    // Reset aborts in-flight work and clears operands, results and flags.
+    DUET_CHECK(bus.write16(kArm9, kDivCnt, 1u));
+    DUET_CHECK(bus.write32(kArm9, kDivNumer, 0x11111111u));
+    DUET_CHECK(bus.write16(kArm9, kSqrtCnt, 1u));
+    DUET_CHECK(bus.write32(kArm9, kSqrtParam, 0x22222222u));
+    m.reset();
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half) && half == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivNumer, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivDenom, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivResult, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kDivRem, word) && word == 0u);
+    DUET_CHECK(bus.read16(kArm9, kSqrtCnt, half) && half == 0u);
+    DUET_CHECK(bus.read32(kArm9, kSqrtResult, word) && word == 0u);
+    DUET_CHECK(bus.read32(kArm9, kSqrtParam, word) && word == 0u);
+    m.runMasterCycles(40u);
+    DUET_CHECK(bus.read16(kArm9, kDivCnt, half) && half == 0u);
+    DUET_CHECK(bus.read16(kArm9, kSqrtCnt, half) && half == 0u);
+
+    // Unmapped/unaligned lanes still reject (SQRTCNT upper bytes are not a
+    // register lane at 0x040002B2).
+    DUET_CHECK(!bus.read16(kArm9, kBase + 0x02u, half));
+    DUET_CHECK(!bus.read16(kArm9, kDivNumer + 1u, half));
+    DUET_CHECK(!bus.read32(kArm9, kDivNumer + 2u, word));
+}
+
+
+// ---------------------------------------------------------------------------
+
+constexpr std::uint32_t kRtc = Rtc::kRtcAddress;
+
+// Bit-bangs an RTC transaction exactly like the game's ARM7 driver: CS low
+// between transactions, CS+SCK high to start one, then each byte is shifted
+// LSB-first with a falling SCK edge per bit.
+void rtcBegin(Machine& m) {
+    DUET_CHECK(m.bus().write16(kArm7, kRtc, 0x0000u));
+    DUET_CHECK(m.bus().write16(kArm7, kRtc, 0x0006u));
+}
+
+void rtcEnd(Machine& m) {
+    DUET_CHECK(m.bus().write16(kArm7, kRtc, 0x0000u));
+}
+
+void rtcSendByte(Machine& m, std::uint8_t value) {
+    for (unsigned bit = 0u; bit < 8u; ++bit) {
+        const std::uint16_t low = static_cast<std::uint16_t>(
+            0x0014u | ((value >> bit) & 1u));  // CS, data write, SIO
+        DUET_CHECK(m.bus().write16(kArm7, kRtc, low));
+        DUET_CHECK(m.bus().write16(kArm7, kRtc,
+                                   static_cast<std::uint16_t>(low | 0x0002u)));
+    }
+}
+
+std::uint8_t rtcReceiveByte(Machine& m) {
+    std::uint8_t value = 0u;
+    for (unsigned bit = 0u; bit < 8u; ++bit) {
+        DUET_CHECK(m.bus().write16(kArm7, kRtc, 0x0004u));  // CS, data read, SCK low
+        std::uint16_t port = 0u;
+        DUET_CHECK(m.bus().read16(kArm7, kRtc, port));
+        if ((port & 0x0001u) != 0u) {
+            value = static_cast<std::uint8_t>(value | (1u << bit));
+        }
+        DUET_CHECK(m.bus().write16(kArm7, kRtc, 0x0006u));  // SCK high
+    }
+    return value;
+}
+
+void rtcWriteCommand(Machine& m, std::uint8_t command,
+                     const std::uint8_t* data, unsigned count) {
+    rtcBegin(m);
+    rtcSendByte(m, command);
+    for (unsigned i = 0u; i < count; ++i) {
+        rtcSendByte(m, data[i]);
+    }
+    rtcEnd(m);
+}
+
+void rtcReadCommand(Machine& m, std::uint8_t command, std::uint8_t* data,
+                    unsigned count) {
+    rtcBegin(m);
+    rtcSendByte(m, command);
+    for (unsigned i = 0u; i < count; ++i) {
+        data[i] = rtcReceiveByte(m);
+    }
+    rtcEnd(m);
+}
+
+void testRtcPortOwnershipAndLanes() {
+    Machine m;
+    std::uint8_t byte = 0u;
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+
+    // ARM7-only 16-bit port with byte lanes; 32-bit and ARM9 accesses reject.
+    DUET_CHECK(!m.bus().read32(kArm7, kRtc, word));
+    DUET_CHECK(!m.bus().write32(kArm7, kRtc, 0u));
+    DUET_CHECK(!m.bus().read16(kArm9, kRtc, half));
+    DUET_CHECK(!m.bus().write16(kArm9, kRtc, 0u));
+    DUET_CHECK(!m.bus().read8(kArm9, kRtc, byte));
+    DUET_CHECK(!m.bus().write8(kArm9, kRtc, 0u));
+    DUET_CHECK(m.bus().read16(kArm7, kRtc, half) && half == 0u);
+
+    // Byte writes merge into the 16-bit latch (no clock edges: CS low).
+    DUET_CHECK(m.bus().write8(kArm7, kRtc, 0x10u));
+    DUET_CHECK(m.bus().write8(kArm7, kRtc + 1u, 0x80u));
+    DUET_CHECK(m.bus().read16(kArm7, kRtc, half) && half == 0x8010u);
+    DUET_CHECK(m.bus().read8(kArm7, kRtc, byte) && byte == 0x10u);
+    DUET_CHECK(m.bus().read8(kArm7, kRtc + 1u, byte) && byte == 0x80u);
+    DUET_CHECK(m.bus().write8(kArm7, kRtc, 0x11u));
+    DUET_CHECK(m.bus().read16(kArm7, kRtc, half) && half == 0x8011u);
+    DUET_CHECK(m.bus().write16(kArm7, kRtc, 0u));
+
+    // Reset clears protocol and latch state.
+    m.rtc().writePort(0xFFFFu);
+    m.reset();
+    DUET_CHECK(m.bus().read16(kArm7, kRtc, half) && half == 0u);
+}
+
+void testRtcBitBangReadsWritesAndRollover() {
+    Machine m;
+    std::uint8_t data[7] = {};
+
+    // Deterministic power-on state: 2024-01-01 (Monday), 00:00:00, 24h mode.
+    rtcReadCommand(m, 0x86u, data, 1u);
+    DUET_CHECK(data[0] == 0x02u);
+    rtcReadCommand(m, 0xC6u, data, 1u);
+    DUET_CHECK(data[0] == 0x00u);
+    rtcReadCommand(m, 0xA6u, data, 7u);
+    DUET_CHECK(data[0] == 0x24u);
+    DUET_CHECK(data[1] == 0x01u);
+    DUET_CHECK(data[2] == 0x01u);
+    DUET_CHECK(data[3] == 0x01u);
+    DUET_CHECK(data[4] == 0x00u);
+    DUET_CHECK(data[5] == 0x00u);
+    DUET_CHECK(data[6] == 0x00u);
+
+    // Bit-reversed command encoding is accepted as well: the byte 0x61 is
+    // the reverse of the status-1 read command 0x86.
+    rtcReadCommand(m, 0x61u, data, 1u);
+    DUET_CHECK(data[0] == 0x02u);
+
+    // Free register and clock-adjust register round-trip.
+    const std::uint8_t freeValue[1] = {0x5Au};
+    rtcWriteCommand(m, 0x76u, freeValue, 1u);
+    rtcReadCommand(m, 0xF6u, data, 1u);
+    DUET_CHECK(data[0] == 0x5Au);
+    const std::uint8_t adjustValue[1] = {0x33u};
+    rtcWriteCommand(m, 0x36u, adjustValue, 1u);
+    rtcReadCommand(m, 0xB6u, data, 1u);
+    DUET_CHECK(data[0] == 0x33u);
+
+    // Alarm1 time write/read in 3-byte mode (status2 bit 2).
+    const std::uint8_t status2[1] = {0x04u};
+    rtcWriteCommand(m, 0x46u, status2, 1u);
+    const std::uint8_t alarm1[3] = {0x10u, 0x20u, 0x30u};
+    rtcWriteCommand(m, 0x16u, alarm1, 3u);
+    data[0] = data[1] = data[2] = 0u;
+    rtcReadCommand(m, 0x96u, data, 3u);
+    DUET_CHECK(data[0] == 0x10u && data[1] == 0x20u && data[2] == 0x30u);
+    // Reversed command encodings still use LSB-first payload bytes: write
+    // alarm1 through 0x68 and read it via normal 0x96, then write via 0x16
+    // and read through reversed 0x69.
+    const std::uint8_t alarm1Reversed[3] = {0x11u, 0x21u, 0x31u};
+    rtcWriteCommand(m, 0x68u, alarm1Reversed, 3u);
+    data[0] = data[1] = data[2] = 0u;
+    rtcReadCommand(m, 0x96u, data, 3u);
+    DUET_CHECK(data[0] == 0x11u && data[1] == 0x21u && data[2] == 0x31u);
+    rtcWriteCommand(m, 0x16u, alarm1, 3u);
+    data[0] = data[1] = data[2] = 0u;
+    rtcReadCommand(m, 0x69u, data, 3u);
+    DUET_CHECK(data[0] == 0x10u && data[1] == 0x20u && data[2] == 0x30u);
+    const std::uint8_t alarm2[3] = {0x40u, 0x50u, 0x56u};
+    rtcWriteCommand(m, 0x56u, alarm2, 3u);
+    data[0] = data[1] = data[2] = 0u;
+    rtcReadCommand(m, 0xD6u, data, 3u);
+    DUET_CHECK(data[0] == 0x40u && data[1] == 0x50u && data[2] == 0x56u);
+
+    // Invalid BCD is sanitized to the register minimum on write.
+    const std::uint8_t badTime[3] = {0x29u, 0x60u, 0x75u};
+    rtcWriteCommand(m, 0x66u, badTime, 3u);
+    rtcReadCommand(m, 0xE6u, data, 3u);
+    DUET_CHECK(data[0] == 0x00u && data[1] == 0x00u && data[2] == 0x00u);
+
+    // Set 2024-01-01 23:59:58; one second advances to 23:59:59, the next
+    // rolls over to 2024-01-02 (Tuesday, weekday 2) 00:00:00.
+    const std::uint8_t dateTime[7] = {0x24u, 0x01u, 0x01u, 0x01u,
+                                      0x23u, 0x59u, 0x58u};
+    rtcWriteCommand(m, 0x26u, dateTime, 7u);
+    rtcReadCommand(m, 0xE6u, data, 3u);
+    DUET_CHECK(data[0] == 0x63u && data[1] == 0x59u && data[2] == 0x58u);
+    // Advance through Machine's scheduler rather than ticking the RTC
+    // directly, so rollover also covers the stepMasterCycle() wiring.
+    m.runMasterCycles(Rtc::kMasterClockHz);
+    rtcReadCommand(m, 0xE6u, data, 3u);
+    DUET_CHECK(data[0] == 0x63u && data[1] == 0x59u && data[2] == 0x59u);
+    m.runMasterCycles(Rtc::kMasterClockHz);
+    rtcReadCommand(m, 0xA6u, data, 7u);
+    DUET_CHECK(data[0] == 0x24u && data[1] == 0x01u && data[2] == 0x02u);
+    DUET_CHECK(data[3] == 0x02u && data[4] == 0x00u && data[5] == 0x00u);
+    DUET_CHECK(data[6] == 0x00u);
+
+    // Machine reset restores the deterministic power-on epoch and registers.
+    m.reset();
+    rtcReadCommand(m, 0xA6u, data, 7u);
+    DUET_CHECK(data[0] == 0x24u && data[1] == 0x01u && data[2] == 0x01u);
+    DUET_CHECK(data[3] == 0x01u && data[4] == 0x00u && data[5] == 0x00u);
+    DUET_CHECK(data[6] == 0x00u);
+    rtcReadCommand(m, 0x76u, data, 1u);
+    DUET_CHECK(data[0] == 0x00u);
+    rtcReadCommand(m, 0x46u, data, 1u);
+    DUET_CHECK(data[0] == 0x00u);
+}
+
+void testRtcLeapYearAndStatusReset() {
+    Rtc rtc;
+    std::uint8_t out[7] = {};
+
+    auto writeDateTime = [&rtc](const std::uint8_t values[7]) {
+        auto sendByte = [&rtc](std::uint8_t value) {
+            for (unsigned bit = 0u; bit < 8u; ++bit) {
+                const std::uint16_t low = static_cast<std::uint16_t>(
+                    0x0014u | ((value >> bit) & 1u));
+                rtc.writePort(low);
+                rtc.writePort(static_cast<std::uint16_t>(low | 0x0002u));
+            }
+        };
+        rtc.writePort(0x0000u);
+        rtc.writePort(0x0006u);
+        sendByte(0x26u);
+        for (unsigned i = 0u; i < 7u; ++i) {
+            sendByte(values[i]);
+        }
+        rtc.writePort(0x0000u);
+    };
+    auto readDateTime = [&rtc](std::uint8_t values[7]) {
+        auto sendByte = [&rtc](std::uint8_t value) {
+            for (unsigned bit = 0u; bit < 8u; ++bit) {
+                const std::uint16_t low = static_cast<std::uint16_t>(
+                    0x0014u | ((value >> bit) & 1u));
+                rtc.writePort(low);
+                rtc.writePort(static_cast<std::uint16_t>(low | 0x0002u));
+            }
+        };
+        rtc.writePort(0x0000u);
+        rtc.writePort(0x0006u);
+        sendByte(0xA6u);
+        for (unsigned i = 0u; i < 7u; ++i) {
+            std::uint8_t value = 0u;
+            for (unsigned bit = 0u; bit < 8u; ++bit) {
+                rtc.writePort(0x0004u);
+                if ((rtc.readPort() & 1u) != 0u) {
+                    value = static_cast<std::uint8_t>(value | (1u << bit));
+                }
+                rtc.writePort(0x0006u);
+            }
+            values[i] = value;
+        }
+        rtc.writePort(0x0000u);
+    };
+    auto advanceSecond = [&rtc]() {
+        for (std::uint32_t i = 0u; i < Rtc::kMasterClockHz; ++i) {
+            rtc.tickMasterCycle();
+        }
+    };
+
+    // Leap year: 2024-02-28 23:59:59 -> 2024-02-29 00:00:00.
+    const std::uint8_t leap[7] = {0x24u, 0x02u, 0x28u, 0x03u,
+                                  0x23u, 0x59u, 0x59u};
+    writeDateTime(leap);
+    advanceSecond();
+    readDateTime(out);
+    DUET_CHECK(out[0] == 0x24u && out[1] == 0x02u && out[2] == 0x29u);
+    DUET_CHECK(out[3] == 0x04u && out[4] == 0x00u && out[5] == 0x00u);
+    DUET_CHECK(out[6] == 0x00u);
+
+    // Non-leap year: 2023-02-28 23:59:59 -> 2023-03-01 00:00:00.
+    const std::uint8_t nonLeap[7] = {0x23u, 0x02u, 0x28u, 0x02u,
+                                     0x23u, 0x59u, 0x59u};
+    writeDateTime(nonLeap);
+    advanceSecond();
+    readDateTime(out);
+    DUET_CHECK(out[0] == 0x23u && out[1] == 0x03u && out[2] == 0x01u);
+    DUET_CHECK(out[3] == 0x03u && out[4] == 0x00u && out[5] == 0x00u);
+    DUET_CHECK(out[6] == 0x00u);
+
+    // Status-1 write with reset bit restores hardware-reset register values,
+    // then stores the 24-hour mode bit.
+    rtc.writePort(0x0000u);
+    rtc.writePort(0x0006u);
+    auto sendByte = [&rtc](std::uint8_t value) {
+        for (unsigned bit = 0u; bit < 8u; ++bit) {
+            const std::uint16_t low = static_cast<std::uint16_t>(
+                0x0014u | ((value >> bit) & 1u));
+            rtc.writePort(low);
+            rtc.writePort(static_cast<std::uint16_t>(low | 0x0002u));
+        }
+    };
+    sendByte(0x06u);
+    sendByte(0x03u);  // reset + 24-hour mode
+    rtc.writePort(0x0000u);
+    // Month/day reset to 1, all other date/time fields zero.
+    readDateTime(out);
+    DUET_CHECK(out[0] == 0x00u && out[1] == 0x01u && out[2] == 0x01u);
+    DUET_CHECK(out[3] == 0x00u && out[4] == 0x00u && out[5] == 0x00u);
+    DUET_CHECK(out[6] == 0x00u);
+}
+
+
+// ---------------------------------------------------------------------------
+
+constexpr std::uint32_t kArm7HaltReg = Arm7Halt::kAddress;
+
+void testArm7HaltRegisterThroughSystemBus() {
+    Machine m;
+    std::uint8_t byte = 0u;
+    std::uint16_t half = 0u;
+    std::uint32_t word = 0u;
+
+    // 0x04000301 is an ARM7-only byte command register and reads as zero.
+    DUET_CHECK(m.bus().read8(kArm7, kArm7HaltReg, byte) && byte == 0u);
+    DUET_CHECK(!m.bus().read8(kArm9, kArm7HaltReg, byte));
+    DUET_CHECK(!m.bus().write8(kArm9, kArm7HaltReg, 0x80u));
+    DUET_CHECK(!m.bus().read16(kArm7, kArm7HaltReg, half));
+    DUET_CHECK(!m.bus().write16(kArm7, kArm7HaltReg, 0x0080u));
+    DUET_CHECK(!m.bus().read32(kArm7, kArm7HaltReg, word));
+    DUET_CHECK(!m.bus().write32(kArm7, kArm7HaltReg, 0x00000080u));
+
+    // Only masked value 0x80 latches HALT; 0x40 (GBA mode) and 0xC0 (sleep)
+    // are accepted as unimplemented no-ops, and the low six bits are ignored.
+    DUET_CHECK(m.bus().write8(kArm7, kArm7HaltReg, 0x00u));
+    DUET_CHECK(!m.arm7Halt().halted());
+    DUET_CHECK(m.bus().write8(kArm7, kArm7HaltReg, 0x40u));
+    DUET_CHECK(!m.arm7Halt().halted());
+    DUET_CHECK(m.bus().write8(kArm7, kArm7HaltReg, 0xC0u));
+    DUET_CHECK(!m.arm7Halt().halted());
+    DUET_CHECK(m.bus().write8(kArm7, kArm7HaltReg, 0x3Fu));
+    DUET_CHECK(!m.arm7Halt().halted());
+    DUET_CHECK(m.bus().write8(kArm7, kArm7HaltReg, 0xBFu));
+    DUET_CHECK(m.arm7Halt().halted());
+    DUET_CHECK(m.bus().read8(kArm7, kArm7HaltReg, byte) && byte == 0u);
+    // Writing another command while halted does not clear the latch.
+    DUET_CHECK(m.bus().write8(kArm7, kArm7HaltReg, 0x40u));
+    DUET_CHECK(m.arm7Halt().halted());
+
+    m.reset();
+    DUET_CHECK(!m.arm7Halt().halted());
+}
+
+void testArm7HaltStopsAndWakesOnEnabledInterrupt() {
+    // Synthetic, non-copyrighted ARM7 BIOS image:
+    //   0x00 LDR  r0, [pc, #24]   ; literal at 0x20 = 0x04000301
+    //   0x04 MOV  r1, #0x80
+    //   0x08 STRB r1, [r0]        ; request HALT
+    //   0x0C LDR  r2, [pc, #16]   ; literal at 0x24 = 0x02000004
+    //   0x10 LDR  r3, [r2]
+    //   0x14 ADD  r3, r3, #1
+    //   0x18 STR  r3, [r2]
+    //   0x1C B    0x10
+    //   0x20 .word 0x04000301
+    //   0x24 .word 0x02000004
+    std::vector<std::uint8_t> arm7Image(duet::memory::MemoryBus::kArm7BiosSize, 0u);
+    auto put = [&arm7Image](std::uint32_t address, std::uint32_t word) {
+        arm7Image[address + 0u] = static_cast<std::uint8_t>(word & 0xFFu);
+        arm7Image[address + 1u] = static_cast<std::uint8_t>((word >> 8) & 0xFFu);
+        arm7Image[address + 2u] = static_cast<std::uint8_t>((word >> 16) & 0xFFu);
+        arm7Image[address + 3u] = static_cast<std::uint8_t>((word >> 24) & 0xFFu);
+    };
+    put(0x00u, armLdrLiteral(0u, 24u));
+    put(0x04u, armMovImm(1u, 0x80u));
+    put(0x08u, armStrbReg(1u, 0u));
+    put(0x0Cu, armLdrLiteral(2u, 16u));
+    put(0x10u, armLdrReg(3u, 2u));
+    put(0x14u, armAddImm(3u, 3u, 1u));
+    put(0x18u, armStrReg(3u, 2u));
+    put(0x1Cu, armB(-5));
+    put(0x20u, Arm7Halt::kAddress);
+    put(0x24u, kMainCountArm7);
+
+    Machine m;
+    auto arm9Image = makeCounterBios<duet::memory::MemoryBus::kArm9BiosSize>(kMainCountArm9);
+    DUET_CHECK(m.memory().loadArm9Bios(arm9Image.data(), arm9Image.size()));
+    DUET_CHECK(m.memory().loadArm7Bios(arm7Image.data(), arm7Image.size()));
+
+    // One ARM7 slot per master tick: LDR, MOV, STRB. The fetch after the
+    // store is deferred while the CPU is halted.
+    m.runMasterCycles(3u);
+    DUET_CHECK(m.arm7Halt().halted());
+    DUET_CHECK(m.arm7().pc() == 0x0Cu);
+    std::uint32_t word = 0u;
+    DUET_CHECK(m.bus().read32(kArm7, kMainCountArm7, word) && word == 0u);
+
+    // Timer 0 (IRQ bit 3) overflows every tick but IE is clear: pending alone
+    // must not wake the halted ARM7.
+    DUET_CHECK(m.bus().write16(kArm7, kTimerBase, 0xFFFFu));
+    DUET_CHECK(m.bus().write16(kArm7, kTimerBase + 2u, 0x00C0u));
+    m.runMasterCycles(5u);
+    DUET_CHECK(m.arm7Interrupts().pending() == (1u << 3));
+    DUET_CHECK(!m.arm7Interrupts().line());
+    DUET_CHECK(m.arm7Halt().halted());
+    DUET_CHECK(m.arm7().pc() == 0x0Cu);
+    DUET_CHECK(m.bus().read32(kArm7, kMainCountArm7, word) && word == 0u);
+
+    // Enabling IE bit 3 creates a pending enabled interrupt. IME is still 0
+    // and CPSR.I stays set, so the ARM7 wakes and resumes at 0x0C without
+    // taking an IRQ.
+    DUET_CHECK(m.bus().write32(kArm7, kIe, 1u << 3));
+    DUET_CHECK(!m.arm7Interrupts().line());
+    m.runMasterCycles(1u);
+    DUET_CHECK(!m.arm7Halt().halted());
+    DUET_CHECK(m.arm7().mode() == ProcessorMode::Supervisor);
+    DUET_CHECK(m.arm7().pc() == 0x10u);
+    m.runMasterCycles(3u);  // LDR r3, ADD, STR
+    DUET_CHECK(m.bus().read32(kArm7, kMainCountArm7, word) && word == 1u);
+    DUET_CHECK(m.arm7().pc() == 0x1Cu);
+
+    // Halt again without a machine tick, then enable IME and unmask IRQ.
+    // The already-pending enabled timer interrupt wakes the ARM7 and is taken
+    // on the first resumed slot.
+    DUET_CHECK(m.bus().write8(kArm7, Arm7Halt::kAddress, 0x80u));
+    DUET_CHECK(m.arm7Halt().halted());
+    m.arm7().setCpsr(0x13u);  // Supervisor, ARM, IRQ/FIQ unmasked.
+    DUET_CHECK(m.bus().write32(kArm7, kIme, 1u));
+    DUET_CHECK(m.arm7Interrupts().line());
+    DUET_CHECK(m.arm7().irqLine());
+    m.runMasterCycles(1u);
+    DUET_CHECK(!m.arm7Halt().halted());
+    DUET_CHECK(m.arm7().mode() == ProcessorMode::Irq);
+    DUET_CHECK(m.arm7().pc() == 0x00000018u);
+    DUET_CHECK((m.arm7().cpsr() & 0x80u) != 0u);
+    // No counter progress happened on the IRQ entry slot.
+    DUET_CHECK(m.bus().read32(kArm7, kMainCountArm7, word) && word == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -6849,6 +7917,8 @@ int main() {
     testM7VramBankControlsPalettesAndOam();
     testM7VramMappingOverlapAndWindowRules();
     testM7DisplayRegistersAndTiming();
+    testPowerControlRegistersThroughSystemBus();
+    testGeometryStatusRegisterStub();
     testM7DisplayVBlankHBlankAndVCountIrqs();
     testM7VCountSyncAndM6DmaRegression();
     testM7RendererTextBackgrounds();
@@ -6862,11 +7932,19 @@ int main() {
     testM8SoundRegistersThroughSystemBus();
     testM8SoundPlaybackThroughMachine();
     testGameCardRegistersThroughSystemBus();
+    testGbaSlotOpenBusThroughSystemBus();
     testGameCardInterruptsMountAndOwnershipThroughMachine();
     testGameCardDmaIntegrationThroughMachine();
     testGameCardResetOwnershipAndSchedulerDeterminism();
     testTouchscreenController();
+    testSpiDataHalfwordAccessThroughSystemBus();
     testTouchscreenSpiAndExtKeyInThroughMachine();
+    testArm9MathThroughSystemBus();
+    testRtcPortOwnershipAndLanes();
+    testRtcBitBangReadsWritesAndRollover();
+    testRtcLeapYearAndStatusReset();
+    testArm7HaltRegisterThroughSystemBus();
+    testArm7HaltStopsAndWakesOnEnabledInterrupt();
 
     std::printf("duet_system_tests: %d checks, %d failures\n",
                 duet::test::checks, duet::test::failures);

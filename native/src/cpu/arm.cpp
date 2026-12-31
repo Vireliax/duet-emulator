@@ -404,7 +404,8 @@ StepResult Cpu::executeArmSingleDataTransfer(Bus& bus, std::uint32_t instruction
 StepResult Cpu::executeArmHalfwordTransfer(Bus& bus, std::uint32_t instruction) {
     const bool preIndex = ((instruction >> 24) & 1u) != 0u;
     const bool add = ((instruction >> 23) & 1u) != 0u;
-    const bool registerOffset = ((instruction >> 22) & 1u) != 0u;
+    // I bit (22): 1 = split 8-bit immediate, 0 = register offset.
+    const bool registerOffset = ((instruction >> 22) & 1u) == 0u;
     const bool writeBackBit = ((instruction >> 21) & 1u) != 0u;
     const bool isLoad = ((instruction >> 20) & 1u) != 0u;
     const std::uint32_t op = (instruction >> 5) & 3u;  // bit 1 = S, bit 0 = H
@@ -642,9 +643,14 @@ StepResult Cpu::executeArmBlockTransfer(Bus& bus, std::uint32_t instruction) {
         if (!privileged) {
             return StepResult::Unimplemented;  // UNPREDICTABLE in User/System.
         }
-        if (userBankForm && writeBack) {
-            return StepResult::Unimplemented;  // LDM(2) and STM(2) require W == 0.
-        }
+        // The ARM ARM marks LDM(2)/STM(2) with W == 1 (write-back on a
+        // user-bank transfer) UNPREDICTABLE, but ARM7TDMI hardware performs
+        // the write-back on the current-mode base register and real games
+        // rely on it: Pokemon HeartGold's ARM7 IRQ handler begins with
+        // STMIB r0!, {r2-r14}^ to save the interrupted context. Duet accepts
+        // the write-back form; the base is read from and written back to the
+        // current mode's register while the transfer itself still uses the
+        // User bank for R8-R14.
     }
 
     if (isLoad) {
@@ -789,7 +795,6 @@ StepResult Cpu::executeArmBlockTransfer(Bus& bus, std::uint32_t instruction) {
 
 StepResult Cpu::executeArmPsrTransfer(std::uint32_t instruction) {
     const bool useSpsr = ((instruction >> 22) & 1u) != 0u;
-    const bool hasSpsr = mode_ != ProcessorMode::User && mode_ != ProcessorMode::System;
 
     if ((instruction & 0x0FBF0FFFu) == 0x010F0000u) {  // MRS
         const std::uint8_t rd = static_cast<std::uint8_t>((instruction >> 12) & 0x0Fu);
@@ -797,10 +802,13 @@ StepResult Cpu::executeArmPsrTransfer(std::uint32_t instruction) {
             return StepResult::Unimplemented;
         }
         if (useSpsr) {
-            if (!hasSpsr) {
-                return StepResult::Unimplemented;
-            }
-            bankedReg(rd) = spsr();
+            // In User and System modes MRS SPSR is UNPREDICTABLE on ARM
+            // hardware, but the instruction completes rather than trapping.
+            // Real games rely on that: Pokemon HeartGold's scheduler executes
+            // MRS r2, SPSR in System mode while saving a thread context.
+            // Read slot 0 (User/System) directly so the access succeeds; see
+            // reset() for the seeded value.
+            bankedReg(rd) = spsr_[static_cast<std::size_t>(modeSlot(mode_))];
         } else {
             bankedReg(rd) = cpsr_;
         }
@@ -858,21 +866,17 @@ StepResult Cpu::executeArmPsrTransfer(std::uint32_t instruction) {
     }
 
     if (useSpsr) {
-        if (!hasSpsr) {
-            return StepResult::Unimplemented;
-        }
+        // MSR SPSR is a plain saved-status write: hardware stores the selected
+        // fields without trapping or rewriting an invalid mode field. This
+        // also covers User/System hidden slot 0 (UNPREDICTABLE on hardware) and
+        // real BIOS startup, which clears SPSR with MSR SPSR_fsxc, lr while
+        // lr is zero. CPU and ARM7TDMI BIOS both execute that sequence, so
+        // refusing invalid SPSR modes left the firmware-boot path stalled.
+        const std::size_t index = static_cast<std::size_t>(modeSlot(mode_));
         const std::uint32_t mask =
             byteMask & (userMask | kPrivMask | kInterruptMask | kStateMask);
-        const std::uint32_t oldSpsr = spsr();
-        if ((mask & kPrivMask) != 0u) {
-            // Writing the mode field (bit 4 is not writable here) must leave
-            // a valid mode; otherwise the result is UNPREDICTABLE.
-            const std::uint32_t newMode = (oldSpsr & 0x10u) | (operand & 0x0Fu);
-            if (!isValidModeField(newMode)) {
-                return StepResult::Unimplemented;
-            }
-        }
-        setSpsr((oldSpsr & ~mask) | (operand & mask));
+        const std::uint32_t oldSpsr = spsr_[index];
+        spsr_[index] = ((oldSpsr & ~mask) | (operand & mask)) & cpsrMask();
         pc_ += 4u;
         return StepResult::Ok;
     }

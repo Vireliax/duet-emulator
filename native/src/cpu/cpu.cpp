@@ -145,6 +145,12 @@ void Cpu::reset() noexcept {
         bank.fill(0u);
     }
     spsr_.fill(0u);
+    // Slot 0 is otherwise unused by SPSR: User and System modes have no
+    // architectural SPSR, but MRS/MSR SPSR still execute there (the result
+    // is UNPREDICTABLE on hardware). Seed the hidden storage with a valid
+    // mode so those accesses are deterministic and never write an invalid
+    // mode field.
+    spsr_[0] = static_cast<std::uint32_t>(ProcessorMode::System);
 
     if (arm9_ != nullptr) {
         arm9_->reset();

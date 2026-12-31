@@ -1827,7 +1827,10 @@ void testArmPsrTransfer() {
         DUET_CHECK(cpu.pc() == kArmPc + 4u);
     }
 
-    // MRS Rd, SPSR is refused in User and System modes (no SPSR).
+    // User and System modes have no architectural SPSR. MRS SPSR there is
+    // UNPREDICTABLE on ARM hardware but still completes rather than trapping
+    // (HeartGold's scheduler executes MRS r2, SPSR in System mode). The core
+    // gives those modes deterministic hidden storage seeded with System mode.
     for (const ProcessorMode mode : {ProcessorMode::User, ProcessorMode::System}) {
         Cpu cpu(CpuModel::Arm946eS);
         TestBus bus;
@@ -1836,10 +1839,11 @@ void testArmPsrTransfer() {
         cpu.setReg(3u, 0xAAAAAAAAu);
         const std::uint32_t before = cpu.cpsr();
         bus.write32(kArmPc, armMrs(0xEu, true, 3u));
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.pc() == kArmPc);
-        DUET_CHECK(cpu.reg(3u) == 0xAAAAAAAAu);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.reg(3u) == 0x0000001Fu);
         DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.spsr() == 0u);  // Public accessor still reports none.
     }
 
     // MRS with Rd == R15 is refused.
@@ -2118,8 +2122,10 @@ void testArmPsrTransfer() {
         DUET_CHECK(cpu.cpsr() == before);
     }
 
-    // MSR SPSR: from a reset SPSR (0) any write to the mode field would
-    // yield an invalid mode and is refused.
+    // MSR SPSR: writing an SPSR from reset (0) is accepted even though the
+    // resulting mode field is invalid; bit 4 remains preserved from the old
+    // SPSR. Real ARM7/ARM9 BIOS clears SPSR with MSR SPSR_fsxc, lr while lr
+    // is zero during startup.
     {
         Cpu cpu(CpuModel::Arm946eS);
         TestBus bus;
@@ -2128,32 +2134,35 @@ void testArmPsrTransfer() {
         DUET_CHECK(cpu.spsr() == 0u);
         cpu.setReg(1u, 0x00000013u);
         bus.write32(kArmPc, armMsrReg(0xEu, true, 0x1u, 1u));
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.spsr() == 0u);
-        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.spsr() == 0x00000003u);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
 
         // With a valid SPSR mode bit 4 set, the mode field can be written.
         cpu.setSpsr(0x00000010u);  // User
         cpu.setReg(1u, 0xF0000013u);
-        bus.write32(kArmPc, armMsrReg(0xEu, true, 0x9u, 1u));  // SPSR_fc
+        bus.write32(cpu.pc(), armMsrReg(0xEu, true, 0x9u, 1u));  // SPSR_fc
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.spsr() == 0xF0000013u);
         DUET_CHECK(cpu.cpsr() == (kCpsrI | kCpsrF | modeBits(0x12u)));
         DUET_CHECK(cpu.mode() == ProcessorMode::Irq);
-        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+        DUET_CHECK(cpu.pc() == kArmPc + 8u);
 
         // MRS reads the value just written.
         bus.write32(cpu.pc(), armMrs(0xEu, true, 3u));
         DUET_CHECK(cpu.step(bus) == StepResult::Ok);
         DUET_CHECK(cpu.reg(3u) == 0xF0000013u);
 
-        // A mode field that would leave an invalid mode is refused.
+        // A mode field that would leave an invalid mode is stored as written
+        // rather than refused; restoring it later still keeps the current
+        // valid mode because setCpsr() rejects invalid mode bits.
         const std::uint32_t spsrBefore = cpu.spsr();
         cpu.setReg(1u, 0x00000014u);
         bus.write32(cpu.pc(), armMsrReg(0xEu, true, 0x1u, 1u));
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.spsr() == spsrBefore);
-        DUET_CHECK(cpu.pc() == kArmPc + 8u);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.spsr() == ((spsrBefore & ~0xFu) | 0x4u));
+        DUET_CHECK(cpu.spsr() != spsrBefore);
+        DUET_CHECK(cpu.pc() == kArmPc + 16u);
 
         // SPSR writes may set T (unlike CPSR writes in privileged modes),
         // and a combined fsxc write updates flags and T together.
@@ -2164,7 +2173,7 @@ void testArmPsrTransfer() {
         DUET_CHECK(cpu.spsr() == 0xF000003Fu);
         DUET_CHECK((cpu.spsr() & kCpsrT) != 0u);
         DUET_CHECK(!cpu.isThumb());  // The CPSR is unchanged.
-        DUET_CHECK(cpu.pc() == kArmPc + 12u);
+        DUET_CHECK(cpu.pc() == kArmPc + 20u);
     }
 
     // SPSR immediate form and ARM7TDMI flags-only write.
@@ -2188,18 +2197,115 @@ void testArmPsrTransfer() {
         DUET_CHECK(cpu.pc() == kArmPc + 4u);
     }
 
-    // SPSR access is refused in User and System modes for MSR as well.
+    // MSR SPSR in User and System modes also completes (UNPREDICTABLE on
+    // hardware) and updates the hidden storage without touching CPSR or any
+    // real exception mode's SPSR.
     for (const ProcessorMode mode : {ProcessorMode::User, ProcessorMode::System}) {
         Cpu cpu(CpuModel::Arm946eS);
         TestBus bus;
+        // Give IRQ its own SPSR to prove the hidden slot does not alias it.
+        setMode(cpu, ProcessorMode::Irq);
+        cpu.setSpsr(0x50000012u);
         setMode(cpu, mode);
         setArmState(cpu, kArmPc);
         cpu.setReg(1u, 0xF0000013u);
         const std::uint32_t before = cpu.cpsr();
         bus.write32(kArmPc, armMsrReg(0xEu, true, 0x9u, 1u));
-        DUET_CHECK(cpu.step(bus) == StepResult::Unimplemented);
-        DUET_CHECK(cpu.pc() == kArmPc);
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
         DUET_CHECK(cpu.cpsr() == before);
+        DUET_CHECK(cpu.mode() == mode);
+
+        // MRS SPSR reads the value just written.
+        cpu.setReg(3u, 0u);
+        bus.write32(kArmPc + 4u, armMrs(0xEu, true, 3u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0xF0000013u);
+        DUET_CHECK(cpu.pc() == kArmPc + 8u);
+
+        // Invalid mode fields are stored as written rather than refused.
+        cpu.setReg(1u, 0x00000014u);
+        bus.write32(kArmPc + 8u, armMsrReg(0xEu, true, 0x1u, 1u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.pc() == kArmPc + 12u);
+        cpu.setReg(3u, 0u);
+        bus.write32(kArmPc + 12u, armMrs(0xEu, true, 3u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0xF0000014u);
+
+        setMode(cpu, ProcessorMode::Irq);
+        DUET_CHECK(cpu.spsr() == 0x50000012u);
+    }
+}
+
+// Regression for the real ARM7/ARM9 BIOS startup sequence: after clearing lr
+// the BIOS executes "MSR SPSR_fsxc, lr" with lr == 0 while SPSR is zero.
+// Refusing the invalid resulting mode froze both CPUs at that instruction and
+// blocked firmware boot entirely.
+void testArmPsrTransferBiosClearSpsrRegression() {
+    for (const CpuModel model : {CpuModel::Arm946eS, CpuModel::Arm7Tdmi}) {
+        Cpu cpu(model);
+        TestBus bus;
+        setMode(cpu, ProcessorMode::Supervisor);
+        setArmState(cpu, kArmPc);
+        cpu.setReg(14u, 0u);
+        DUET_CHECK(cpu.spsr() == 0u);
+        bus.write32(kArmPc, armMsrReg(0xEu, true, 0xFu, 14u));  // E16FF00E
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.spsr() == 0u);
+        DUET_CHECK(cpu.cpsr() == (kCpsrI | kCpsrF | modeBits(0x13u)));
+        DUET_CHECK(cpu.pc() == kArmPc + 4u);
+
+        bus.write32(kArmPc + 4u, armMrs(0xEu, true, 3u));
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+        DUET_CHECK(cpu.reg(3u) == 0u);
+        DUET_CHECK(cpu.pc() == kArmPc + 8u);
+    }
+}
+
+// Regression for Pokemon HeartGold's ARM9 context-switch tail, which executes
+// in System mode and saves SPSR even though System mode has no architectural
+// SPSR. Before the fix, MRS r2, SPSR returned Unimplemented and froze the CPU.
+void testArmPsrTransferSystemModeContextSwitchRegression() {
+    for (const CpuModel model : {CpuModel::Arm946eS, CpuModel::Arm7Tdmi}) {
+        Cpu cpu(model);
+        TestBus bus;
+        constexpr std::uint32_t kCode = 0x020D330Cu;
+        constexpr std::uint32_t kTcb = 0x021E1950u;
+        constexpr std::uint32_t kReturn = 0x020E1740u;
+        setMode(cpu, ProcessorMode::System);
+        setArmState(cpu, kCode);
+        cpu.setCpsr(0x6000009Fu);  // Z, C, I, System mode, ARM state.
+        cpu.setReg(0u, 0xA000001Fu);  // Target CPSR for MSR CPSR_fsxc: N, C, System.
+        cpu.setReg(1u, kTcb);
+        cpu.setReg(2u, 0x12345678u);  // Poison for MRS r2, SPSR.
+        cpu.setReg(13u, 0xDEADBEEFu);
+        cpu.setReg(14u, kReturn);
+
+        // STR r13,[r1,#0x38]; STR r14,[r1,#0x3C]; MRS r2,SPSR;
+        // STR r2,[r1,#0x7C]; MSR CPSR_fsxc,r0; BX lr.
+        bus.write32(kCode + 0x00u, 0xE581D038u);
+        bus.write32(kCode + 0x04u, 0xE581E03Cu);
+        bus.write32(kCode + 0x08u, 0xE14F2000u);
+        bus.write32(kCode + 0x0Cu, 0xE581207Cu);
+        bus.write32(kCode + 0x10u, armMsrReg(0xEu, false, 0xFu, 0u));
+        bus.write32(kCode + 0x14u, armBx(0xEu, 14u));
+
+        for (int i = 0; i < 5; ++i) {
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.pc() == kCode + static_cast<std::uint32_t>(i + 1) * 4u);
+        }
+        DUET_CHECK(cpu.step(bus) == StepResult::Ok);  // BX lr
+        DUET_CHECK(cpu.pc() == kReturn);
+        DUET_CHECK(cpu.mode() == ProcessorMode::System);
+        DUET_CHECK(cpu.cpsr() == 0xA000001Fu);
+
+        std::uint32_t stored = 0u;
+        DUET_CHECK(bus.read32(model, kTcb + 0x38u, stored) && stored == 0xDEADBEEFu);
+        DUET_CHECK(bus.read32(model, kTcb + 0x3Cu, stored) && stored == kReturn);
+        // The hidden User/System SPSR value is deterministic (seeded to System
+        // mode) and must be stored in the context's saved-PSR slot.
+        DUET_CHECK(bus.read32(model, kTcb + 0x7Cu, stored) && stored == 0x0000001Fu);
     }
 }
 
@@ -5130,6 +5236,8 @@ int main() {
     testArmSwap();
     testArmMultiply();
     testArmPsrTransfer();
+    testArmPsrTransferSystemModeContextSwitchRegression();
+    testArmPsrTransferBiosClearSpsrRegression();
 
     testThumbFormat1Shifts();
     testThumbFormat2AddSub();

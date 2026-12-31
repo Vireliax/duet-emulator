@@ -695,6 +695,73 @@ void testPostflgThroughSystemBus() {
     DUET_CHECK(value == 0u);
 }
 
+// Regression for Pokemon HeartGold, whose ARM9 and ARM7 both read POSTFLG at
+// 0x04000300 with a 16-bit LDRH. On hardware the register is an undocumented
+// 32-bit location; rejecting wider accesses turned the reads into data aborts.
+void testPostflgHalfwordWordAccess() {
+    Machine machine;
+    std::uint16_t value16 = 0u;
+    std::uint32_t value32 = 0u;
+
+    // ARM9 halfword read/write: bit0 set-only, bit1 read/write, upper bits 0.
+    DUET_CHECK(machine.bus().read16(kArm9, kPostflg, value16));
+    DUET_CHECK(value16 == 0u);
+    DUET_CHECK(machine.bus().write16(kArm9, kPostflg, 0xFF03u));
+    DUET_CHECK(machine.bus().read16(kArm9, kPostflg, value16));
+    DUET_CHECK(value16 == 0x0003u);
+    DUET_CHECK(machine.bus().write16(kArm9, kPostflg, 0x0000u));
+    DUET_CHECK(machine.bus().read16(kArm9, kPostflg, value16));
+    DUET_CHECK(value16 == 0x0001u);
+
+    // ARM9 word access shares the same state as the byte and halfword views.
+    DUET_CHECK(machine.bus().read32(kArm9, kPostflg, value32));
+    DUET_CHECK(value32 == 0x00000001u);
+    DUET_CHECK(machine.bus().write32(kArm9, kPostflg, 0xFFFFFF02u));
+    DUET_CHECK(machine.bus().read32(kArm9, kPostflg, value32));
+    DUET_CHECK(value32 == 0x00000003u);
+    std::uint8_t value8 = 0u;
+    DUET_CHECK(machine.bus().read8(kArm9, kPostflg, value8));
+    DUET_CHECK(value8 == 0x03u);
+    DUET_CHECK(machine.bus().read32(kArm9, kPostflg, value32));
+    DUET_CHECK(value32 == 0x00000003u);
+
+    // ARM7 wider views expose only bit 0 in the low byte. Writes remain
+    // restricted to ARM7 code executing below 0x4000.
+    machine.reset();
+    DUET_CHECK(machine.bus().read16(kArm7, kPostflg, value16));
+    DUET_CHECK(value16 == 0u);
+    DUET_CHECK(machine.bus().read32(kArm7, kPostflg, value32));
+    DUET_CHECK(value32 == 0u);
+    DUET_CHECK(machine.bus().write16(kArm7, kPostflg, 0x0003u));
+    DUET_CHECK(machine.bus().read16(kArm7, kPostflg, value16));
+    DUET_CHECK(value16 == 0u);
+    DUET_CHECK(machine.bus().write32(kArm7, kPostflg, 0x00000003u));
+    DUET_CHECK(machine.bus().read32(kArm7, kPostflg, value32));
+    DUET_CHECK(value32 == 0u);
+    machine.bus().setExecutionPc(kArm7, 0x00003FFFu);
+    DUET_CHECK(machine.bus().write16(kArm7, kPostflg, 0xFF03u));
+    DUET_CHECK(machine.bus().read16(kArm7, kPostflg, value16));
+    DUET_CHECK(value16 == 0x0001u);
+    DUET_CHECK(machine.bus().write16(kArm7, kPostflg, 0x0000u));
+    DUET_CHECK(machine.bus().read16(kArm7, kPostflg, value16));
+    DUET_CHECK(value16 == 0x0001u);
+    DUET_CHECK(machine.bus().write32(kArm7, kPostflg, 0xFFFFFF03u));
+    DUET_CHECK(machine.bus().read32(kArm7, kPostflg, value32));
+    DUET_CHECK(value32 == 0x00000001u);
+    DUET_CHECK(machine.bus().read8(kArm7, kPostflg, value8));
+    DUET_CHECK(value8 == 0x01u);
+    machine.bus().setExecutionPc(kArm7, 0x00004000u);
+    DUET_CHECK(machine.bus().write16(kArm7, kPostflg, 0x0000u));
+    DUET_CHECK(machine.bus().read16(kArm7, kPostflg, value16));
+    DUET_CHECK(value16 == 0x0001u);
+
+    machine.reset();
+    DUET_CHECK(machine.bus().read32(kArm9, kPostflg, value32));
+    DUET_CHECK(value32 == 0u);
+    DUET_CHECK(machine.bus().read16(kArm9, kPostflg, value16));
+    DUET_CHECK(value16 == 0u);
+}
+
 void testBiosProtRegisterAndRestrictions() {
     Machine machine;
     std::vector<std::uint8_t> bios7(0x4000u);
@@ -1098,6 +1165,12 @@ void testDirectBootValidationMemoryAndHandoff() {
                    kArm7, duet::cart::GameCardController::kAuxSpiCntAddress, exmem7));
     DUET_CHECK(exmem9 == 0x8000u);
     DUET_CHECK(exmem7 == 0x8000u);
+    DUET_CHECK(machine.bus().read16(
+                   kArm9, duet::video::DisplayController::kPowerCntAddress, exmem9));
+    DUET_CHECK(machine.bus().read16(
+                   kArm7, duet::video::DisplayController::kPowerCntAddress, exmem7));
+    DUET_CHECK(exmem9 == duet::video::DisplayController::kDirectPowerCnt1);
+    DUET_CHECK(exmem7 == duet::video::DisplayController::kDirectPowerCnt2);
 
     // CP15 direct-boot state via architectural reads.
     std::uint32_t cpValue = 0u;
@@ -1435,6 +1508,37 @@ void testDirectBootWithUserSettingsArea1AndArm7MainRam() {
     DUET_CHECK(machine.arm7().reg(7u) == 0x77u);
 }
 
+void testDirectBootStartsWithKey2CardMode() {
+    std::vector<std::uint8_t> fwBytes = makeFirmware();
+    Machine machine;
+    DUET_CHECK(machine.firmware().load(fwBytes.data(), fwBytes.size()) ==
+               duet::firmware::FirmwareError::None);
+    CartFixture cart = makeCartridge();
+    DUET_CHECK(machine.gameCard().mountRom(cart.rom.data(), cart.rom.size()));
+    DUET_CHECK(machine.bootDirect());
+
+    // Direct boot sets ARM7 as the card owner. BIOS normally leaves the card
+    // in KEY2 main-data mode; without that state the first B8 game command
+    // would be treated as an unknown unencrypted opcode and return HIGH-Z.
+    using duet::cart::GameCardController;
+    DUET_CHECK(machine.gameCard().slotOwnsCard(GameCardController::kArm7Slot));
+    static const std::uint8_t kKey2ChipId[8] = {0xB8u, 0u, 0u, 0u,
+                                                0u, 0u, 0u, 0u};
+    for (std::uint32_t i = 0u; i < 8u; ++i) {
+        DUET_CHECK(machine.bus().write8(
+            kArm7, GameCardController::kCommandAddress + i, kKey2ChipId[i]));
+    }
+    // 4-byte read with start and reset-release set, plaintext command (bit22)
+    // and plaintext data (bit13), matching the retail 3rd chip-ID request.
+    DUET_CHECK(machine.bus().write32(kArm7, GameCardController::kRomCtrlAddress,
+                                     0xA7416000u));
+    machine.runMasterCycles(100u);
+    std::uint32_t word = 0u;
+    DUET_CHECK(machine.bus().read32(kArm7, GameCardController::kDataAddress,
+                                    word));
+    DUET_CHECK(word == cart.view.chipId());
+}
+
 }  // namespace
 
 int main() {
@@ -1443,11 +1547,13 @@ int main() {
     testSpiHostTimingIrqAndDevices();
     testSpiThroughMachineBusAndInterrupts();
     testPostflgThroughSystemBus();
+    testPostflgHalfwordWordAccess();
     testBiosProtRegisterAndRestrictions();
     testExecutionPcDrivesBiosProtAndPostflg();
     testFirmwareBootDiagnosticsAndStartup();
     testDirectBootValidationMemoryAndHandoff();
     testDirectBootSecureAreaDecryption();
+    testDirectBootStartsWithKey2CardMode();
     testDirectBootWithUserSettingsArea1AndArm7MainRam();
 
     std::printf("duet_boot_tests: %d checks, %d failures\n",

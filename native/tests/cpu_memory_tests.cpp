@@ -94,27 +94,28 @@ constexpr std::uint32_t armSdtReg(std::uint32_t cond, bool pre, bool add, bool b
 }
 
 // ARM halfword/signed transfer, 8-bit immediate split across bits 11:8 and
-// 3:0. s/h: 01 = halfword (LDRH/STRH), 10 = signed byte (LDRSB),
-// 11 = signed halfword (LDRSH).
+// 3:0. Bit 22 = 1 selects the immediate form. s/h: 01 = halfword
+// (LDRH/STRH), 10 = signed byte (LDRSB), 11 = signed halfword (LDRSH).
 constexpr std::uint32_t armHalfImm(std::uint32_t cond, bool pre, bool add,
                                    bool writeBackBit, bool load, std::uint32_t rn,
                                    std::uint32_t rd, bool s, bool h, std::uint32_t imm8) {
     return (cond << 28) | (pre ? (1u << 24) : 0u) | (add ? (1u << 23) : 0u) |
-           (writeBackBit ? (1u << 21) : 0u) | (load ? (1u << 20) : 0u) |
-           ((rn & 0xFu) << 16) | ((rd & 0xFu) << 12) |
-           (((imm8 >> 4) & 0xFu) << 8) | (1u << 7) | (s ? (1u << 6) : 0u) |
-           (h ? (1u << 5) : 0u) | (1u << 4) | (imm8 & 0xFu);
+           (1u << 22) | (writeBackBit ? (1u << 21) : 0u) |
+           (load ? (1u << 20) : 0u) | ((rn & 0xFu) << 16) |
+           ((rd & 0xFu) << 12) | (((imm8 >> 4) & 0xFu) << 8) | (1u << 7) |
+           (s ? (1u << 6) : 0u) | (h ? (1u << 5) : 0u) | (1u << 4) |
+           (imm8 & 0xFu);
 }
 
-// ARM halfword/signed transfer, register offset (bit 22 = 1, bits 11:8 = 0).
+// ARM halfword/signed transfer, register offset (bit 22 = 0, bits 11:8 = 0).
 constexpr std::uint32_t armHalfReg(std::uint32_t cond, bool pre, bool add,
                                    bool writeBackBit, bool load, std::uint32_t rn,
                                    std::uint32_t rd, bool s, bool h, std::uint32_t rm) {
     return (cond << 28) | (pre ? (1u << 24) : 0u) | (add ? (1u << 23) : 0u) |
-           (1u << 22) | (writeBackBit ? (1u << 21) : 0u) |
-           (load ? (1u << 20) : 0u) | ((rn & 0xFu) << 16) |
-           ((rd & 0xFu) << 12) | (1u << 7) | (s ? (1u << 6) : 0u) |
-           (h ? (1u << 5) : 0u) | (1u << 4) | (rm & 0xFu);
+           (writeBackBit ? (1u << 21) : 0u) | (load ? (1u << 20) : 0u) |
+           ((rn & 0xFu) << 16) | ((rd & 0xFu) << 12) | (1u << 7) |
+           (s ? (1u << 6) : 0u) | (h ? (1u << 5) : 0u) | (1u << 4) |
+           (rm & 0xFu);
 }
 
 // Thumb format 6: PC-relative load.
@@ -972,11 +973,11 @@ void testArmUnalignedWordLoadRotation() {
 void testArmHalfwordTransfers() {
     // Encoder sanity against documented encodings.
     DUET_CHECK(armHalfReg(0xEu, true, true, false, true, 1u, 0u, false, true, 0u) ==
-               0xE1D100B0u);  // LDRH R0,[R1,R0]
+               0xE19100B0u);  // LDRH R0,[R1,R0]
     DUET_CHECK(armHalfImm(0xEu, true, false, true, true, 1u, 0u, false, true, 2u) ==
-               0xE13100B2u);  // LDRH R0,[R1,#-2]!
+               0xE17100B2u);  // LDRH R0,[R1,#-2]!
     DUET_CHECK(armHalfImm(0xEu, true, true, false, true, 1u, 0u, false, true, 0xA5u) ==
-               0xE1910AB5u);  // LDRH R0,[R1,#0xA5]
+               0xE1D10AB5u);  // LDRH R0,[R1,#0xA5]
 
     for (const CpuModel model : {kArm7, kArm9}) {
         // LDRH, LDRSH, LDRSB against the same word. All zero-extend or
@@ -1121,7 +1122,7 @@ void testArmHalfwordTransfers() {
             expectSingleAccess(bus, kRead, 2u, kData + 0x100u, 0xBEEFu);
         }
 
-        // LDRH R0, [R1, #-2]! (encoding 0xE13100B2): pre-indexed down with
+        // LDRH R0, [R1, #-2]! (encoding 0xE17100B2): pre-indexed down with
         // writeback, access at the decremented address.
         {
             RecordingBus bus(model);
@@ -1129,7 +1130,7 @@ void testArmHalfwordTransfers() {
             setArmState(cpu, kArmPc);
             bus.memory().write32(model, kData + 0x100u, 0x0000BEEFu);
             bus.memory().write16(model, kData + 0x102u, 0xDEADu);
-            bus.memory().write32(model, kArmPc, 0xE13100B2u);
+            bus.memory().write32(model, kArmPc, 0xE17100B2u);
             cpu.setReg(1u, kData + 0x102u);
 
             DUET_CHECK(cpu.step(bus) == StepResult::Ok);
@@ -1197,6 +1198,93 @@ void testArmHalfwordTransfers() {
             std::uint16_t half = 0u;
             DUET_CHECK(bus.memory().read16(model, kData + 0x300u, half));
             DUET_CHECK(half == 0xCAFEu);
+        }
+    }
+}
+
+// Regression for the HeartGold abort: in ARM halfword/signed transfers bit 22
+// = 1 selects the split 8-bit immediate, so bits 3:0 are offset bits and
+// must never be read as an offset register; bit 22 = 0 selects register
+// offset. The old decoder had the polarity inverted.
+void testArmHalfwordOffsetModeRegression() {
+    for (const CpuModel model : {kArm7, kArm9}) {
+        {
+            // STRH r2,[r1] : 0xE1C120B0. With r0 = 0x00040000 the old decoder
+            // added r0 and targeted r1 + 0x00040000 instead.
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kArmPc, 0xE1C120B0u);
+            bus.memory().write32(model, kData + 0x100u, 0x11223344u);
+            cpu.setReg(0u, kData + 0x1000u);
+            cpu.setReg(1u, kData + 0x100u);
+            cpu.setReg(2u, 0x0000C408u);
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(1u) == kData + 0x100u);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            expectSingleAccess(bus, kWrite, 2u, kData + 0x100u, 0xC408u);
+            std::uint32_t word = 0u;
+            DUET_CHECK(bus.memory().read32(model, kData + 0x100u, word));
+            DUET_CHECK(word == 0x1122C408u);
+        }
+        {
+            // LDRH r0,[r1] : 0xE1D100B0. r0 is both the destination and the
+            // value the old decoder used as the offset register.
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kArmPc, 0xE1D100B0u);
+            bus.memory().write16(model, kData + 0x100u, 0x7FFFu);
+            bus.memory().write16(model, kData + 0x1000u, 0xAAAAu);
+            cpu.setReg(0u, kData + 0x1000u);
+            cpu.setReg(1u, kData + 0x100u);
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0x00007FFFu);
+            expectSingleAccess(bus, kRead, 2u, kData + 0x100u, 0x7FFFu);
+        }
+        {
+            // LDRSB r0,[r1,#1] : 0xE1D100D1. A register-offset decode would
+            // use r1 (the base itself) as the offset.
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kArmPc, 0xE1D100D1u);
+            bus.memory().write8(model, kData + 0x101u, 0x80u);
+            bus.memory().write8(model, kData + 0x201u, 0x11u);
+            cpu.setReg(1u, kData + 0x100u);
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0xFFFFFF80u);
+            expectSingleAccess(bus, kRead, 1u, kData + 0x101u, 0x80u);
+        }
+        {
+            // LDRSH r0,[r1,#2] : 0xE1D100F2. r2 holds a valid-looking but
+            // wrong offset; the low nibble (2) must stay immediate bits.
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kArmPc, 0xE1D100F2u);
+            bus.memory().write16(model, kData + 0x102u, 0x8001u);
+            bus.memory().write16(model, kData + 0x108u, 0x1234u);
+            cpu.setReg(1u, kData + 0x100u);
+            cpu.setReg(2u, 8u);
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0xFFFF8001u);
+            expectSingleAccess(bus, kRead, 2u, kData + 0x102u, 0x8001u);
+        }
+        {
+            // LDRH r0,[r1,r2] : 0xE19100B2 (bit 22 = 0, Rm = r2). A decoder
+            // that treated 0xB2 as an immediate would read elsewhere.
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            bus.memory().write32(model, kArmPc, 0xE19100B2u);
+            bus.memory().write16(model, kData + 0x102u, 0xBEEFu);
+            bus.memory().write16(model, kData + 0x1B2u, 0x1111u);
+            cpu.setReg(1u, kData + 0x100u);
+            cpu.setReg(2u, 2u);
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.reg(0u) == 0xBEEFu);
+            expectSingleAccess(bus, kRead, 2u, kData + 0x102u, 0xBEEFu);
         }
     }
 }
@@ -4358,26 +4446,73 @@ void testArmBlockTransferUserBank() {
             expectBusClean(bus);
         }
 
-        // LDM(2) and STM(2) require W == 0: write-back forms are refused
-        // with no data access.
-        for (const std::uint32_t instruction : {
-                 // LDMIA R1!, {R0, R2}^
-                 armBlock(0xEu, false, true, true, true, true, 1u, 0x0005u),
-                 // STMIA R1!, {R0, R2}^
-                 armBlock(0xEu, false, true, true, true, false, 1u, 0x0005u),
-             }) {
+        // Write-back on LDM(2)/STM(2): the ARM ARM marks W == 1
+        // UNPREDICTABLE, but ARM7TDMI performs the write-back on the
+        // current-mode base register. HeartGold's ARM7 IRQ handler starts
+        // with STMIB r0!, {r2-r14}^, so Duet accepts this form.
+        {
             RecordingBus bus(model);
             Cpu cpu(model);
             setArmState(cpu, kArmPc);
-            setMode(cpu, ProcessorMode::Irq);
-            cpu.setReg(1u, base);
-            bus.memory().write32(model, kArmPc, instruction);
-            const CpuSnapshot before = snapshot(cpu);
+            setMode(cpu, ProcessorMode::System);
+            cpu.setReg(8u, 0x88880000u);   // User R8
+            cpu.setReg(9u, 0x99990000u);   // User R9
+            cpu.setReg(13u, 0x13130000u);  // User SP
+            cpu.setReg(14u, 0x14140000u);  // User LR
+            setMode(cpu, ProcessorMode::Fiq);
+            cpu.setReg(0u, 0xF0F00000u);   // Shared R0
+            cpu.setReg(8u, 0xF8F80000u);   // FIQ R8
+            cpu.setReg(9u, base);          // FIQ R9 as the base register
+            cpu.setReg(13u, 0xF13F1300u);  // FIQ SP
+            cpu.setReg(14u, 0xF14F1400u);  // FIQ LR
+            // STMIB R9!, {R0, R8, R13, R14}^
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, true, true, true, true, false, 9u, 0x6101u));
 
-            const StepResult result = cpu.step(bus);
-            DUET_CHECK(result == StepResult::Unimplemented);
-            expectRejected(bus, result);
-            expectUnchanged(cpu, before);
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(cpu.reg(9u) == base + 16u);  // FIQ base written back
+            DUET_CHECK(cpu.reg(0u) == 0xF0F00000u);
+            DUET_CHECK(cpu.reg(8u) == 0xF8F80000u);
+            DUET_CHECK(cpu.reg(13u) == 0xF13F1300u);
+            DUET_CHECK(cpu.reg(14u) == 0xF14F1400u);
+            DUET_CHECK(bus.dataAccessCount() == 4u);
+            expectAccess(bus, 0u, kWrite, base + 4u, 0xF0F00000u);
+            expectAccess(bus, 1u, kWrite, base + 8u, 0x88880000u);
+            expectAccess(bus, 2u, kWrite, base + 12u, 0x13130000u);
+            expectAccess(bus, 3u, kWrite, base + 16u, 0x14140000u);
+            expectBusClean(bus);
+            setMode(cpu, ProcessorMode::System);
+            DUET_CHECK(cpu.reg(9u) == 0x99990000u);  // User R9 not written back
+        }
+        {
+            RecordingBus bus(model);
+            Cpu cpu(model);
+            setArmState(cpu, kArmPc);
+            setMode(cpu, ProcessorMode::System);
+            cpu.setReg(8u, 0x11111111u);  // User R8
+            cpu.setReg(9u, 0x22222222u);  // User R9
+            setMode(cpu, ProcessorMode::Fiq);
+            cpu.setReg(8u, 0xF8F80000u);  // FIQ R8
+            cpu.setReg(9u, base);         // FIQ R9 as the base register
+            bus.memory().write32(model, base + 4u, 0x0A0A0A0Au);
+            bus.memory().write32(model, base + 8u, 0x08080808u);
+            // LDMIB R9!, {R0, R8}^
+            bus.memory().write32(
+                model, kArmPc, armBlock(0xEu, true, true, true, true, true, 9u, 0x0101u));
+
+            DUET_CHECK(cpu.step(bus) == StepResult::Ok);
+            DUET_CHECK(cpu.pc() == kArmPc + 4u);
+            DUET_CHECK(cpu.reg(9u) == base + 8u);     // FIQ base written back
+            DUET_CHECK(cpu.reg(0u) == 0x0A0A0A0Au);
+            DUET_CHECK(cpu.reg(8u) == 0xF8F80000u);   // FIQ bank untouched
+            DUET_CHECK(bus.dataAccessCount() == 2u);
+            expectAccess(bus, 0u, kRead, base + 4u, 0x0A0A0A0Au);
+            expectAccess(bus, 1u, kRead, base + 8u, 0x08080808u);
+            expectBusClean(bus);
+            setMode(cpu, ProcessorMode::System);
+            DUET_CHECK(cpu.reg(8u) == 0x08080808u);   // User R8 loaded
+            DUET_CHECK(cpu.reg(9u) == 0x22222222u);   // User R9 not written back
         }
     }
 }
@@ -11274,6 +11409,7 @@ int main() {
     testArmPcBaseAndSource();
     testArmUnalignedWordLoadRotation();
     testArmHalfwordTransfers();
+    testArmHalfwordOffsetModeRegression();
     testArmHalfwordMatrix();
     testArmLoadPc();
     testArmRejectedForms();

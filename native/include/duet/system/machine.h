@@ -6,11 +6,14 @@
 #include "duet/cpu/cpu.h"
 #include "duet/firmware/firmware.h"
 #include "duet/memory/memory_bus.h"
+#include "duet/system/arm7_halt.h"
+#include "duet/system/arm9_math.h"
 #include "duet/system/boot.h"
 #include "duet/system/dma.h"
 #include "duet/system/interrupt_controller.h"
 #include "duet/system/ipc.h"
 #include "duet/system/keypad.h"
+#include "duet/system/rtc.h"
 #include "duet/system/spi.h"
 #include "duet/system/system_bus.h"
 #include "duet/system/touchscreen.h"
@@ -27,8 +30,9 @@ namespace duet::system {
 // IPC block, the keypad, and a deterministic shared master clock.
 //
 // Clock model: one master tick is one 33.513982 MHz cycle (the bus clock and
-// the timer clock for both CPUs). On every tick both timer banks advance by
-// one cycle, the Game Card controller advances (completing due SPI bytes,
+// the timer clock for both CPUs). On every tick the ARM9 math coprocessor
+// advances by one cycle, both timer banks advance by one cycle, the Game Card
+// controller advances (completing due SPI bytes,
 // producing due FIFO words and zero-length completions), cartridge DMA
 // requests are raised when card data is ready, display-derived DMA trigger
 // edges are evaluated, both DMA controllers advance, then the CPUs receive
@@ -117,6 +121,15 @@ public:
 
     Keypad& keypad() noexcept { return keypad_; }
     const Keypad& keypad() const noexcept { return keypad_; }
+
+    Arm9Math& arm9Math() noexcept { return arm9Math_; }
+    const Arm9Math& arm9Math() const noexcept { return arm9Math_; }
+
+    Rtc& rtc() noexcept { return rtc_; }
+    const Rtc& rtc() const noexcept { return rtc_; }
+
+    Arm7Halt& arm7Halt() noexcept { return arm7Halt_; }
+    const Arm7Halt& arm7Halt() const noexcept { return arm7Halt_; }
 
     memory::MemoryBus& memory() noexcept { return memory_; }
     const memory::MemoryBus& memory() const noexcept { return memory_; }
@@ -208,6 +221,9 @@ private:
     DmaController arm7Dma_;
     Ipc ipc_;
     Keypad keypad_;
+    Arm9Math arm9Math_;
+    Rtc rtc_;
+    Arm7Halt arm7Halt_;
     audio::SoundUnit audio_;
     cart::GameCardController gameCard_;
     firmware::Firmware firmware_;

@@ -33,6 +33,28 @@ namespace duet::video {
 // written line are in the documented link-synchronization window 202..212;
 // writes outside that window are ignored. LYC = dispstat[8..15] | dispstat[7]<<8.
 //
+// POWCNT1 (0x04000304, ARM9) is the 16-bit Graphics Power Control register;
+// only bits 0, 1, 2, 3, 9 and 15 are implemented (mask 0x820F). POWCNT2
+// (0x04000304, ARM7) is the 16-bit Sound/Wi-Fi Power Control register; bits
+// 0-1 are implemented (mask 0x0003). Both registers are stored and read back;
+// reset clears them, and direct boot loads the documented 0x820F / 0x0001.
+//
+// GXSTAT (0x04000600, ARM9, 32-bit) is a minimal geometry-status stub:
+// because no 3D command FIFO, matrix stacks, or geometry engine are modeled,
+// it reports an always-empty, non-busy FIFO (bits 25-26 set) and zero stack
+// pointers. Bits 30-31 (FIFO IRQ mode) are stored; writing 1 to bit 15
+// clears the stack-error flag and resets the projection stack pointer. The
+// geometry command ports, GXFIFO, matrix stacks, and 3D rendering remain
+// unimplemented, so games that require 3D output are not supported.
+//
+// DISP3DCNT (0x04000060, ARM9-only, 16-bit) is a minimal 3D display-control
+// stub. Bits 0-11 (texture/shading/alpha/AA/edge/fog controls) and bit 14
+// (rear-plane mode) are stored and read back; the status bits 12-13
+// (RDLINES underflow and polygon/vertex RAM overflow) always read zero and
+// writing 1 to them is accepted as a no-op acknowledge because no geometry
+// engine is modeled. Bit 15 is unused and reads zero. Writing DISP3DCNT does
+// not enable any 3D rendering by itself; 3D output remains unsupported.
+//
 // BGxCNT is 16 bits; BGxHOFS/BGxVOFS store the written 16-bit value and the
 // renderer uses bits 0-8 as an unsigned 9-bit offset. HBlank timing here is
 // cycle 1606 after line start (GBATEK's documented NDS9 HBlank assertion,
@@ -46,6 +68,19 @@ public:
     static constexpr std::uint32_t kDispCntAddress[2] = {0x04000000u, 0x04001000u};
     static constexpr std::uint32_t kDispStatAddress = 0x04000004u;
     static constexpr std::uint32_t kVCountAddress = 0x04000006u;
+    static constexpr std::uint32_t kPowerCntAddress = 0x04000304u;
+    static constexpr std::uint32_t kDisp3dCntAddress = 0x04000060u;
+    static constexpr std::uint32_t kGxStatAddress = 0x04000600u;
+    static constexpr std::uint16_t kDisp3dCntMask = 0x4FFFu;
+    static constexpr std::uint16_t kDisp3dCntStatusMask = 0x3000u;
+    static constexpr std::uint32_t kGxStatFifoLessThanHalf = 1u << 25;
+    static constexpr std::uint32_t kGxStatFifoEmpty = 1u << 26;
+    static constexpr std::uint32_t kGxStatIrqMask = 0xC0000000u;
+    static constexpr std::uint32_t kGxStatStackError = 1u << 15;
+    static constexpr std::uint16_t kPowerCnt1Mask = 0x820Fu;
+    static constexpr std::uint16_t kPowerCnt2Mask = 0x0003u;
+    static constexpr std::uint16_t kDirectPowerCnt1 = 0x820Fu;
+    static constexpr std::uint16_t kDirectPowerCnt2 = 0x0001u;
     static constexpr std::uint32_t kBgCntBase[2] = {0x04000008u, 0x04001008u};
     static constexpr std::uint32_t kBgOffsetBase[2] = {0x04000010u, 0x04001010u};
     // Register offsets relative to each engine's base (0x04000000 / 0x04001000).
@@ -107,6 +142,42 @@ public:
     // CPU register access helpers.
     std::uint32_t readDispCnt(unsigned engine) const noexcept;
     void writeDispCnt(unsigned engine, std::uint32_t value) noexcept;
+
+    // POWCNT1 (ARM9 graphics power) and POWCNT2 (ARM7 sound/Wi-Fi power).
+    // Writes are masked to the implemented bits; reads return the stored
+    // value zero-extended to the requested width by the bus layer.
+    std::uint16_t readPowerCnt1() const noexcept { return powerCnt1_; }
+    void writePowerCnt1(std::uint16_t value) noexcept {
+        powerCnt1_ = static_cast<std::uint16_t>(value & kPowerCnt1Mask);
+    }
+    std::uint16_t readPowerCnt2() const noexcept { return powerCnt2_; }
+    void writePowerCnt2(std::uint16_t value) noexcept {
+        powerCnt2_ = static_cast<std::uint16_t>(value & kPowerCnt2Mask);
+    }
+
+    // Minimal DISP3DCNT stub (see the file header): stores the 3D control
+    // bits, reports zero underflow/overflow status, and models no 3D output.
+    std::uint16_t readDisp3dCnt() const noexcept { return disp3dCnt_; }
+    void writeDisp3dCnt(std::uint16_t value) noexcept {
+        // Bits 12-13 are write-1-to-clear status flags that always read zero;
+        // bit 15 is unused. Store only the control bits.
+        disp3dCnt_ = static_cast<std::uint16_t>(value & kDisp3dCntMask);
+    }
+
+    // Minimal GXSTAT stub (see the file header): always-empty FIFO, no busy
+    // flags or stack activity, stored FIFO IRQ mode, write-1-to-clear stack
+    // error.
+    std::uint32_t readGxStat() const noexcept {
+        return kGxStatFifoLessThanHalf | kGxStatFifoEmpty |
+               (gxStatStackError_ ? kGxStatStackError : 0u) |
+               ((gxStatIrqMode_ << 30) & kGxStatIrqMask);
+    }
+    void writeGxStat(std::uint32_t value) noexcept {
+        gxStatIrqMode_ = static_cast<std::uint8_t>((value >> 30) & 3u);
+        if ((value & kGxStatStackError) != 0u) {
+            gxStatStackError_ = false;
+        }
+    }
     std::uint16_t readBgCnt(unsigned engine, unsigned bg) const noexcept;
     void writeBgCnt(unsigned engine, unsigned bg, std::uint16_t value) noexcept;
     std::uint16_t readBgHOffset(unsigned engine, unsigned bg) const noexcept;
@@ -162,6 +233,11 @@ private:
     void raiseFor(std::size_t cpuSlot, std::uint16_t irqBit) noexcept;
     void updateMatch(std::size_t cpuSlot, bool applyEdge) noexcept;
 
+    std::uint16_t powerCnt1_ = 0u;
+    std::uint16_t powerCnt2_ = 0u;
+    std::uint16_t disp3dCnt_ = 0u;
+    std::uint8_t gxStatIrqMode_ = 0u;
+    bool gxStatStackError_ = false;
     std::array<std::uint32_t, 2> dispCnt_{};
     std::array<std::array<std::uint16_t, 4>, 2> bgCnt_{};
     std::array<std::array<std::uint16_t, 4>, 2> bgHOffset_{};

@@ -134,6 +134,13 @@ void GameCardController::reset() noexcept {
     resetCartridgeState();
 }
 
+void GameCardController::setupDirectBoot() noexcept {
+    cancelActiveTransfer();
+    key1Available_ = false;
+    resetKey2State();
+    phase_ = Phase::Key2;
+}
+
 void GameCardController::attachIrq(IrqCallback callback, void* context) noexcept {
     irqCallback_ = callback;
     irqContext_ = context;

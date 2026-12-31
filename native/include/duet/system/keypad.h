@@ -10,7 +10,9 @@ namespace duet::system {
 class InterruptController;
 
 // Shared keypad state for both CPUs: KEYINPUT (0x04000130) and the per-CPU
-// KEYCNT copies (0x04000132).
+// KEYCNT copies (0x04000132). It also owns the adjacent ARM7-only RCNT debug
+// serial control register (0x04000134), a plain 16-bit read/write latch with
+// no modelled serial peer; it resets to 0x8000 as on DS hardware/emulators.
 //
 // The ten DS buttons are shared by both CPUs and are active-low in KEYINPUT
 // bits 0-9 (A, B, Select, Start, Right, Left, Up, Down, R, L): 0 means pressed.
@@ -35,6 +37,8 @@ class Keypad {
 public:
     static constexpr std::uint32_t kKeyInputAddress = 0x04000130u;
     static constexpr std::uint32_t kKeyCntAddress = 0x04000132u;
+    static constexpr std::uint32_t kRcntAddress = 0x04000134u;
+    static constexpr std::uint16_t kRcntResetValue = 0x8000u;
     static constexpr std::uint16_t kKeyInputMask = 0x03FFu;
     static constexpr std::uint16_t kKeyCntMask = 0xC3FFu;
     static constexpr std::uint16_t kCntEnable = 1u << 14;
@@ -76,6 +80,9 @@ public:
     std::uint16_t keyCnt(cpu::CpuModel cpu) const noexcept;
     void writeKeyCnt(cpu::CpuModel cpu, std::uint16_t value) noexcept;
 
+    std::uint16_t rcnt() const noexcept { return rcnt_; }
+    void writeRcnt(std::uint16_t value) noexcept { rcnt_ = value; }
+
 private:
     bool conditionHolds(std::uint16_t control) const noexcept;
     void evaluate(std::size_t slot) noexcept;
@@ -84,6 +91,7 @@ private:
     std::uint16_t pressed_ = 0u;
     // Indexed by cpuIndex(): ARM9 = 0, ARM7 = 1.
     std::uint16_t keyCnt_[2] = {0u, 0u};
+    std::uint16_t rcnt_ = kRcntResetValue;
     InterruptController* interrupts_[2] = {nullptr, nullptr};
 };
 

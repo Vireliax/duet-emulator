@@ -435,6 +435,9 @@ void BootController::applyCommonDirectState(Machine& machine) noexcept {
     machine.gameCard().writeExmemCnt(cart::GameCardController::kArm7Slot, 0x0080u);
     machine.gameCard().writeAuxSpiCnt(cart::GameCardController::kArm9Slot, 0x8000u);
     machine.gameCard().writeAuxSpiCnt(cart::GameCardController::kArm7Slot, 0x8000u);
+    machine.gameCard().setupDirectBoot();
+    machine.display().writePowerCnt1(video::DisplayController::kDirectPowerCnt1);
+    machine.display().writePowerCnt2(video::DisplayController::kDirectPowerCnt2);
     machine.memory().writeArm7BiosProt(kDirectBiosProtValue);
 }
 

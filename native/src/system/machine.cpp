@@ -49,7 +49,7 @@ Machine::Machine()
       boot_(),
       bus_(memory_, videoMemory_, display_, arm9Interrupts_, arm7Interrupts_,
            arm9Timers_, arm7Timers_, keypad_, arm9Dma_, arm7Dma_, ipc_, audio_,
-           gameCard_, spi_, boot_, touchscreen_) {
+           gameCard_, spi_, boot_, touchscreen_, arm9Math_, rtc_, arm7Halt_) {
     display_.attachIrqSinks(&raiseDisplayIrq, &arm9Interrupts_, &raiseDisplayIrq,
                             &arm7Interrupts_);
     arm9Interrupts_.attach(&arm9_);
@@ -83,6 +83,9 @@ void Machine::reset() {
     arm7Dma_.reset();
     ipc_.reset();
     keypad_.reset();
+    arm9Math_.reset();
+    rtc_.reset();
+    arm7Halt_.reset();
     memory_.reset();
     display_.reset();
     videoMemory_.reset();
@@ -144,6 +147,8 @@ void Machine::stepMasterCycle() {
     // Register writes made by a CPU slot on this tick take effect from the
     // next tick, matching the other peripherals.
     audio_.tickMasterCycle();
+    arm9Math_.tick();
+    rtc_.tickMasterCycle();
 
     // Timers advance first so an overflow on this tick is visible in IF when
     // the CPUs are sampled for interrupts on the same tick.
@@ -174,7 +179,15 @@ void Machine::stepMasterCycle() {
     if (!arm9Dma_.busy()) {
         (void)arm9_.step(bus_);
     }
-    if (!arm7Dma_.busy()) {
+    // ARM7 HALT: while halted the ARM7 receives no instruction slots. It
+    // wakes as soon as an enabled ARM7 interrupt is pending (IE & IF),
+    // regardless of IME or CPSR.I; the normal IRQ sample then decides whether
+    // the IRQ is taken. Checked after the preceding ARM9 slot so an IRQ
+    // raised by ARM9 is visible on this tick.
+    if (arm7Halt_.halted() && arm7Interrupts_.anyEnabledPending()) {
+        arm7Halt_.wake();
+    }
+    if (!arm7Dma_.busy() && !arm7Halt_.halted()) {
         (void)arm7_.step(bus_);
     }
     if (!arm9Dma_.busy()) {

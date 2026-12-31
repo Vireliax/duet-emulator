@@ -65,6 +65,9 @@ public:
     std::uint32_t ie() const noexcept { return ie_; }
     std::uint32_t pending() const noexcept { return pending_; }
     bool line() const noexcept { return ime_ && (ie_ & pending_) != 0u; }
+    // True when at least one enabled interrupt source is pending (IE & IF),
+    // independent of IME. ARM7 HALT wake-up uses this condition.
+    bool anyEnabledPending() const noexcept { return (ie_ & pending_) != 0u; }
 
     void setIme(bool enabled) noexcept;
     void setIe(std::uint32_t value) noexcept;

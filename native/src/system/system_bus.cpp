@@ -2,6 +2,28 @@
 
 namespace duet::system {
 
+namespace {
+
+constexpr std::uint32_t kSoundRegisterWindowBase = 0x04000400u;
+constexpr std::uint32_t kSoundRegisterWindowLast = 0x04000507u;
+
+bool isIgnoredArm9SoundAccess(cpu::CpuModel cpu, std::uint32_t address,
+                              std::uint32_t width) noexcept {
+    if (cpu != cpu::CpuModel::Arm946eS) {
+        return false;
+    }
+    if (address < kSoundRegisterWindowBase ||
+        address > kSoundRegisterWindowLast) {
+        return false;
+    }
+    if ((address & (width - 1u)) != 0u) {
+        return false;
+    }
+    return width <= kSoundRegisterWindowLast - address + 1u;
+}
+
+}  // namespace
+
 SystemBus::SystemBus(memory::MemoryBus& memory,
                      video::VideoMemory& videoMemory,
                      video::DisplayController& display,
@@ -17,9 +39,11 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
                      cart::GameCardController& gameCard,
                      SpiController& spi,
                      BootController& boot,
-                     Touchscreen& touchscreen)
+                     Touchscreen& touchscreen,
+                     Arm9Math& arm9Math,
+                     Rtc& rtc,
+                     Arm7Halt& arm7Halt)
     : memory_(memory), videoMemory_(videoMemory) {
-    (void)display;
     addInterruptRegisters(arm9Interrupts, cpu::CpuModel::Arm946eS);
     addInterruptRegisters(arm7Interrupts, cpu::CpuModel::Arm7Tdmi);
     addTimerRegisters(arm9Timers, cpu::CpuModel::Arm946eS);
@@ -32,6 +56,9 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
     addSoundRegisters(sound);
     addGameCardRegisters(gameCard);
     addSpiAndBootRegisters(spi, boot);
+    addArm7HaltRegister(arm7Halt);
+    addRtcRegisters(rtc);
+    addMathRegisters(arm9Math);
 
     MmioRegister keyInput;
     keyInput.address = Keypad::kKeyInputAddress;
@@ -70,6 +97,35 @@ SystemBus::SystemBus(memory::MemoryBus& memory,
         keyCnt.write = &writeKeyCnt;
         keyCnt.context = &keyCntSlots_[slot];
         mmio_.add(keyCnt);
+    }
+
+    // RCNT (0x04000134) is ARM7-only and is a plain 16-bit latch on DS. It
+    // accepts byte and halfword accesses; Pokemon HeartGold's early ARM7 code
+    // reads and rewrites it during keypad/serial setup, and a missing entry
+    // turned that LDRH into a data abort.
+    MmioRegister rcnt;
+    rcnt.address = Keypad::kRcntAddress;
+    rcnt.width = MmioWidth::Halfword;
+    rcnt.cpus = kCpuArm7;
+    rcnt.readable = true;
+    rcnt.writable = true;
+    rcnt.read = &readRcnt;
+    rcnt.write = &writeRcnt;
+    rcnt.context = &keypad;
+    mmio_.add(rcnt);
+    for (unsigned shift = 0u; shift < 2u; ++shift) {
+        rcntByteSlots_[shift].keypad = &keypad;
+        rcntByteSlots_[shift].shift = shift * 8u;
+        MmioRegister rcntByte;
+        rcntByte.address = Keypad::kRcntAddress + shift;
+        rcntByte.width = MmioWidth::Byte;
+        rcntByte.cpus = kCpuArm7;
+        rcntByte.readable = true;
+        rcntByte.writable = true;
+        rcntByte.read = &readRcntByte;
+        rcntByte.write = &writeRcntByte;
+        rcntByte.context = &rcntByteSlots_[shift];
+        mmio_.add(rcntByte);
     }
 }
 
@@ -138,6 +194,19 @@ void SystemBus::addGameCardRegisters(cart::GameCardController& gameCard) {
 
         add(cart::GameCardController::kAuxSpiCntAddress, MmioWidth::Halfword,
             owner, true, true, &readAuxSpiCnt, &writeAuxSpiCnt, &slot);
+        // AUXSPICNT also accepts byte lanes at +0 and +1 (HeartGold writes
+        // the high byte with STRB during card setup). Each byte write merges
+        // into the 16-bit register so the stored mask and SPI-mode side
+        // effects still apply to the combined value.
+        for (unsigned byte = 0u; byte < 2u; ++byte) {
+            GameCardSlotByte& byteSlot = gameCardSlotBytes_[slotIndex][byte];
+            byteSlot.controller = &gameCard;
+            byteSlot.slot = static_cast<unsigned>(slotIndex);
+            byteSlot.byte = byte;
+            add(cart::GameCardController::kAuxSpiCntAddress + byte,
+                MmioWidth::Byte, owner, true, true, &readAuxSpiCntByte,
+                &writeAuxSpiCntByte, &byteSlot);
+        }
         add(cart::GameCardController::kAuxSpiDataAddress, MmioWidth::Byte,
             owner, true, true, &readAuxSpiData, &writeAuxSpiData, &slot);
         add(cart::GameCardController::kRomCtrlAddress, MmioWidth::Word,
@@ -191,6 +260,12 @@ void SystemBus::addSpiAndBootRegisters(SpiController& spi, BootController& boot)
         true, true, &readSpiCnt, &writeSpiCnt, &spi);
     add(SpiController::kSpiDataAddress, MmioWidth::Byte, kCpuArm7,
         true, true, &readSpiData, &writeSpiData, &spi);
+    // ARM7 code (including Pokemon HeartGold's SPI flash driver) stores
+    // SPIDATA with a 16-bit STRH at 0x040001C2. The low byte is the transfer
+    // byte; the upper byte belongs to the unused address 0x040001C3 and is
+    // ignored. Reads return the received byte zero-extended.
+    add(SpiController::kSpiDataAddress, MmioWidth::Halfword, kCpuArm7,
+        true, true, &readSpiData, &writeSpiData, &spi);
 
     const cpu::CpuModel models[2] = {cpu::CpuModel::Arm946eS, cpu::CpuModel::Arm7Tdmi};
     for (std::size_t slotIndex = 0u; slotIndex < 2u; ++slotIndex) {
@@ -201,10 +276,93 @@ void SystemBus::addSpiAndBootRegisters(SpiController& spi, BootController& boot)
         add(BootController::kPostflgAddress, MmioWidth::Byte,
             cpuBit(models[slotIndex]), true, true, &readPostflg, &writePostflg,
             &slot);
+        // POSTFLG at 0x04000300 is an undocumented 32-bit register. Both CPUs
+        // accept halfword/word accesses here: Pokemon HeartGold reads it with
+        // LDRH from ARM9 early on and from ARM7 just after handoff, and a
+        // missing width would turn that into a data abort. ARM9 exposes bits
+        // 0-1; the ARM7 view has only bit 0 in the low byte, so wider ARM7
+        // reads return that bit zero-extended and ignore the upper bits.
+        add(BootController::kPostflgAddress, MmioWidth::Halfword,
+            cpuBit(models[slotIndex]), true, true, &readPostflg, &writePostflg,
+            &slot);
+        add(BootController::kPostflgAddress, MmioWidth::Word,
+            cpuBit(models[slotIndex]), true, true, &readPostflg, &writePostflg,
+            &slot);
     }
 
     add(BootController::kBiosProtAddress, MmioWidth::Word, kCpuArm7,
         true, true, &readBiosProt, &writeBiosProt, &memory_);
+}
+
+void SystemBus::addArm7HaltRegister(Arm7Halt& halt) {
+    // ARM7-only HALT command byte at 0x04000301. Reading returns 0; only the
+    // 0x80 command latches halt. Byte accesses at 0x04000300 remain POSTFLG.
+    MmioRegister reg;
+    reg.address = Arm7Halt::kAddress;
+    reg.width = MmioWidth::Byte;
+    reg.cpus = kCpuArm7;
+    reg.readable = true;
+    reg.writable = true;
+    reg.read = &readArm7Halt;
+    reg.write = &writeArm7Halt;
+    reg.context = &halt;
+    mmio_.add(reg);
+}
+
+void SystemBus::readArm7Halt(const void* /*context*/, std::uint32_t& value) {
+    value = 0u;
+}
+
+void SystemBus::writeArm7Halt(void* context, std::uint32_t value) {
+    static_cast<Arm7Halt*>(context)->write(static_cast<std::uint8_t>(value));
+}
+
+void SystemBus::addRtcRegisters(Rtc& rtc) {
+    // RTC (0x04000138) is an ARM7-only 16-bit port. The game writes it with
+    // STRH and byte lanes; byte writes merge into the 16-bit latch before the
+    // RTC applies edge side effects. 32-bit accesses are rejected.
+    MmioRegister reg;
+    reg.address = Rtc::kRtcAddress;
+    reg.width = MmioWidth::Halfword;
+    reg.cpus = kCpuArm7;
+    reg.readable = true;
+    reg.writable = true;
+    reg.read = &readRtc;
+    reg.write = &writeRtc;
+    reg.context = &rtc;
+    mmio_.add(reg);
+    for (unsigned offset = 0u; offset < 2u; ++offset) {
+        rtcByteSlots_[offset].rtc = &rtc;
+        rtcByteSlots_[offset].offset = offset;
+        MmioRegister byteReg;
+        byteReg.address = Rtc::kRtcAddress + offset;
+        byteReg.width = MmioWidth::Byte;
+        byteReg.cpus = kCpuArm7;
+        byteReg.readable = true;
+        byteReg.writable = true;
+        byteReg.read = &readRtcByte;
+        byteReg.write = &writeRtcByte;
+        byteReg.context = &rtcByteSlots_[offset];
+        mmio_.add(byteReg);
+    }
+}
+
+void SystemBus::readRtc(const void* context, std::uint32_t& value) {
+    value = static_cast<const Rtc*>(context)->readPort();
+}
+
+void SystemBus::writeRtc(void* context, std::uint32_t value) {
+    static_cast<Rtc*>(context)->writePort(static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readRtcByte(const void* context, std::uint32_t& value) {
+    const RtcByteSlot* slot = static_cast<const RtcByteSlot*>(context);
+    value = slot->rtc->readByte(slot->offset);
+}
+
+void SystemBus::writeRtcByte(void* context, std::uint32_t value) {
+    RtcByteSlot* slot = static_cast<RtcByteSlot*>(context);
+    slot->rtc->writeByte(slot->offset, static_cast<std::uint8_t>(value));
 }
 
 void SystemBus::readSpiCnt(const void* context, std::uint32_t& value) {
@@ -262,6 +420,27 @@ void SystemBus::readAuxSpiCnt(const void* context, std::uint32_t& value) {
 void SystemBus::writeAuxSpiCnt(void* context, std::uint32_t value) {
     GameCardSlot* slot = static_cast<GameCardSlot*>(context);
     slot->controller->writeAuxSpiCnt(slot->slot, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readAuxSpiCntByte(const void* context, std::uint32_t& value) {
+    const GameCardSlotByte* slot =
+        static_cast<const GameCardSlotByte*>(context);
+    const std::uint16_t current = slot->controller->readAuxSpiCnt(slot->slot);
+    value = (current >> (slot->byte * 8u)) & 0xFFu;
+}
+
+void SystemBus::writeAuxSpiCntByte(void* context, std::uint32_t value) {
+    GameCardSlotByte* slot = static_cast<GameCardSlotByte*>(context);
+    const std::uint16_t current = slot->controller->readAuxSpiCnt(slot->slot);
+    std::uint16_t merged = current;
+    if (slot->byte == 0u) {
+        merged = static_cast<std::uint16_t>((current & 0xFF00u) |
+                                            (value & 0x00FFu));
+    } else {
+        merged = static_cast<std::uint16_t>((current & 0x00FFu) |
+                                            ((value & 0x00FFu) << 8u));
+    }
+    slot->controller->writeAuxSpiCnt(slot->slot, merged);
 }
 
 void SystemBus::readAuxSpiData(const void* context, std::uint32_t& value) {
@@ -325,6 +504,44 @@ void SystemBus::readCardData(const void* context, std::uint32_t& value) {
 void SystemBus::writeCardData(void* context, std::uint32_t value) {
     GameCardSlot* slot = static_cast<GameCardSlot*>(context);
     slot->controller->writeData(slot->slot, value);
+}
+
+void SystemBus::addMathRegisters(Arm9Math& math) {
+    for (std::uint32_t offset = 0u; offset < Arm9Math::kSize; ++offset) {
+        for (const MmioWidth width : {MmioWidth::Byte, MmioWidth::Halfword,
+                                      MmioWidth::Word}) {
+            const unsigned bytes = static_cast<unsigned>(width);
+            if (!Arm9Math::validAccess(offset, bytes, false)) {
+                continue;
+            }
+            const bool writable = Arm9Math::validAccess(offset, bytes, true);
+            MathSlot& slot = mathSlots_[mathSlotCount_++];
+            slot.math = &math;
+            slot.offset = static_cast<std::uint8_t>(offset);
+            slot.width = static_cast<std::uint8_t>(bytes);
+
+            MmioRegister reg;
+            reg.address = Arm9Math::kBaseAddress + offset;
+            reg.width = width;
+            reg.cpus = kCpuArm9;
+            reg.readable = true;
+            reg.writable = writable;
+            reg.read = &readMath;
+            reg.write = writable ? &writeMath : nullptr;
+            reg.context = &slot;
+            mmio_.add(reg);
+        }
+    }
+}
+
+void SystemBus::readMath(const void* context, std::uint32_t& value) {
+    const MathSlot* slot = static_cast<const MathSlot*>(context);
+    slot->math->read(slot->offset, slot->width, value);
+}
+
+void SystemBus::writeMath(void* context, std::uint32_t value) {
+    const MathSlot* slot = static_cast<const MathSlot*>(context);
+    slot->math->write(slot->offset, slot->width, value);
 }
 
 void SystemBus::addTimerRegisters(TimerBank& bank, cpu::CpuModel cpu) {
@@ -478,6 +695,11 @@ void SystemBus::addDisplayRegisters(video::DisplayController& display) {
             bgCntSlots_[engine][bg] = {&display, engine, bg};
             add(cntAddress, MmioWidth::Halfword, kCpuArm9, true, true,
                 &readBgCnt, &writeBgCnt, &bgCntSlots_[engine][bg]);
+            // BG0CNT/BG1CNT and BG2CNT/BG3CNT form adjacent 16-bit pairs.
+            if (bg == 0u || bg == 2u) {
+                add(cntAddress, MmioWidth::Word, kCpuArm9, true, true,
+                    &readBgCntPair, &writeBgCntPair, &bgCntSlots_[engine][bg]);
+            }
 
             const std::uint32_t hofsAddress =
                 video::DisplayController::kBgOffsetBase[engine] + bg * 4u;
@@ -489,6 +711,10 @@ void SystemBus::addDisplayRegisters(video::DisplayController& display) {
             bgVofsSlots_[engine][bg] = {&display, engine, bg};
             add(vofsAddress, MmioWidth::Halfword, kCpuArm9, true, true,
                 &readBgVofs, &writeBgVofs, &bgVofsSlots_[engine][bg]);
+
+            // A word at BGxHOFS covers BGxHOFS (low half) and BGxVOFS (high).
+            add(hofsAddress, MmioWidth::Word, kCpuArm9, true, true,
+                &readBgOffsetPair, &writeBgOffsetPair, &bgHofsSlots_[engine][bg]);
         }
 
         const std::uint32_t base = video::DisplayController::kDispCntAddress[engine];
@@ -496,10 +722,16 @@ void SystemBus::addDisplayRegisters(video::DisplayController& display) {
             for (unsigned param = 0u; param < 4u; ++param) {
                 DisplayAffineSlot& slot = bgParamSlots_[engine][affine][param];
                 slot = {&display, engine, affine, param};
-                add(base + video::DisplayController::kBgPAOffset + affine * 0x10u +
-                        param * 2u,
-                    MmioWidth::Halfword, kCpuArm9, true, true,
+                const std::uint32_t paramAddress =
+                    base + video::DisplayController::kBgPAOffset + affine * 0x10u +
+                    param * 2u;
+                add(paramAddress, MmioWidth::Halfword, kCpuArm9, true, true,
                     &readBgParam, &writeBgParam, &slot);
+                // PA/PB and PC/PD form adjacent 16-bit pairs.
+                if (param == 0u || param == 2u) {
+                    add(paramAddress, MmioWidth::Word, kCpuArm9, true, true,
+                        &readBgParamPair, &writeBgParamPair, &slot);
+                }
             }
             for (unsigned isY = 0u; isY < 2u; ++isY) {
                 const std::uint32_t refAddress =
@@ -529,6 +761,14 @@ void SystemBus::addDisplayRegisters(video::DisplayController& display) {
                 &winVSlots_[engine][window]);
         }
 
+        // Adjacent 16-bit window registers also accept 32-bit accesses.
+        add(base + video::DisplayController::kWinHOffset, MmioWidth::Word,
+            kCpuArm9, true, true, &readWinHPair, &writeWinHPair,
+            &winHSlots_[engine][0]);
+        add(base + video::DisplayController::kWinVOffset, MmioWidth::Word,
+            kCpuArm9, true, true, &readWinVPair, &writeWinVPair,
+            &winVSlots_[engine][0]);
+
         auto addEngineReg = [&](std::uint32_t offset, DisplayRegSlot& slot,
                                 MmioReadHandler read, MmioWriteHandler write) {
             slot = {&display, engine};
@@ -550,6 +790,14 @@ void SystemBus::addDisplayRegisters(video::DisplayController& display) {
         addEngineReg(video::DisplayController::kMasterBrightOffset,
                      masterBrightSlots_[engine], &readMasterBright,
                      &writeMasterBright);
+
+        // WININ/WINOUT and BLDCNT/BLDALPHA form adjacent 16-bit pairs.
+        add(base + video::DisplayController::kWinInOffset, MmioWidth::Word,
+            kCpuArm9, true, true, &readWinInOutPair, &writeWinInOutPair,
+            &winInSlots_[engine]);
+        add(base + video::DisplayController::kBldCntOffset, MmioWidth::Word,
+            kCpuArm9, true, true, &readBldCntAlphaPair, &writeBldCntAlphaPair,
+            &bldCntSlots_[engine]);
     }
 
     const cpu::CpuModel models[2] = {cpu::CpuModel::Arm946eS, cpu::CpuModel::Arm7Tdmi};
@@ -563,6 +811,32 @@ void SystemBus::addDisplayRegisters(video::DisplayController& display) {
 
     add(video::DisplayController::kVCountAddress, MmioWidth::Halfword, kCpuBoth,
         true, true, &readVCount, &writeVCount, &display);
+
+    // POWCNT1 (ARM9 graphics power) and POWCNT2 (ARM7 sound/Wi-Fi power)
+    // share address 0x04000304 but are CPU-specific views. Both expose the
+    // documented 16-bit register and accept a word access whose upper half
+    // is ignored and reads zero (bits 16-31 are unused).
+    add(video::DisplayController::kPowerCntAddress, MmioWidth::Halfword,
+        kCpuArm9, true, true, &readPowerCnt1, &writePowerCnt1, &display);
+    add(video::DisplayController::kPowerCntAddress, MmioWidth::Word, kCpuArm9,
+        true, true, &readPowerCnt1, &writePowerCnt1, &display);
+    add(video::DisplayController::kPowerCntAddress, MmioWidth::Halfword,
+        kCpuArm7, true, true, &readPowerCnt2, &writePowerCnt2, &display);
+    add(video::DisplayController::kPowerCntAddress, MmioWidth::Word, kCpuArm7,
+        true, true, &readPowerCnt2, &writePowerCnt2, &display);
+
+    // Minimal DISP3DCNT stub. This is the documented 16-bit ARM9-only 3D
+    // display-control register. Its control bits are stored, underflow and
+    // overflow status always read zero, and no 3D rendering is modeled.
+    add(video::DisplayController::kDisp3dCntAddress, MmioWidth::Halfword,
+        kCpuArm9, true, true, &readDisp3dCnt, &writeDisp3dCnt, &display);
+
+    // Minimal GXSTAT stub. The 3D geometry engine, its FIFO, and matrix
+    // stacks are not modeled yet, so this reports an always-empty, non-busy
+    // FIFO and accepts the documented control writes. It is ARM9-only and a
+    // 32-bit register.
+    add(video::DisplayController::kGxStatAddress, MmioWidth::Word, kCpuArm9,
+        true, true, &readGxStat, &writeGxStat, &display);
 }
 
 void SystemBus::addVramControlRegisters(video::VideoMemory& videoMemory) {
@@ -593,6 +867,30 @@ void SystemBus::addVramControlRegisters(video::VideoMemory& videoMemory) {
     // read-only; writes are accepted and ignored.
     add(video::VideoMemory::kVramStatAddress, MmioWidth::Byte, kCpuArm7, true,
         true, &readVramStat, &ignoreWrite, &videoMemory);
+
+    // ARM9 code (including Pokemon HeartGold's startup) writes VRAMCNT in
+    // aligned halfword/word chunks. Each wide access decomposes into the
+    // addressed byte lanes; a word at 0x04000244 also reaches WRAMCNT at
+    // 0x04000247, and the unused high bytes of a word at 0x04000248 read as
+    // zero and ignore writes.
+    auto addWide = [&](std::size_t index, std::uint32_t offset,
+                       MmioWidth width) {
+        VramWideSlot& slot = vramWideSlots_[index];
+        slot.videoMemory = &videoMemory;
+        slot.memory = &memory_;
+        slot.offset = offset;
+        slot.width = static_cast<std::uint8_t>(width);
+        add(video::VideoMemory::kVramControlBase + offset, width, kCpuArm9,
+            true, true, &readVramWide, &writeVramWide, &slot);
+    };
+    addWide(0u, 0x00u, MmioWidth::Halfword);  // VRAMCNT_A-B
+    addWide(1u, 0x02u, MmioWidth::Halfword);  // VRAMCNT_C-D
+    addWide(2u, 0x04u, MmioWidth::Halfword);  // VRAMCNT_E-F
+    addWide(3u, 0x06u, MmioWidth::Halfword);  // VRAMCNT_G + WRAMCNT
+    addWide(4u, 0x08u, MmioWidth::Halfword);  // VRAMCNT_H-I
+    addWide(5u, 0x00u, MmioWidth::Word);      // VRAMCNT_A-D
+    addWide(6u, 0x04u, MmioWidth::Word);      // VRAMCNT_E-G + WRAMCNT
+    addWide(7u, 0x08u, MmioWidth::Word);      // VRAMCNT_H-I, high half unused
 }
 
 void SystemBus::readDispCnt(const void* context, std::uint32_t& value) {
@@ -630,6 +928,39 @@ void SystemBus::writeBgCnt(void* context, std::uint32_t value) {
                               static_cast<std::uint16_t>(value));
 }
 
+void SystemBus::readBgCntPair(const void* context, std::uint32_t& value) {
+    const DisplayBgSlot* slot = static_cast<const DisplayBgSlot*>(context);
+    const std::uint32_t low = slot->display->readBgCnt(slot->engine, slot->bg);
+    const std::uint32_t high =
+        slot->display->readBgCnt(slot->engine, slot->bg + 1u);
+    value = low | (high << 16);
+}
+
+void SystemBus::writeBgCntPair(void* context, std::uint32_t value) {
+    DisplayBgSlot* slot = static_cast<DisplayBgSlot*>(context);
+    slot->display->writeBgCnt(slot->engine, slot->bg,
+                              static_cast<std::uint16_t>(value & 0xFFFFu));
+    slot->display->writeBgCnt(slot->engine, slot->bg + 1u,
+                              static_cast<std::uint16_t>(value >> 16));
+}
+
+void SystemBus::readBgOffsetPair(const void* context, std::uint32_t& value) {
+    const DisplayBgSlot* slot = static_cast<const DisplayBgSlot*>(context);
+    const std::uint32_t low =
+        slot->display->readBgHOffset(slot->engine, slot->bg);
+    const std::uint32_t high =
+        slot->display->readBgVOffset(slot->engine, slot->bg);
+    value = low | (high << 16);
+}
+
+void SystemBus::writeBgOffsetPair(void* context, std::uint32_t value) {
+    DisplayBgSlot* slot = static_cast<DisplayBgSlot*>(context);
+    slot->display->writeBgHOffset(slot->engine, slot->bg,
+                                  static_cast<std::uint16_t>(value & 0xFFFFu));
+    slot->display->writeBgVOffset(slot->engine, slot->bg,
+                                  static_cast<std::uint16_t>(value >> 16));
+}
+
 void SystemBus::readBgHofs(const void* context, std::uint32_t& value) {
     const DisplayBgSlot* slot = static_cast<const DisplayBgSlot*>(context);
     value = slot->display->readBgHOffset(slot->engine, slot->bg);
@@ -661,6 +992,23 @@ void SystemBus::writeBgParam(void* context, std::uint32_t value) {
     DisplayAffineSlot* slot = static_cast<DisplayAffineSlot*>(context);
     slot->display->writeBgParam(slot->engine, slot->affine, slot->param,
                                 static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readBgParamPair(const void* context, std::uint32_t& value) {
+    const DisplayAffineSlot* slot = static_cast<const DisplayAffineSlot*>(context);
+    const std::uint32_t low =
+        slot->display->readBgParam(slot->engine, slot->affine, slot->param);
+    const std::uint32_t high =
+        slot->display->readBgParam(slot->engine, slot->affine, slot->param + 1u);
+    value = low | (high << 16);
+}
+
+void SystemBus::writeBgParamPair(void* context, std::uint32_t value) {
+    DisplayAffineSlot* slot = static_cast<DisplayAffineSlot*>(context);
+    slot->display->writeBgParam(slot->engine, slot->affine, slot->param,
+                                static_cast<std::uint16_t>(value & 0xFFFFu));
+    slot->display->writeBgParam(slot->engine, slot->affine, slot->param + 1u,
+                                static_cast<std::uint16_t>(value >> 16));
 }
 
 void SystemBus::readBgRefWord(const void* context, std::uint32_t& value) {
@@ -723,6 +1071,36 @@ void SystemBus::writeWinV(void* context, std::uint32_t value) {
                              static_cast<std::uint16_t>(value));
 }
 
+void SystemBus::readWinHPair(const void* context, std::uint32_t& value) {
+    const DisplayWindowSlot* slot = static_cast<const DisplayWindowSlot*>(context);
+    const std::uint32_t low = slot->display->readWinH(slot->engine, 0u);
+    const std::uint32_t high = slot->display->readWinH(slot->engine, 1u);
+    value = low | (high << 16);
+}
+
+void SystemBus::writeWinHPair(void* context, std::uint32_t value) {
+    DisplayWindowSlot* slot = static_cast<DisplayWindowSlot*>(context);
+    slot->display->writeWinH(slot->engine, 0u,
+                             static_cast<std::uint16_t>(value & 0xFFFFu));
+    slot->display->writeWinH(slot->engine, 1u,
+                             static_cast<std::uint16_t>(value >> 16));
+}
+
+void SystemBus::readWinVPair(const void* context, std::uint32_t& value) {
+    const DisplayWindowSlot* slot = static_cast<const DisplayWindowSlot*>(context);
+    const std::uint32_t low = slot->display->readWinV(slot->engine, 0u);
+    const std::uint32_t high = slot->display->readWinV(slot->engine, 1u);
+    value = low | (high << 16);
+}
+
+void SystemBus::writeWinVPair(void* context, std::uint32_t value) {
+    DisplayWindowSlot* slot = static_cast<DisplayWindowSlot*>(context);
+    slot->display->writeWinV(slot->engine, 0u,
+                             static_cast<std::uint16_t>(value & 0xFFFFu));
+    slot->display->writeWinV(slot->engine, 1u,
+                             static_cast<std::uint16_t>(value >> 16));
+}
+
 void SystemBus::readWinIn(const void* context, std::uint32_t& value) {
     const DisplayRegSlot* slot = static_cast<const DisplayRegSlot*>(context);
     value = slot->display->readWinIn(slot->engine);
@@ -741,6 +1119,21 @@ void SystemBus::readWinOut(const void* context, std::uint32_t& value) {
 void SystemBus::writeWinOut(void* context, std::uint32_t value) {
     DisplayRegSlot* slot = static_cast<DisplayRegSlot*>(context);
     slot->display->writeWinOut(slot->engine, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readWinInOutPair(const void* context, std::uint32_t& value) {
+    const DisplayRegSlot* slot = static_cast<const DisplayRegSlot*>(context);
+    const std::uint32_t low = slot->display->readWinIn(slot->engine);
+    const std::uint32_t high = slot->display->readWinOut(slot->engine);
+    value = low | (high << 16);
+}
+
+void SystemBus::writeWinInOutPair(void* context, std::uint32_t value) {
+    DisplayRegSlot* slot = static_cast<DisplayRegSlot*>(context);
+    slot->display->writeWinIn(slot->engine,
+                              static_cast<std::uint16_t>(value & 0xFFFFu));
+    slot->display->writeWinOut(slot->engine,
+                               static_cast<std::uint16_t>(value >> 16));
 }
 
 void SystemBus::readMosaic(const void* context, std::uint32_t& value) {
@@ -771,6 +1164,21 @@ void SystemBus::readBldAlpha(const void* context, std::uint32_t& value) {
 void SystemBus::writeBldAlpha(void* context, std::uint32_t value) {
     DisplayRegSlot* slot = static_cast<DisplayRegSlot*>(context);
     slot->display->writeBldAlpha(slot->engine, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readBldCntAlphaPair(const void* context, std::uint32_t& value) {
+    const DisplayRegSlot* slot = static_cast<const DisplayRegSlot*>(context);
+    const std::uint32_t low = slot->display->readBldCnt(slot->engine);
+    const std::uint32_t high = slot->display->readBldAlpha(slot->engine);
+    value = low | (high << 16);
+}
+
+void SystemBus::writeBldCntAlphaPair(void* context, std::uint32_t value) {
+    DisplayRegSlot* slot = static_cast<DisplayRegSlot*>(context);
+    slot->display->writeBldCnt(slot->engine,
+                               static_cast<std::uint16_t>(value & 0xFFFFu));
+    slot->display->writeBldAlpha(slot->engine,
+                                 static_cast<std::uint16_t>(value >> 16));
 }
 
 void SystemBus::readBldY(const void* context, std::uint32_t& value) {
@@ -815,6 +1223,52 @@ void SystemBus::writeVCount(void* context, std::uint32_t value) {
     display->writeVCount(static_cast<std::uint16_t>(value));
 }
 
+void SystemBus::readPowerCnt1(const void* context, std::uint32_t& value) {
+    const video::DisplayController* display =
+        static_cast<const video::DisplayController*>(context);
+    value = display->readPowerCnt1();
+}
+
+void SystemBus::writePowerCnt1(void* context, std::uint32_t value) {
+    video::DisplayController* display =
+        static_cast<video::DisplayController*>(context);
+    display->writePowerCnt1(static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readPowerCnt2(const void* context, std::uint32_t& value) {
+    const video::DisplayController* display =
+        static_cast<const video::DisplayController*>(context);
+    value = display->readPowerCnt2();
+}
+
+void SystemBus::writePowerCnt2(void* context, std::uint32_t value) {
+    video::DisplayController* display =
+        static_cast<video::DisplayController*>(context);
+    display->writePowerCnt2(static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readDisp3dCnt(const void* context, std::uint32_t& value) {
+    const auto* display = static_cast<const video::DisplayController*>(context);
+    value = display->readDisp3dCnt();
+}
+
+void SystemBus::writeDisp3dCnt(void* context, std::uint32_t value) {
+    auto* display = static_cast<video::DisplayController*>(context);
+    display->writeDisp3dCnt(static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readGxStat(const void* context, std::uint32_t& value) {
+    const video::DisplayController* display =
+        static_cast<const video::DisplayController*>(context);
+    value = display->readGxStat();
+}
+
+void SystemBus::writeGxStat(void* context, std::uint32_t value) {
+    video::DisplayController* display =
+        static_cast<video::DisplayController*>(context);
+    display->writeGxStat(value);
+}
+
 void SystemBus::readVramCnt(const void* context, std::uint32_t& value) {
     const VramControlSlot* slot = static_cast<const VramControlSlot*>(context);
     value = slot->memory->readBankControl(slot->bank);
@@ -830,6 +1284,39 @@ void SystemBus::readVramStat(const void* context, std::uint32_t& value) {
     const video::VideoMemory* memory =
         static_cast<const video::VideoMemory*>(context);
     value = memory->vramStat();
+}
+
+void SystemBus::readVramWide(const void* context, std::uint32_t& value) {
+    const VramWideSlot* slot = static_cast<const VramWideSlot*>(context);
+    std::uint32_t result = 0u;
+    for (unsigned i = 0u; i < slot->width; ++i) {
+        const std::uint32_t address =
+            video::VideoMemory::kVramControlBase + slot->offset + i;
+        std::uint8_t byte = 0u;
+        const unsigned bank = video::VideoMemory::bankForControlAddress(address);
+        if (bank < video::VideoMemory::kBankCount) {
+            byte = slot->videoMemory->readBankControl(bank);
+        } else if (address == memory::MemoryBus::kWramControlAddress) {
+            (void)slot->memory->read8(cpu::CpuModel::Arm946eS, address, byte);
+        }
+        result |= static_cast<std::uint32_t>(byte) << (i * 8u);
+    }
+    value = result;
+}
+
+void SystemBus::writeVramWide(void* context, std::uint32_t value) {
+    VramWideSlot* slot = static_cast<VramWideSlot*>(context);
+    for (unsigned i = 0u; i < slot->width; ++i) {
+        const std::uint32_t address =
+            video::VideoMemory::kVramControlBase + slot->offset + i;
+        const std::uint8_t byte = static_cast<std::uint8_t>(value >> (i * 8u));
+        const unsigned bank = video::VideoMemory::bankForControlAddress(address);
+        if (bank < video::VideoMemory::kBankCount) {
+            slot->videoMemory->writeBankControl(bank, byte);
+        } else if (address == memory::MemoryBus::kWramControlAddress) {
+            (void)slot->memory->write8(cpu::CpuModel::Arm946eS, address, byte);
+        }
+    }
 }
 
 void SystemBus::readIme(const void* context, std::uint32_t& value) {
@@ -907,6 +1394,28 @@ void SystemBus::readKeyCnt(const void* context, std::uint32_t& value) {
 void SystemBus::writeKeyCnt(void* context, std::uint32_t value) {
     KeyCntSlot* slot = static_cast<KeyCntSlot*>(context);
     slot->keypad->writeKeyCnt(slot->cpu, static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readRcnt(const void* context, std::uint32_t& value) {
+    value = static_cast<const Keypad*>(context)->rcnt();
+}
+
+void SystemBus::writeRcnt(void* context, std::uint32_t value) {
+    static_cast<Keypad*>(context)->writeRcnt(static_cast<std::uint16_t>(value));
+}
+
+void SystemBus::readRcntByte(const void* context, std::uint32_t& value) {
+    const RcntByteSlot* slot = static_cast<const RcntByteSlot*>(context);
+    value = (slot->keypad->rcnt() >> slot->shift) & 0xFFu;
+}
+
+void SystemBus::writeRcntByte(void* context, std::uint32_t value) {
+    const RcntByteSlot* slot = static_cast<const RcntByteSlot*>(context);
+    const std::uint16_t current = slot->keypad->rcnt();
+    const std::uint16_t mask = static_cast<std::uint16_t>(0xFFu << slot->shift);
+    slot->keypad->writeRcnt(static_cast<std::uint16_t>(
+        (current & ~mask) |
+        (static_cast<std::uint16_t>(value & 0xFFu) << slot->shift)));
 }
 
 void SystemBus::readDmaSad(const void* context, std::uint32_t& value) {
@@ -1159,6 +1668,66 @@ void SystemBus::setExecutionPc(cpu::CpuModel cpu, std::uint32_t address) {
     memory_.setExecutionPc(cpu, address);
 }
 
+bool SystemBus::readGbaSlot(cpu::CpuModel cpu, std::uint32_t address,
+                           std::uint32_t width, std::uint32_t& value) const noexcept {
+    if (!isGbaSlotAddress(address)) {
+        return false;
+    }
+    const cart::GameCardController* controller = gameCardSlots_[0].controller;
+    if (controller == nullptr) {
+        return false;
+    }
+    // EXMEMCNT bit 7 is shared and selects which CPU owns the GBA slot
+    // (0 = ARM9, 1 = ARM7). GBATEK: with no GBA cartridge inserted, the
+    // selected CPU reads open-bus data from the 32 MiB ROM window and 0xFF
+    // from SRAM; the deselected CPU reads 0x00 from both windows.
+    const bool arm7Owns = (controller->readExmemCnt(0u) & 0x0080u) != 0u;
+    const bool selected = (cpu == cpu::CpuModel::Arm7Tdmi) == arm7Owns;
+    if (address >= kGbaSlotRamBase) {
+        value = selected ? 0xFFFFFFFFu : 0u;
+        return true;
+    }
+    if (width == 2u && (address & 1u) != 0u) {
+        return false;
+    }
+    if (width == 4u && (address & 3u) != 0u) {
+        return false;
+    }
+    if (!selected) {
+        value = 0u;
+        return true;
+    }
+    // Open-bus ROM pattern depends on the reading CPU's local GBA ROM access
+    // time (EXMEMCNT bits 2-3: 0 = 10, 1 = 8, 2 = 6, 3 = 18 cycles). 18-cycle
+    // timing yields 0xFFFF; 6/8-cycle timing yields address/2; 10-cycle timing
+    // yields address/2 ORed with garbage (GBATEK gives 0xFE08 as an example).
+    const std::uint16_t exmem =
+        controller->readExmemCnt(static_cast<unsigned>(cpuIndex(cpu)));
+    const std::uint32_t timing = (exmem >> 2) & 0x3u;
+    const auto halfword = [timing](std::uint32_t a) -> std::uint16_t {
+        if (timing == 3u) {
+            return 0xFFFFu;
+        }
+        std::uint16_t h = static_cast<std::uint16_t>((a >> 1) & 0xFFFFu);
+        if (timing == 0u) {
+            h = static_cast<std::uint16_t>(h | 0xFE08u);
+        }
+        return h;
+    };
+    if (width == 1u) {
+        const std::uint16_t h = halfword(address & ~1u);
+        value = (address & 1u) != 0u
+                    ? static_cast<std::uint32_t>((h >> 8) & 0xFFu)
+                    : static_cast<std::uint32_t>(h & 0xFFu);
+    } else if (width == 2u) {
+        value = static_cast<std::uint32_t>(halfword(address));
+    } else {
+        value = static_cast<std::uint32_t>(halfword(address)) |
+                (static_cast<std::uint32_t>(halfword(address + 2u)) << 16);
+    }
+    return true;
+}
+
 bool SystemBus::fetch16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t& value) const {
     if (videoMemory_.read16(cpu, address, value)) {
         return true;
@@ -1179,7 +1748,19 @@ bool SystemBus::read8(cpu::CpuModel cpu, std::uint32_t address, std::uint8_t& va
         value = static_cast<std::uint8_t>(result);
         return true;
     }
+    if (isIgnoredArm9SoundAccess(cpu, address, 1u)) {
+        value = 0u;
+        return true;
+    }
     if (videoMemory_.read8(cpu, address, value)) {
+        return true;
+    }
+    if (isGbaSlotAddress(address)) {
+        std::uint32_t gba = 0u;
+        if (!readGbaSlot(cpu, address, 1u, gba)) {
+            return false;
+        }
+        value = static_cast<std::uint8_t>(gba);
         return true;
     }
     return memory_.read8(cpu, address, value);
@@ -1191,7 +1772,19 @@ bool SystemBus::read16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t& 
         value = static_cast<std::uint16_t>(result);
         return true;
     }
+    if (isIgnoredArm9SoundAccess(cpu, address, 2u)) {
+        value = 0u;
+        return true;
+    }
     if (videoMemory_.read16(cpu, address, value)) {
+        return true;
+    }
+    if (isGbaSlotAddress(address)) {
+        std::uint32_t gba = 0u;
+        if (!readGbaSlot(cpu, address, 2u, gba)) {
+            return false;
+        }
+        value = static_cast<std::uint16_t>(gba);
         return true;
     }
     return memory_.read16(cpu, address, value);
@@ -1203,7 +1796,19 @@ bool SystemBus::read32(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t& 
         value = result;
         return true;
     }
+    if (isIgnoredArm9SoundAccess(cpu, address, 4u)) {
+        value = 0u;
+        return true;
+    }
     if (videoMemory_.read32(cpu, address, value)) {
+        return true;
+    }
+    if (isGbaSlotAddress(address)) {
+        std::uint32_t gba = 0u;
+        if (!readGbaSlot(cpu, address, 4u, gba)) {
+            return false;
+        }
+        value = gba;
         return true;
     }
     return memory_.read32(cpu, address, value);
@@ -1213,8 +1818,14 @@ bool SystemBus::write8(cpu::CpuModel cpu, std::uint32_t address, std::uint8_t va
     if (mmio_.write(address, MmioWidth::Byte, cpu, value)) {
         return true;
     }
+    if (isIgnoredArm9SoundAccess(cpu, address, 1u)) {
+        return true;
+    }
     if (videoMemory_.write8(cpu, address, value)) {
         return true;
+    }
+    if (isGbaSlotAddress(address)) {
+        return true;  // ROM/SRAM window writes are ignored with no cartridge.
     }
     return memory_.write8(cpu, address, value);
 }
@@ -1223,7 +1834,13 @@ bool SystemBus::write16(cpu::CpuModel cpu, std::uint32_t address, std::uint16_t 
     if (mmio_.write(address, MmioWidth::Halfword, cpu, value)) {
         return true;
     }
+    if (isIgnoredArm9SoundAccess(cpu, address, 2u)) {
+        return true;
+    }
     if (videoMemory_.write16(cpu, address, value)) {
+        return true;
+    }
+    if (isGbaSlotAddress(address)) {
         return true;
     }
     return memory_.write16(cpu, address, value);
@@ -1233,7 +1850,13 @@ bool SystemBus::write32(cpu::CpuModel cpu, std::uint32_t address, std::uint32_t 
     if (mmio_.write(address, MmioWidth::Word, cpu, value)) {
         return true;
     }
+    if (isIgnoredArm9SoundAccess(cpu, address, 4u)) {
+        return true;
+    }
     if (videoMemory_.write32(cpu, address, value)) {
+        return true;
+    }
+    if (isGbaSlotAddress(address)) {
         return true;
     }
     return memory_.write32(cpu, address, value);

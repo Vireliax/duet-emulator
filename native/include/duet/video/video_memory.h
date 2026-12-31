@@ -12,7 +12,8 @@ namespace duet::video {
 // VRAMCNT bank-control registers, standard palette RAM for both engines, and
 // OAM for both engines.
 //
-// Bank sizes and VRAMCNT registers (ARM9 only, 8-bit):
+// Bank sizes and VRAMCNT registers (ARM9 only; 8-bit registers, with wider
+// bus accesses in SystemBus decomposing across the addressed bytes):
 //
 //   A 128K 0x04000240 mask 0x9B    B 128K 0x04000241 mask 0x9B
 //   C 128K 0x04000242 mask 0x9F    D 128K 0x04000243 mask 0x9F
@@ -100,6 +101,7 @@ public:
         0x04000245u, 0x04000246u, 0x04000248u, 0x04000249u,
     };
 
+    static constexpr std::uint32_t kVramControlBase = 0x04000240u;
     static constexpr std::uint32_t kVramStatAddress = 0x04000240u;  // ARM7
     static constexpr std::uint32_t kPaletteBase = 0x05000000u;
     static constexpr std::uint32_t kVramBase = 0x06000000u;

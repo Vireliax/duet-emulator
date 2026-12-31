@@ -17,6 +17,7 @@ void Keypad::reset() noexcept {
     pressed_ = 0u;
     keyCnt_[0] = 0u;
     keyCnt_[1] = 0u;
+    rcnt_ = kRcntResetValue;
 }
 
 void Keypad::setButton(Button button, bool pressed) noexcept {

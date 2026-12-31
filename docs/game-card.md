@@ -40,7 +40,7 @@ The controller exposes two private CPU register banks (slot 0 = ARM9, slot 1 = A
 
 | Address | Register | Width | CPUs | Behavior |
 |---|---|---|---|---|
-| `0x040001A0` | `AUXSPICNT` | 16-bit | per CPU | Stored mask `0xE043`; bit 7 is live SPI-busy status. |
+| `0x040001A0` | `AUXSPICNT` | 16-bit (plus byte lanes at `+0`/`+1`) | per CPU | Stored mask `0xE043`; bit 7 is live SPI-busy status. Byte reads/writes access one byte of the same 16-bit register; a byte write merges with the other byte before the mask and SPI side effects apply. 32-bit accesses are rejected. |
 | `0x040001A2` | `AUXSPIDATA` | 8-bit | per CPU | SPI data latch; reading returns the last completed received byte. |
 | `0x040001A4` | `ROMCTRL` | 32-bit | per CPU | Stored mask `0x7F7F7FFF`; see bit details below. |
 | `0x040001A8-0x040001AF` | `CARD_COMMAND[0..7]` | 8-bit each | per CPU | Write-only command bytes; reads return zero. |
@@ -51,7 +51,7 @@ The controller exposes two private CPU register banks (slot 0 = ARM9, slot 1 = A
 
 ### AUXSPICNT, AUXSPIDATA, and SPI transport
 
-- `AUXSPICNT` stores `value & 0xE043` (`enable` bit 15, transfer-IRQ enable bit 14, SPI mode bit 13, CS hold bit 6, baud bits 0-1). Bit 7 reads set while an SPI byte transfer is in progress and is not writable.
+- `AUXSPICNT` stores `value & 0xE043` (`enable` bit 15, transfer-IRQ enable bit 14, SPI mode bit 13, CS hold bit 6, baud bits 0-1). Bit 7 reads set while an SPI byte transfer is in progress and is not writable. Byte accesses at `0x040001A0` (low byte) and `0x040001A1` (high byte) read/write the corresponding half of the same per-CPU register; the high-byte write used by HeartGold's card setup (`0xC0` to `+1`) updates bits 8-15 and preserves the low byte. 32-bit accesses to AUXSPICNT remain rejected.
 - An `AUXSPIDATA` write starts a byte transfer only for the CPU that owns the card, with the slot enabled and in SPI mode (bit 13 set), and only when no SPI byte is already in progress. The byte duration is `64 << baud` master cycles. On completion the selected `BackupMemory` exchanges one byte through `transfer()`; if no cartridge or backup chip is mounted the received byte is `0xFF`.
 - While CS hold (bit 6) is set, the first completed byte selects the backup chip and it stays selected across later bytes. Clearing CS hold after a transfer deselects it. Disabling the slot, leaving SPI mode on the owning CPU, losing card ownership, resetting, mounting, or unmounting cancels a pending SPI byte and deselects a held chip.
 
@@ -186,7 +186,7 @@ Follow-up save-memory work (separate from this milestone):
 ## Accuracy limitations and deliberate choices
 
 - KEY1 assumes the user supplies the raw 0x1048-byte BIOS key table; the controller performs the documented level-2 gamecode initialization itself.
-- `decryptSecureArea()` is a direct-boot helper rather than a card-bus command: it decrypts only the first `0x800` bytes, never rewrites the stored ROM, treats plain/destroyed/all-zero ID blocks as success, and leaves bytes untouched when the key table is missing or the `"encryobj"` check fails. Encrypted direct boot therefore requires a user-supplied key table (firmware boot relies on the user-supplied BIOS).
+- `decryptSecureArea()` is a direct-boot helper rather than a card-bus command: it decrypts only the first `0x800` bytes, never rewrites the stored ROM, treats plain/destroyed/all-zero ID blocks as success, and leaves bytes untouched when the key table is missing or the `"encryobj"` check fails. Encrypted direct boot therefore requires a user-supplied key table; firmware boot relies on the user-supplied BIOS, and BIOS-driven encrypted KEY1 card traffic in this implementation also requires the user-supplied key table.
 - The `00` header command mirrors addresses within 0xFFF, and the `B7` rule for addresses below `0x8000` is an emulator-defined mapping rule; both are deterministic and documented rather than claimed as measured silicon behavior.
 - ROMCTRL bit 28 (1T-ROM/gap-clock repeated-command behavior) is stored but not modeled.
 - IRQ 19 is routed only to the transfer-owning CPU when its `AUXSPICNT` bit 14 is set. This is an emulator choice for ownership handoff; IRQ 20 goes to both CPUs.

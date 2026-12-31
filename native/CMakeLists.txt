@@ -77,10 +77,13 @@ target_compile_options(duet_firmware PRIVATE -Wall -Wextra -Wpedantic)
 # scheduler. Depends only on the CPU, memory, video, audio, cartridge, and
 # firmware libraries.
 add_library(duet_system STATIC
+    src/system/arm9_math.cpp
     src/system/dma.cpp
     src/system/interrupt_controller.cpp
     src/system/ipc.cpp
+    src/system/arm7_halt.cpp
     src/system/keypad.cpp
+    src/system/rtc.cpp
     src/system/machine.cpp
     src/system/mmio_bus.cpp
     src/system/session.cpp

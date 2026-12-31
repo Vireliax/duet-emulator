@@ -25,6 +25,11 @@ void DisplayController::attachIrqSinks(IrqCallback arm9Callback, void* arm9Conte
 }
 
 void DisplayController::reset() noexcept {
+    powerCnt1_ = 0u;
+    powerCnt2_ = 0u;
+    disp3dCnt_ = 0u;
+    gxStatIrqMode_ = 0u;
+    gxStatStackError_ = false;
     dispCnt_.fill(0u);
     for (auto& cnt : bgCnt_) cnt.fill(0u);
     for (auto& hofs : bgHOffset_) hofs.fill(0u);

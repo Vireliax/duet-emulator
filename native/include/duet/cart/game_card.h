@@ -22,7 +22,8 @@ namespace duet::cart {
 // synthesises copyrighted firmware, key tables or ROM images.
 //
 // Registers (as mapped by SystemBus):
-//   0x040001A0 AUXSPICNT   16-bit per CPU
+//   0x040001A0 AUXSPICNT   16-bit per CPU (SystemBus also accepts byte
+//                          lanes at +0/+1 and merges them into this value)
 //   0x040001A2 AUXSPIDATA   8-bit per CPU
 //   0x040001A4 ROMCTRL     32-bit per CPU
 //   0x040001A8 CARD_COMMAND 8 x 8-bit per CPU (write-only, reads as zero)
@@ -107,6 +108,13 @@ public:
     // Resets both register banks, protocol/encryption state, FIFO, timing and
     // active transfers. The mounted cartridge and user key table are retained.
     void reset() noexcept;
+
+    // Direct-boot helper: puts the cartridge side into the post-BIOS KEY2
+    // main-data state (the state normally reached by the BIOS card commands)
+    // so games can immediately issue KEY2 commands such as B7/B8. Cancels any
+    // active transfer and resets the default KEY2 stream; the mounted
+    // cartridge, SPI state and user key table are retained.
+    void setupDirectBoot() noexcept;
 
     void attachIrq(IrqCallback callback, void* context) noexcept;
 

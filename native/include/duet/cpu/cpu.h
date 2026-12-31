@@ -166,8 +166,11 @@ public:
     ProcessorMode mode() const noexcept { return mode_; }
     bool isThumb() const noexcept { return (cpsr_ & kCpsrT) != 0; }
 
-    // SPSR of the active mode. User and System modes have no SPSR; reads
-    // return zero and writes are ignored.
+    // SPSR of the active mode. User and System modes have no architectural
+    // SPSR; this accessor returns zero and setSpsr() ignores writes there.
+    // MRS/MSR SPSR executed in User or System mode are UNPREDICTABLE on ARM
+    // hardware but still complete; the instruction decoder gives them
+    // deterministic private storage instead of trapping.
     std::uint32_t spsr() const noexcept;
     void setSpsr(std::uint32_t value) noexcept;
 
